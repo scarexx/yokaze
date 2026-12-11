@@ -57,5 +57,6 @@ __pycache__/
 /artifacts/*
 !/artifacts/network-continuity.json
 !/artifacts/network-continuity-phase3.json
+!/artifacts/browser-vless-continuity-2026-12-11.json
 !/artifacts/vless-interop.json
 !/artifacts/vless-loopback.json

@@ -1,0 +1,493 @@
+{
+  "format_version": 1,
+  "date": "2026-12-11",
+  "scope": "manual_browser_vless_https",
+  "probe": "HTTPS requests through the same local yokaze proxy as the browser",
+  "manual_state": "finished",
+  "proxy_exit": 0,
+  "initial_https": {
+    "status": 200,
+    "bytes": 577,
+    "duration_ms": 362,
+    "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+  },
+  "continuity": {
+    "interval_ms": 2000,
+    "socket_timeout_ms": 4000,
+    "duration_ms": 90927,
+    "sent": 46,
+    "received": 46,
+    "failed": 0,
+    "longest_reply_gap_ms": 2398,
+    "longest_recovered_outage_ms": 0,
+    "outages": [],
+    "request_ms": {
+      "min": 339,
+      "median": 391.5,
+      "max": 723
+    }
+  },
+  "samples": [
+    {
+      "sample": 1,
+      "started_ms": 1,
+      "completed_ms": 365,
+      "duration_ms": 364,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 2,
+      "started_ms": 2015,
+      "completed_ms": 2413,
+      "duration_ms": 398,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 3,
+      "started_ms": 4024,
+      "completed_ms": 4433,
+      "duration_ms": 409,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 4,
+      "started_ms": 6029,
+      "completed_ms": 6415,
+      "duration_ms": 386,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 5,
+      "started_ms": 8036,
+      "completed_ms": 8705,
+      "duration_ms": 669,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 6,
+      "started_ms": 10040,
+      "completed_ms": 10382,
+      "duration_ms": 342,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 7,
+      "started_ms": 12044,
+      "completed_ms": 12624,
+      "duration_ms": 580,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 8,
+      "started_ms": 14054,
+      "completed_ms": 14430,
+      "duration_ms": 376,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 9,
+      "started_ms": 16061,
+      "completed_ms": 16461,
+      "duration_ms": 400,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 10,
+      "started_ms": 18070,
+      "completed_ms": 18456,
+      "duration_ms": 386,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 11,
+      "started_ms": 20079,
+      "completed_ms": 20440,
+      "duration_ms": 361,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 12,
+      "started_ms": 22092,
+      "completed_ms": 22490,
+      "duration_ms": 398,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 13,
+      "started_ms": 24105,
+      "completed_ms": 24460,
+      "duration_ms": 355,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 14,
+      "started_ms": 26107,
+      "completed_ms": 26487,
+      "duration_ms": 380,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 15,
+      "started_ms": 28118,
+      "completed_ms": 28458,
+      "duration_ms": 340,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 16,
+      "started_ms": 30126,
+      "completed_ms": 30510,
+      "duration_ms": 384,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 17,
+      "started_ms": 32127,
+      "completed_ms": 32472,
+      "duration_ms": 345,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 18,
+      "started_ms": 34131,
+      "completed_ms": 34470,
+      "duration_ms": 339,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 19,
+      "started_ms": 36145,
+      "completed_ms": 36868,
+      "duration_ms": 723,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 20,
+      "started_ms": 38153,
+      "completed_ms": 38506,
+      "duration_ms": 353,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 21,
+      "started_ms": 40164,
+      "completed_ms": 40557,
+      "duration_ms": 393,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 22,
+      "started_ms": 42169,
+      "completed_ms": 42528,
+      "duration_ms": 359,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 23,
+      "started_ms": 44172,
+      "completed_ms": 44627,
+      "duration_ms": 455,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 24,
+      "started_ms": 46186,
+      "completed_ms": 46538,
+      "duration_ms": 352,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 25,
+      "started_ms": 48199,
+      "completed_ms": 48570,
+      "duration_ms": 371,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 26,
+      "started_ms": 50212,
+      "completed_ms": 50570,
+      "duration_ms": 358,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 27,
+      "started_ms": 52224,
+      "completed_ms": 52756,
+      "duration_ms": 532,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 28,
+      "started_ms": 54234,
+      "completed_ms": 54592,
+      "duration_ms": 358,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 29,
+      "started_ms": 56242,
+      "completed_ms": 56639,
+      "duration_ms": 397,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 30,
+      "started_ms": 58256,
+      "completed_ms": 58620,
+      "duration_ms": 364,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 31,
+      "started_ms": 60267,
+      "completed_ms": 60682,
+      "duration_ms": 415,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 32,
+      "started_ms": 62267,
+      "completed_ms": 62708,
+      "duration_ms": 441,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 33,
+      "started_ms": 64279,
+      "completed_ms": 64658,
+      "duration_ms": 379,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 34,
+      "started_ms": 66289,
+      "completed_ms": 66676,
+      "duration_ms": 387,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 35,
+      "started_ms": 68297,
+      "completed_ms": 68717,
+      "duration_ms": 420,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 36,
+      "started_ms": 70308,
+      "completed_ms": 70698,
+      "duration_ms": 390,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 37,
+      "started_ms": 72313,
+      "completed_ms": 72736,
+      "duration_ms": 423,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 38,
+      "started_ms": 74321,
+      "completed_ms": 74722,
+      "duration_ms": 401,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 39,
+      "started_ms": 76324,
+      "completed_ms": 77009,
+      "duration_ms": 685,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 40,
+      "started_ms": 78326,
+      "completed_ms": 78766,
+      "duration_ms": 440,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 41,
+      "started_ms": 80336,
+      "completed_ms": 80731,
+      "duration_ms": 395,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 42,
+      "started_ms": 82348,
+      "completed_ms": 82772,
+      "duration_ms": 424,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 43,
+      "started_ms": 84362,
+      "completed_ms": 84772,
+      "duration_ms": 410,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 44,
+      "started_ms": 86371,
+      "completed_ms": 86808,
+      "duration_ms": 437,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 45,
+      "started_ms": 88385,
+      "completed_ms": 89014,
+      "duration_ms": 629,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    },
+    {
+      "sample": 46,
+      "started_ms": 90392,
+      "completed_ms": 90758,
+      "duration_ms": 366,
+      "ok": true,
+      "status": 200,
+      "bytes": 577,
+      "sha256": "25ddf2c883e0d1958ea971d279a7e4f0fd446724ee3db7db19dadabd4a62e484"
+    }
+  ],
+  "measurement_limit": "Failures shorter than the interval can fall between probes. These requests do not inspect individual browser connections."
+}
