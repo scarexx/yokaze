@@ -1,0 +1,6 @@
+{
+  "scope": "read_only_windows_no_applied_lease",
+  "no_journal_no_op": true,
+  "foreign_journal_preserved": true,
+  "requires_service_or_dll": false
+}

@@ -288,11 +288,14 @@ impl NetworkLifecycle {
         } = &self.config.backend
         {
             if self.adapter.is_none() {
-                self.adapter = Some(PersistentAdapter::open_or_create(dll)?);
+                self.adapter = Some(PersistentAdapter::open_or_create(
+                    dll,
+                    routes.as_ref().map(|config| config.journal.as_path()),
+                )?);
             }
             let luid = self.adapter.as_ref().unwrap().luid();
             if let Some(config) = routes {
-                journal::recover(config, luid)?;
+                journal::recover(config, Some(luid))?;
             }
             if let Some(index) = uplink_index {
                 if self.physical.is_none() {
@@ -524,16 +527,14 @@ impl NetworkLifecycle {
             return Err(io::Error::other("select a single network control source"));
         }
         if let Backend::Wintun {
-            dll,
             routes: Some(routes),
             ..
         } = &self.config.backend
             && routes.journal.try_exists()?
         {
             // Recover on service startup even when the last intent was to stay disconnected.
-            let adapter = PersistentAdapter::open_or_create(dll)?;
-            journal::recover(routes, adapter.luid())?;
-            self.adapter = Some(adapter);
+            let _lock = wintun::acquire_management_lock()?;
+            journal::recover(routes, wintun::existing_luid()?)?;
         }
         let mut applied = None;
         let mut failed = None;
@@ -734,6 +735,22 @@ async fn receive_control(
 
 pub fn verify_wintun(path: &Path) -> io::Result<()> {
     wintun::verify(path)
+}
+
+/// Recover this backend's journal while no Yokaze process manages the adapter.
+pub fn recover_network(config: &Path) -> io::Result<()> {
+    let config: NetworkConfig = read_json(config, 64 * 1024)?;
+    let Backend::Wintun {
+        routes: Some(routes),
+        ..
+    } = config.backend
+    else {
+        return Err(io::Error::other(
+            "network recovery requires the original Wintun lease config",
+        ));
+    };
+    let _lock = wintun::acquire_management_lock()?;
+    journal::recover(&routes, wintun::existing_luid()?)
 }
 
 #[cfg(feature = "experimental-persistent-guard")]

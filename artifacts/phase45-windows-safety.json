@@ -1,0 +1,13 @@
+{
+  "scope": "read_only_host_inventory",
+  "elevated": false,
+  "active_prior_tun_default_route": true,
+  "initial_route_rows": 49,
+  "initial_dns_rows": 14,
+  "initial_adapter_rows": 6,
+  "vpn_config_copied_locally": true,
+  "vpn_restart_verified": false,
+  "codex_netherlands_egress_verified": false,
+  "system_cutover_attempted": false,
+  "wpr_cpu_start_error": "0xc5585011"
+}

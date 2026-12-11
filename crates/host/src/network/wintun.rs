@@ -121,26 +121,35 @@ fn load(path: &Path) -> io::Result<Wintun> {
     Ok(loaded)
 }
 
+pub(super) fn acquire_management_lock() -> io::Result<OwnedHandle> {
+    // Legacy releases use this same lock when opening the owned adapter.
+    let name: Vec<_> = "Global\\Nexus-Wintun-58abdb6d37474ba0"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let result = unsafe { GetLastError() };
+    if raw.is_null() {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let lock = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if result == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::other(
+            "Yokaze adapter is already managed by another process",
+        ));
+    }
+    Ok(lock)
+}
+
 impl PersistentAdapter {
-    pub fn open_or_create(path: &Path) -> io::Result<Self> {
-        // Legacy releases use this same lock when opening the owned adapter.
-        let name: Vec<_> = "Global\\Nexus-Wintun-58abdb6d37474ba0"
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        let result = unsafe { GetLastError() };
-        if raw.is_null() {
-            return Err(io::Error::from_raw_os_error(result as i32));
-        }
-        let lock = unsafe { OwnedHandle::from_raw_handle(raw) };
-        if result == ERROR_ALREADY_EXISTS {
-            return Err(io::Error::other(
-                "Yokaze adapter is already managed by another process",
-            ));
+    pub fn open_or_create(path: &Path, journal: Option<&Path>) -> io::Result<Self> {
+        let lock = acquire_management_lock()?;
+        let existing = existing_adapter()?;
+        if existing.is_none() && journal.map(Path::try_exists).transpose()?.unwrap_or(false) {
+            return Err(io::Error::other("the journal's Wintun adapter is missing"));
         }
         let library = load(path)?;
-        let adapter = match existing_adapter()? {
+        let adapter = match existing {
             Some((alias, _)) => Adapter::open(&library, alias),
             None => Adapter::create(&library, ADAPTER_NAME, "Yokaze", Some(ADAPTER_GUID)),
         }

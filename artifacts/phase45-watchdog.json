@@ -1,0 +1,52 @@
+{
+  "scope": "local_tls_and_disposable_process",
+  "cases": {
+    "bad_initial_probe": {
+      "mode": "armed",
+      "restoration_exercised": false,
+      "state": "refused_baseline"
+    },
+    "observe": {
+      "mode": "observe",
+      "restoration_exercised": false,
+      "reason": "cutover_lease_expired",
+      "state": "finished"
+    },
+    "process_exit": {
+      "mode": "armed",
+      "restoration_exercised": true,
+      "reason": "watched_process_exited",
+      "state": "restored",
+      "probe_reachable_after_restore": true,
+      "commands": [
+        {
+          "exit_code": 0
+        }
+      ]
+    },
+    "lease_expiry": {
+      "mode": "armed",
+      "restoration_exercised": true,
+      "reason": "cutover_lease_expired",
+      "state": "restored",
+      "probe_reachable_after_restore": true,
+      "commands": [
+        {
+          "exit_code": 0
+        }
+      ]
+    },
+    "https_loss": {
+      "mode": "armed",
+      "restoration_exercised": true,
+      "reason": "https_continuity_failed",
+      "state": "restored",
+      "probe_reachable_after_restore": true,
+      "commands": [
+        {
+          "exit_code": 0
+        }
+      ]
+    }
+  }
+}

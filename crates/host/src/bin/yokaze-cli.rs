@@ -55,6 +55,10 @@ enum Action {
     WintunPreflight {
         file: PathBuf,
     },
+    /// Recover only verified Yokaze address, route and DNS rows with the service stopped.
+    RecoverNetwork {
+        file: PathBuf,
+    },
     /// Remove verified Yokaze lab guard filters with the service stopped.
     #[cfg(feature = "experimental-persistent-guard")]
     GuardRecover {
@@ -221,6 +225,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report =
                 vpn_host::network::NetworkLifecycle::from_file(&file)?.wintun_preflight()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Action::RecoverNetwork { file } => {
+            vpn_host::network::recover_network(&file)?;
+            println!("{}", serde_json::json!({"lease_clear": true}));
         }
         #[cfg(feature = "experimental-persistent-guard")]
         Action::GuardRecover { isolated_lab: true } => {

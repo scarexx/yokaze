@@ -454,7 +454,7 @@ fn set_dns_servers(guid: GUID, servers: &[Ipv4Addr]) -> io::Result<()> {
     result(unsafe { SetInterfaceDnsSettings(guid, &settings) })
 }
 
-pub fn recover(config: &Configuration, luid: u64) -> io::Result<()> {
+pub fn recover(config: &Configuration, luid: Option<u64>) -> io::Result<()> {
     let path = &config.journal;
     if !path.is_absolute() {
         return Err(io::Error::other(
@@ -466,16 +466,42 @@ pub fn recover(config: &Configuration, luid: u64) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if state.version != 1 || state.luid != luid {
-        return Err(io::Error::other(
-            "network journal belongs to a different adapter or version",
-        ));
-    }
+    validate_recovery(config, &state, luid)?;
     RouteLease {
         file: path.to_owned(),
         state,
     }
     .restore()
+}
+
+fn validate_recovery(config: &Configuration, state: &State, luid: Option<u64>) -> io::Result<()> {
+    if state.version != 1 || Some(state.luid) != luid {
+        return Err(io::Error::other(
+            "network journal belongs to a different adapter or version",
+        ));
+    }
+    let mut expected = config.operations()?;
+    for row in &state.changes {
+        let Some(index) = expected
+            .iter()
+            .position(|item| item.kind == row.kind && item.network == row.network)
+        else {
+            return Err(io::Error::other(
+                "journal row is outside the configured lease",
+            ));
+        };
+        expected.swap_remove(index);
+    }
+    if state
+        .dns
+        .as_ref()
+        .is_some_and(|change| change.servers.is_empty() || change.servers != config.dns_ipv4)
+    {
+        return Err(io::Error::other(
+            "journal DNS record is outside the configured lease",
+        ));
+    }
+    Ok(())
 }
 
 enum WindowsRow {
@@ -695,6 +721,34 @@ mod tests {
             assert!(config.validate().is_err());
             assert!(!config.journal.exists());
         }
+    }
+
+    #[test]
+    fn recovery_rejects_journal_entries_outside_the_original_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Configuration {
+            journal: home.path().join("network.json"),
+            addresses: vec!["198.18.11.2/30".into()],
+            routes: vec!["192.0.2.0/24".into()],
+            dns_ipv4: vec![Ipv4Addr::new(192, 0, 2, 53)],
+        };
+        let mut state = State {
+            version: 1,
+            luid: 17,
+            changes: config.operations().unwrap(),
+            dns: None,
+        };
+        assert!(validate_recovery(&config, &state, Some(17)).is_ok());
+        assert!(validate_recovery(&config, &state, None).is_err());
+        assert!(validate_recovery(&config, &state, Some(19)).is_err());
+        state.dns = Some(DnsChange {
+            servers: vec![Ipv4Addr::new(203, 0, 113, 53)],
+            applied: true,
+        });
+        assert!(validate_recovery(&config, &state, Some(17)).is_err());
+        state.dns = None;
+        state.changes[1].network = "203.0.113.0/24".into();
+        assert!(validate_recovery(&config, &state, Some(17)).is_err());
     }
 
     #[test]
