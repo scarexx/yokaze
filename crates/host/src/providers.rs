@@ -18,7 +18,7 @@ use vpn_subscription::groups::{ProviderSpec, RoutingSource};
 
 use crate::{http, policy::LivePolicy};
 
-const MAX_MRS: usize = 16 * 1024 * 1024;
+const MAX_PROVIDER: usize = 16 * 1024 * 1024;
 
 struct Entry {
     spec: ProviderSpec,
@@ -60,7 +60,11 @@ impl ProviderManager {
             let url = http::parse_url(&spec.url)?;
             // Namespace cache keys by provider URL and proxy so another profile cannot inherit a different rule set.
             let identity = serde_json::to_vec(&(&spec.name, &spec.url, &spec.proxy))?;
-            let path = cache.join(format!("{:x}.mrs", Sha256::digest(identity)));
+            let path = cache.join(format!(
+                "{:x}.{}",
+                Sha256::digest(identity),
+                spec.format.extension()
+            ));
             let entry = Entry {
                 next: (spec.interval != 0).then(Instant::now),
                 spec,
@@ -125,7 +129,7 @@ impl ProviderManager {
             };
             if refresh.is_err() {
                 eprintln!(
-                    "MRS refresh failed for provider slot {}. Keeping the last working policy.",
+                    "Rule provider refresh failed for slot {}. Keeping the last working policy.",
                     index + 1
                 );
             }
@@ -178,7 +182,7 @@ async fn download(
         policy.protection.as_ref(),
         validators.etag.as_deref(),
         validators.last_modified.as_deref(),
-        MAX_MRS,
+        MAX_PROVIDER,
     )
     .await?;
     if response.status == hyper::StatusCode::NOT_MODIFIED {
@@ -186,7 +190,7 @@ async fn download(
     }
     if !response.status.is_success() {
         return Err(io::Error::other(
-            "HTTP MRS provider returned an error status",
+            "HTTP rule provider returned an error status",
         ));
     }
     Ok(Some(response))
@@ -212,10 +216,10 @@ fn read_validators(path: &Path) -> io::Result<Validators> {
     let validators = serde_json::from_slice::<Validators>(&meta)?;
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_MRS as u64 + 1)
+        .take(MAX_PROVIDER as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_MRS || validators.sha256 != format!("{:x}", Sha256::digest(&bytes)) {
-        return Err(io::Error::other("MRS cache changed"));
+    if bytes.len() > MAX_PROVIDER || validators.sha256 != format!("{:x}", Sha256::digest(&bytes)) {
+        return Err(io::Error::other("rule provider cache changed"));
     }
     Ok(validators)
 }
@@ -265,13 +269,36 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn refresh_replaces_live_mrs_and_keeps_last_valid_snapshot_on_error() {
+    async fn refresh_replaces_live_providers_and_keeps_last_valid_snapshot_on_error() {
+        check_refresh("mrs", "domain", BEFORE, AFTER).await;
+        check_refresh(
+            "yaml",
+            "classical",
+            b"payload: ['DOMAIN,before.test']\n",
+            b"payload: ['DOMAIN,after.test']\n",
+        )
+        .await;
+        check_refresh(
+            "text",
+            "classical",
+            b"# fixture\nDOMAIN,before.test\n",
+            b"\xef\xbb\xbfDOMAIN,after.test\n",
+        )
+        .await;
+    }
+
+    async fn check_refresh(
+        format: &str,
+        behavior: &str,
+        before: &'static [u8],
+        after: &'static [u8],
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/rules", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             for (tag, validator, body) in [
-                ("one", None, BEFORE),
-                ("two", Some("one"), AFTER),
+                ("one", None, before),
+                ("two", Some("one"), after),
                 ("bad", Some("two"), b"invalid"),
             ] {
                 let (mut client, _) = listener.accept().await.unwrap();
@@ -290,7 +317,7 @@ mod tests {
             }
         });
         let source = RoutingSource::from_bytes(serde_json::to_string(&serde_json::json!({
-            "rule-providers": {"volatile": {"type":"http","format":"mrs","behavior":"domain","url":url}},
+            "rule-providers": {"volatile": {"type":"http","format":format,"behavior":behavior,"url":url}},
             "rules":["RULE-SET,volatile,REJECT","MATCH,DIRECT"]
         })).unwrap().as_bytes()).unwrap();
         let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
@@ -325,7 +352,7 @@ mod tests {
         ));
         assert_eq!(route("after.test").decision.revision, 2);
         assert!(manager.refresh(0).await.is_err());
-        assert_eq!(fs::read(&manager.entries[0].path).unwrap(), AFTER);
+        assert_eq!(fs::read(&manager.entries[0].path).unwrap(), after);
         assert_eq!(route("after.test").decision.revision, 2);
         assert!(matches!(admitted.egress, Egress::Direct));
         server.await.unwrap();

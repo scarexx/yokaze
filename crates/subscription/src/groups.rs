@@ -6,7 +6,11 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{Group, invalid, parse, read_file, rules::RoutePolicy, vless::outbound_from_proxy};
+use crate::{
+    Group, invalid, parse, read_file,
+    rules::{ProviderFormat, RoutePolicy},
+    vless::outbound_from_proxy,
+};
 
 pub struct RoutingProfile {
     pub policy: RoutePolicy,
@@ -21,6 +25,7 @@ pub struct ProviderSpec {
     pub url: String,
     pub interval: u64,
     pub proxy: Option<String>,
+    pub format: ProviderFormat,
 }
 
 impl RoutingProfile {
@@ -112,24 +117,23 @@ impl RoutingSource {
             .into_iter()
             .filter_map(|name| {
                 let provider = self.0.rule_providers.get(name)?;
-                (provider.get("type")?.as_str()? == "http"
-                    && provider.get("format")?.as_str()? == "mrs")
-                    .then_some((name, provider))
+                (provider.get("type")?.as_str()? == "http").then_some((name, provider))
             })
             .map(|(name, provider)| {
                 Ok(ProviderSpec {
                     name: name.into(),
+                    format: ProviderFormat::from_provider(provider).map_err(invalid)?,
                     url: provider
                         .get("url")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| invalid("HTTP MRS provider requires a URL"))?
+                        .ok_or_else(|| invalid("HTTP rule provider requires a URL"))?
                         .into(),
                     interval: provider
                         .get("interval")
                         .map(|value| {
                             value
                                 .as_u64()
-                                .ok_or_else(|| invalid("invalid HTTP MRS interval"))
+                                .ok_or_else(|| invalid("invalid HTTP rule provider interval"))
                         })
                         .transpose()?
                         .unwrap_or(86_400),
@@ -139,7 +143,7 @@ impl RoutingSource {
                             value
                                 .as_str()
                                 .map(str::to_owned)
-                                .ok_or_else(|| invalid("invalid HTTP MRS proxy"))
+                                .ok_or_else(|| invalid("invalid HTTP rule provider proxy"))
                         })
                         .transpose()?,
                 })

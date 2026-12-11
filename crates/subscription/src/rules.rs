@@ -23,8 +23,37 @@ use serde_json::Value;
 
 use crate::{Document, invalid, parse, read_file, target_names};
 
-const MAX_COMPRESSED_MRS: u64 = 16 * 1024 * 1024;
+const MAX_PROVIDER_BYTES: u64 = 16 * 1024 * 1024;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+#[derive(Clone, Copy)]
+pub enum ProviderFormat {
+    Mrs,
+    Yaml,
+    Text,
+}
+
+impl ProviderFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mrs => "mrs",
+            Self::Yaml => "yaml",
+            Self::Text => "txt",
+        }
+    }
+
+    pub(super) fn from_provider(provider: &Value) -> Result<Self, &'static str> {
+        match provider.get("format") {
+            None => Ok(Self::Yaml),
+            Some(format) => match format.as_str() {
+                Some("mrs") => Ok(Self::Mrs),
+                Some("yaml") => Ok(Self::Yaml),
+                Some("text") => Ok(Self::Text),
+                _ => Err("unsupported provider format"),
+            },
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct RouteInput<'a> {
@@ -222,13 +251,11 @@ fn load_provider(
     let behavior = match provider.get("behavior").and_then(Value::as_str) {
         Some("domain") => RuleSetBehavior::Domain,
         Some("ipcidr") => RuleSetBehavior::IpCidr,
+        Some("classical") => RuleSetBehavior::Classical,
         _ => return Err("unsupported provider behavior"),
     };
-    match (
-        provider.get("type").and_then(Value::as_str),
-        provider.get("format").and_then(Value::as_str),
-    ) {
-        (Some("inline"), _) => {
+    match provider.get("type").and_then(Value::as_str) {
+        Some("inline") => {
             let entries: Vec<String> = serde_json::from_value(
                 provider
                     .get("payload")
@@ -236,15 +263,89 @@ fn load_provider(
                     .clone(),
             )
             .map_err(|_| "invalid inline provider payload")?;
-            build_rule_set_checked(behavior, &entries, context)
-                .map(Arc::from)
+            compile_entries(behavior, &entries, context)
                 .map_err(|_| "invalid inline provider entry")
         }
-        (Some("http" | "file"), Some("mrs")) => {
-            let path = path.ok_or("missing local .mrs provider")?;
-            read_mrs(path, behavior, context)
+        Some("http" | "file") => {
+            let format = ProviderFormat::from_provider(provider)?;
+            match format {
+                ProviderFormat::Mrs => read_mrs(
+                    path.ok_or("missing local .mrs provider")?,
+                    behavior,
+                    context,
+                ),
+                ProviderFormat::Yaml | ProviderFormat::Text => {
+                    let bytes = read_provider(path.ok_or("missing local rule provider")?)?;
+                    let entries = parse_provider_entries(format, &bytes)?;
+                    compile_entries(behavior, &entries, context)
+                }
+            }
         }
         _ => Err("unsupported provider type or format"),
+    }
+}
+
+fn compile_entries(
+    behavior: RuleSetBehavior,
+    entries: &[String],
+    context: &ParserContext,
+) -> Result<Arc<dyn meow_rules::RuleSet>, &'static str> {
+    if behavior == RuleSetBehavior::Classical
+        && entries.iter().any(|entry| {
+            let line = entry
+                .strip_suffix(",no-resolve")
+                .filter(|line| line.starts_with("IP-CIDR,") || line.starts_with("IP-CIDR6,"))
+                .map_or_else(
+                    || format!("{entry},DIRECT"),
+                    |line| format!("{line},DIRECT,no-resolve"),
+                );
+            !shape(&line)
+                .is_some_and(|(target, providers)| target == "DIRECT" && providers.is_empty())
+                || entry.trim_start().starts_with("MATCH,")
+        })
+    {
+        return Err("unsupported classical provider rule");
+    }
+    build_rule_set_checked(behavior, entries, context)
+        .map(Arc::from)
+        .map_err(|_| "invalid rule provider entry")
+}
+
+fn read_provider(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_PROVIDER_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| "could not read local rule provider")?;
+    if bytes.len() as u64 > MAX_PROVIDER_BYTES {
+        return Err("oversized rule provider");
+    }
+    Ok(bytes)
+}
+
+fn parse_provider_entries(
+    format: ProviderFormat,
+    bytes: &[u8],
+) -> Result<Vec<String>, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "rule provider is not UTF-8")?;
+    match format {
+        ProviderFormat::Yaml => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Body {
+                payload: Vec<String>,
+            }
+            serde_saphyr::from_str::<Body>(text)
+                .map(|body| body.payload)
+                .map_err(|_| "invalid YAML rule provider payload")
+        }
+        ProviderFormat::Text => Ok(text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty() && !entry.starts_with(['#', ';']))
+            .map(str::to_owned)
+            .collect()),
+        ProviderFormat::Mrs => Err("inconsistent rule provider parser"),
     }
 }
 
@@ -253,11 +354,8 @@ fn read_mrs(
     behavior: RuleSetBehavior,
     context: &ParserContext,
 ) -> Result<Arc<dyn meow_rules::RuleSet>, &'static str> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_COMPRESSED_MRS + 1).read_to_end(&mut bytes))
-        .map_err(|_| "could not read local .mrs provider")?;
-    if bytes.len() as u64 > MAX_COMPRESSED_MRS || !bytes.starts_with(&ZSTD_MAGIC) {
+    let bytes = read_provider(path)?;
+    if !bytes.starts_with(&ZSTD_MAGIC) {
         return Err("invalid or oversized .mrs provider");
     }
     build_rule_set_from_mrs_with_behavior(&bytes, context, Some(behavior), true)
@@ -278,7 +376,10 @@ pub(super) fn shape(line: &str) -> Option<(&str, Vec<&str>)> {
         logic_dependencies(&body[1..end], &mut providers, 0)?;
         return Some((target, providers));
     }
-    if matches!(kind.trim(), "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX") {
+    if matches!(
+        kind.trim(),
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
+    ) {
         let (pattern, target) = body.rsplit_once(',')?;
         return (!pattern.trim().is_empty() && !target.trim().is_empty())
             .then_some((target.trim(), Vec::new()));
@@ -293,7 +394,7 @@ pub(super) fn shape(line: &str) -> Option<(&str, Vec<&str>)> {
         }
         [
             "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "PROCESS-NAME"
-            | "PROCESS-PATH" | "NETWORK" | "DST-PORT",
+            | "PROCESS-PATH" | "DOMAIN-WILDCARD" | "NETWORK" | "DST-PORT",
             value,
             target,
         ]
@@ -342,9 +443,9 @@ fn logic_dependencies<'a>(
                 }
                 providers.push(name.trim());
             }
-            "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6"
-            | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
-            | "NETWORK" | "DST-PORT"
+            "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "DOMAIN-REGEX"
+            | "IP-CIDR" | "IP-CIDR6" | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX" | "NETWORK" | "DST-PORT"
                 if !body.is_empty() => {}
             _ => return None,
         }

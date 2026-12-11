@@ -1,4 +1,4 @@
-"""Compare a local policy with the reference Mihomo using its own MRS files."""
+"""Compare a local policy with the reference Mihomo using MRS, YAML and text providers."""
 
 import argparse
 import http.client
@@ -47,7 +47,13 @@ def compare(reference, bin_dir, folder):
     cli = bin_dir / "yokaze-cli.exe"
     domains = convert(reference, folder, "domains", "domain", ["+.allowed.test", "exact.test"])
     nets = convert(reference, folder, "nets", "ipcidr", ["127.0.0.1/32", "2001:db8:20::/48"])
-    mappings = ["--mrs", f"domains={domains}", "--mrs", f"nets={nets}"]
+    yaml = folder / "classical.yaml"
+    yaml.write_text("payload:\n  - 'DOMAIN,yaml-provider.test'\n", encoding="utf-8")
+    text = folder / "classical.txt"
+    text.write_text("# fixture\nDOMAIN,text-provider.test\n", encoding="utf-8")
+    binary_mappings = ["--mrs", f"domains={domains}", "--mrs", f"nets={nets}"]
+    other_mappings = ["--mrs", f"yaml-rules={yaml}", "--mrs", f"text-rules={text}"]
+    mappings = binary_mappings + other_mappings
 
     with socket.create_server(("127.0.0.1", 0)) as reservation:
         port = reservation.getsockname()[1]
@@ -59,12 +65,16 @@ def compare(reference, bin_dir, folder):
             "child.allowed.test": "127.0.0.1", "blocked.allowed.test": "127.0.0.1",
             "known-ip.test": "127.0.0.1", "exact.test": "127.0.0.1",
             "compound.test": "127.0.0.1",
+            "yaml-provider.test": "127.0.0.1", "text-provider.test": "127.0.0.1",
         },
         "rule-providers": {
             "domains": {"type": "file", "behavior": "domain", "format": "mrs", "path": domains.name},
             "nets": {"type": "file", "behavior": "ipcidr", "format": "mrs", "path": nets.name},
+            "yaml-rules": {"type": "file", "behavior": "classical", "format": "yaml", "path": yaml.name},
+            "text-rules": {"type": "file", "behavior": "classical", "format": "text", "path": text.name},
         },
         "rules": ["DOMAIN,blocked.allowed.test,REJECT", "RULE-SET,domains,DIRECT",
+                  "RULE-SET,yaml-rules,DIRECT", "RULE-SET,text-rules,DIRECT",
                   "RULE-SET,nets,REJECT,no-resolve", "MATCH,REJECT"],
     }
     examples = []
@@ -90,10 +100,12 @@ def compare(reference, bin_dir, folder):
                         ("blocked.allowed.test", 1, "REJECT", "Domain(blocked.allowed.test)"),
                         ("child.allowed.test", 2, "DIRECT", "RuleSet(domains)"),
                         ("exact.test", 2, "DIRECT", "RuleSet(domains)"),
-                        ("127.0.0.1", 4, "REJECT", "RuleSet(nets)"),
-                        ("known-ip.test", 4, "REJECT", "RuleSet(nets)"),
+                        ("127.0.0.1", 6, "REJECT", "RuleSet(nets)"),
+                        ("known-ip.test", 6, "REJECT", "RuleSet(nets)"),
                         ("compound.test", 3, "DIRECT", None),
-                        ("fallback.test", 5, "REJECT", "Match"),
+                        ("yaml-provider.test", 4, "DIRECT", "RuleSet(yaml-rules)"),
+                        ("text-provider.test", 5, "DIRECT", "RuleSet(text-rules)"),
+                        ("fallback.test", 7, "REJECT", "Match"),
                     ]:
                         if hostname == "127.0.0.1":
                             destination = ["--ip", hostname]
@@ -124,18 +136,18 @@ def compare(reference, bin_dir, folder):
             stop(origin)
 
     result = decision(cli, profile, mappings, "--ip", "2001:db8:20::1")
-    assert (result["line"], result["target"]) == (4, "REJECT"), result
+    assert (result["line"], result["target"]) == (6, "REJECT"), result
     missing = run([cli, "explain-route", profile, "--host", "exact.test"], check=False)
     assert missing.returncode != 0 and "missing local .mrs provider" in missing.stderr, missing.stderr
     corrupt = run([cli, "explain-route", profile, "--host", "exact.test",
-                   "--mrs", f"domains={nets}", "--mrs", f"nets={nets}"], check=False)
+                   "--mrs", f"domains={nets}", "--mrs", f"nets={nets}", *other_mappings], check=False)
     assert corrupt.returncode != 0 and "behavior mismatch" in corrupt.stderr, corrupt.stderr
 
-    config["rules"][3] = "RULE-SET,nets,REJECT"
+    config["rules"][5] = "RULE-SET,nets,REJECT"
     profile.write_text(json.dumps(config), encoding="utf-8")
-    assert decision(cli, profile, mappings, "--host", "fallback.test") == {"result": "needs_ip", "line": 4}
+    assert decision(cli, profile, mappings, "--host", "fallback.test") == {"result": "needs_ip", "line": 6}
     print("IPv6 prefixes, missing providers, behavior mismatch and no-resolve verified")
-    return {"scope": "synthetic_loopback_mrs_and_rules", "cases": examples,
+    return {"scope": "synthetic_loopback_mrs_yaml_and_text_rules", "cases": examples,
             "additional": ["ipv6_prefix", "missing_mrs", "mrs_behavior_mismatch", "no_resolve"]}
 
 
