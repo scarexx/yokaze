@@ -104,6 +104,8 @@ pub struct ControlStatus {
     pub uplink_index: Option<u32>,
     pub proxy_address: Option<std::net::SocketAddr>,
     pub protection: ProtectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_guard_lab: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

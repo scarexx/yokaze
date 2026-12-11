@@ -58,6 +58,7 @@ def compare(reference, bin_dir, folder):
         "hosts": {
             "child.allowed.test": "127.0.0.1", "blocked.allowed.test": "127.0.0.1",
             "known-ip.test": "127.0.0.1", "exact.test": "127.0.0.1",
+            "compound.test": "127.0.0.1",
         },
         "rule-providers": {
             "domains": {"type": "file", "behavior": "domain", "format": "mrs", "path": domains.name},
@@ -66,10 +67,13 @@ def compare(reference, bin_dir, folder):
         "rules": ["DOMAIN,blocked.allowed.test,REJECT", "RULE-SET,domains,DIRECT",
                   "RULE-SET,nets,REJECT,no-resolve", "MATCH,REJECT"],
     }
-    profile.write_text(json.dumps(config), encoding="utf-8")
+    examples = []
     with subprocess.Popen([bin_dir / "yokaze-cdn-lab.exe", "serve"], **PROCESS_OPTIONS) as origin:
         try:
             origin_port = urlsplit(ready_line(origin)).port
+            compound = f"AND,((DOMAIN,compound.test),(NETWORK,tcp),(DST-PORT,{origin_port})),DIRECT"
+            config["rules"].insert(2, compound)
+            profile.write_text(json.dumps(config), encoding="utf-8")
             with subprocess.Popen([reference, "-d", folder, "-f", profile], **PROCESS_OPTIONS) as server:
                 try:
                     deadline = time.monotonic() + 10
@@ -86,9 +90,10 @@ def compare(reference, bin_dir, folder):
                         ("blocked.allowed.test", 1, "REJECT", "Domain(blocked.allowed.test)"),
                         ("child.allowed.test", 2, "DIRECT", "RuleSet(domains)"),
                         ("exact.test", 2, "DIRECT", "RuleSet(domains)"),
-                        ("127.0.0.1", 3, "REJECT", "RuleSet(nets)"),
-                        ("known-ip.test", 3, "REJECT", "RuleSet(nets)"),
-                        ("fallback.test", 4, "REJECT", "Match"),
+                        ("127.0.0.1", 4, "REJECT", "RuleSet(nets)"),
+                        ("known-ip.test", 4, "REJECT", "RuleSet(nets)"),
+                        ("compound.test", 3, "DIRECT", None),
+                        ("fallback.test", 5, "REJECT", "Match"),
                     ]:
                         if hostname == "127.0.0.1":
                             destination = ["--ip", hostname]
@@ -96,12 +101,15 @@ def compare(reference, bin_dir, folder):
                             destination = ["--host", hostname]
                             if hostname in config["hosts"]:
                                 destination += ["--ip", config["hosts"][hostname]]
-                        result = decision(cli, profile, mappings, *destination)
+                        result = decision(cli, profile, mappings, *destination, "--network", "tcp",
+                                          "--destination-port", str(origin_port))
                         assert (result["line"], result["target"]) == (line, target), result
                         actual = reference_status(port, hostname, origin_port)
                         assert (actual == 200) == (target == "DIRECT"), (hostname, actual)
-                        print(f"{hostname}: Nexus rule {line} {target}, Mihomo HTTP {actual or 'closed'}")
-                        expected_log_fragments.append(f"{hostname}:{origin_port} match {rule} using {target}")
+                        print(f"{hostname}: Yokaze rule {line} {target}, Mihomo HTTP {actual or 'closed'}")
+                        if rule is not None:
+                            expected_log_fragments.append(f"{hostname}:{origin_port} match {rule} using {target}")
+                        examples.append({"case": hostname, "rule_line": line, "target": target, "mihomo_http": actual})
                 except Exception:
                     stop(server)
                     print(*server.communicate())
@@ -110,29 +118,36 @@ def compare(reference, bin_dir, folder):
                     stop(server)
                 log, errors = server.communicate()
                 assert all(message in log for message in expected_log_fragments), (log, errors)
+                assert any(f"compound.test:{origin_port} match" in row and "using DIRECT" in row
+                           for row in log.splitlines()), log
         finally:
             stop(origin)
 
     result = decision(cli, profile, mappings, "--ip", "2001:db8:20::1")
-    assert (result["line"], result["target"]) == (3, "REJECT"), result
+    assert (result["line"], result["target"]) == (4, "REJECT"), result
     missing = run([cli, "explain-route", profile, "--host", "exact.test"], check=False)
     assert missing.returncode != 0 and "missing local .mrs provider" in missing.stderr, missing.stderr
     corrupt = run([cli, "explain-route", profile, "--host", "exact.test",
                    "--mrs", f"domains={nets}", "--mrs", f"nets={nets}"], check=False)
     assert corrupt.returncode != 0 and "behavior mismatch" in corrupt.stderr, corrupt.stderr
 
-    config["rules"][2] = "RULE-SET,nets,REJECT"
+    config["rules"][3] = "RULE-SET,nets,REJECT"
     profile.write_text(json.dumps(config), encoding="utf-8")
-    assert decision(cli, profile, mappings, "--host", "fallback.test") == {"result": "needs_ip", "line": 3}
+    assert decision(cli, profile, mappings, "--host", "fallback.test") == {"result": "needs_ip", "line": 4}
     print("IPv6 prefixes, missing providers, behavior mismatch and no-resolve verified")
+    return {"scope": "synthetic_loopback_mrs_and_rules", "cases": examples,
+            "additional": ["ipv6_prefix", "missing_mrs", "mrs_behavior_mismatch", "no_resolve"]}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mihomo", required=True, type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     executable = args.mihomo.resolve()
     print(run([executable, "-v"]).stdout.splitlines()[0])
     with TemporaryDirectory(prefix="nexus-rule-interop-") as directory:
-        compare(executable, args.bin_dir.resolve(), Path(directory))
+        result = compare(executable, args.bin_dir.resolve(), Path(directory))
+    if args.report:
+        args.report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

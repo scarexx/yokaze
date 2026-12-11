@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 experimental-wfp-redirect = ["dep:vpn-driver-contract"]
+experimental-persistent-guard = []
 
 [dependencies]
 clap.workspace = true

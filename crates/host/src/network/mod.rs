@@ -22,6 +22,7 @@ use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 mod filters;
 pub mod journal;
 pub mod owners;
+mod subscription_refresh;
 mod tun_policy;
 mod uplink;
 mod wintun;
@@ -37,6 +38,8 @@ pub enum Backend {
         routes: Option<journal::Configuration>,
         #[serde(default)]
         guard_apps: Vec<PathBuf>,
+        #[serde(default)]
+        persistent_guard_lab: bool,
         uplink_index: Option<u32>,
         #[serde(default)]
         uplink_candidates: Vec<u32>,
@@ -74,6 +77,15 @@ pub struct TransitionCounts {
     pub switches: u64,
 }
 
+#[derive(Serialize)]
+pub struct WintunPreflight {
+    dll_verified: bool,
+    pub scoped_routes: bool,
+    physical_binding_configured: bool,
+    pub approved_uplink_up: bool,
+    remnawave_configured: bool,
+}
+
 pub struct NetworkLifecycle {
     config: NetworkConfig,
     profile: CoreConfig,
@@ -83,6 +95,8 @@ pub struct NetworkLifecycle {
     bridge: Option<PacketBridge>,
     routes: Option<journal::RouteLease>,
     guard: Option<filters::AppGuard>,
+    #[cfg(feature = "experimental-persistent-guard")]
+    persistent_guard: Option<filters::persistent::PersistentGuard>,
     live: Option<Arc<crate::policy::LivePolicy>>,
     maintenance: JoinSet<()>,
     selected: Option<String>,
@@ -150,14 +164,38 @@ impl NetworkLifecycle {
             return Err(io::Error::other("invalid Remnawave profile catalog"));
         }
         if let Backend::Wintun {
-            routes: Some(routes),
+            routes,
+            uplink_index,
+            uplink_candidates,
+            guard_apps,
+            persistent_guard_lab,
             ..
         } = &config.backend
-            && !routes.journal.is_absolute()
         {
-            return Err(io::Error::other(
-                "network journal requires an absolute path",
-            ));
+            if *persistent_guard_lab
+                && (!cfg!(feature = "experimental-persistent-guard")
+                    || guard_apps.is_empty()
+                    || routes.is_none())
+            {
+                return Err(io::Error::other(
+                    "persistent guard requires a dedicated lab build, scoped routes and explicit apps",
+                ));
+            }
+            if let Some(routes) = routes {
+                routes.validate()?;
+                if uplink_index.is_none() {
+                    return Err(io::Error::other(
+                        "routing traffic into Wintun requires an explicit physical uplink",
+                    ));
+                }
+            }
+            if uplink_candidates.len() > 8
+                || uplink_candidates.contains(&0)
+                || *uplink_index == Some(0)
+                || (uplink_index.is_none() && !uplink_candidates.is_empty())
+            {
+                return Err(io::Error::other("invalid Wintun uplink configuration"));
+            }
         }
         Ok(Self {
             config,
@@ -168,6 +206,8 @@ impl NetworkLifecycle {
             bridge: None,
             routes: None,
             guard: None,
+            #[cfg(feature = "experimental-persistent-guard")]
+            persistent_guard: None,
             live: None,
             maintenance: JoinSet::new(),
             selected: None,
@@ -175,6 +215,61 @@ impl NetworkLifecycle {
             rollback_pending: false,
             counts: TransitionCounts::default(),
         })
+    }
+
+    pub fn wintun_preflight(&self) -> io::Result<WintunPreflight> {
+        let Backend::Wintun {
+            dll,
+            routes,
+            uplink_index,
+            uplink_candidates,
+            ..
+        } = &self.config.backend
+        else {
+            return Err(io::Error::other(
+                "preflight requires a Wintun configuration",
+            ));
+        };
+        verify_wintun(dll)?;
+        let existing_luid = wintun::existing_luid()?.unwrap_or_default();
+        let approved_uplink_up = if let Some(index) = uplink_index {
+            uplink::PhysicalEgress::new(*index, uplink_candidates, existing_luid)?
+                .current_index()
+                .is_some()
+        } else {
+            false
+        };
+        Ok(WintunPreflight {
+            dll_verified: true,
+            scoped_routes: routes.is_some(),
+            physical_binding_configured: uplink_index.is_some(),
+            approved_uplink_up,
+            remnawave_configured: self.config.remnawave.is_some(),
+        })
+    }
+
+    pub fn uses_wintun(&self) -> bool {
+        matches!(&self.config.backend, Backend::Wintun { .. })
+    }
+
+    pub fn adapter_luid(&self) -> Option<u64> {
+        self.adapter.as_ref().map(PersistentAdapter::luid)
+    }
+
+    pub fn captures_address(&self, ip: std::net::IpAddr) -> bool {
+        matches!(&self.config.backend, Backend::Wintun { routes: Some(routes), .. } if routes.captures(ip))
+    }
+
+    pub async fn refresh_subscription(
+        &self,
+        source: &Path,
+    ) -> io::Result<vpn_subscription::Preview> {
+        let options = self
+            .config
+            .remnawave
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no Remnawave profile configured"))?;
+        subscription_refresh::refresh(options, self.profile.clone(), source).await
     }
 
     pub async fn connect(&mut self, candidate: Option<&str>) -> io::Result<()> {
@@ -192,11 +287,6 @@ impl NetworkLifecycle {
             ..
         } = &self.config.backend
         {
-            if routes.is_some() && uplink_index.is_none() {
-                return Err(io::Error::other(
-                    "routing traffic into Wintun requires an explicit physical uplink",
-                ));
-            }
             if self.adapter.is_none() {
                 self.adapter = Some(PersistentAdapter::open_or_create(dll)?);
             }
@@ -266,10 +356,29 @@ impl NetworkLifecycle {
             if let Some(adapter) = &self.adapter {
                 self.bridge = Some(PacketBridge::start(adapter, core.tun_handle())?);
                 if let Backend::Wintun {
-                    routes, guard_apps, ..
+                    routes,
+                    guard_apps,
+                    persistent_guard_lab,
+                    ..
                 } = &self.config.backend
                 {
-                    self.guard = filters::AppGuard::install(adapter.luid(), guard_apps)?;
+                    if !persistent_guard_lab {
+                        self.guard = filters::AppGuard::install(adapter.luid(), guard_apps)?;
+                    }
+                    #[cfg(feature = "experimental-persistent-guard")]
+                    if *persistent_guard_lab {
+                        let guard = self.persistent_guard.insert(
+                            filters::persistent::PersistentGuard::install(
+                                adapter.luid(),
+                                guard_apps,
+                            )?,
+                        );
+                        if !guard.ready() {
+                            return Err(io::Error::other(
+                                "persistent guard temporary permit could not be installed",
+                            ));
+                        }
+                    }
                     if let Some(config) = routes {
                         let lease = self
                             .routes
@@ -372,6 +481,14 @@ impl NetworkLifecycle {
             self.routes = None;
         }
         self.guard = None;
+        #[cfg(feature = "experimental-persistent-guard")]
+        if let Some(guard) = &mut self.persistent_guard {
+            if let Err(error) = guard.remove() {
+                self.rollback_pending = true;
+                return Err(error);
+            }
+            self.persistent_guard = None;
+        }
         self.maintenance.shutdown().await;
         self.live = None;
         let bridge_result = if let Some(bridge) = self.bridge.take() {
@@ -584,6 +701,16 @@ impl NetworkLifecycle {
             } else {
                 ProtectionState::Inactive
             },
+            persistent_guard_lab: {
+                #[cfg(feature = "experimental-persistent-guard")]
+                {
+                    self.persistent_guard.as_ref().map(|_| true)
+                }
+                #[cfg(not(feature = "experimental-persistent-guard"))]
+                {
+                    None
+                }
+            },
             uplink_index: self
                 .physical
                 .as_ref()
@@ -607,6 +734,11 @@ async fn receive_control(
 
 pub fn verify_wintun(path: &Path) -> io::Result<()> {
     wintun::verify(path)
+}
+
+#[cfg(feature = "experimental-persistent-guard")]
+pub fn recover_persistent_guard() -> io::Result<usize> {
+    filters::persistent::recover()
 }
 
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path, max: u64) -> io::Result<T> {

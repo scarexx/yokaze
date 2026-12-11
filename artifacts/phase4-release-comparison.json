@@ -1,0 +1,3032 @@
+{
+  "schema": 1,
+  "scope": "loopback_tcp_vless_and_explicit_http_proxy",
+  "system": "Windows",
+  "architecture": "AMD64",
+  "logical_cpus": 12,
+  "reference_xray": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)",
+  "reference_mihomo": "Mihomo Meta v1.19.34 windows amd64 with go1.26.11 Wed Nov 11 06:48:41 UTC 2026",
+  "cases": {
+    "direct": {
+      "schema": 1,
+      "duration_seconds": 24.017,
+      "traffic_path": "system_routes",
+      "idle_seconds_requested": 4.0,
+      "tracks": {
+        "udp_native": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 1.563,
+            "p95": 1.864,
+            "p99": 13.274
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": null,
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "system_resolver": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 1.13,
+            "p95": 1.351,
+            "p99": 13.03
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": null,
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_held": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 1.082,
+            "p95": 1.301,
+            "p99": 18.531
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 16.727,
+            "p95": 16.727,
+            "p99": 16.727
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_new": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 1.103,
+            "p95": 1.523,
+            "p99": 18.981
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 0.859,
+            "p95": 1.059,
+            "p99": 16.12
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "websocket": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 0.999,
+            "p95": 1.208,
+            "p99": 21.758
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 18.834,
+            "p95": 18.834,
+            "p99": 18.834
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 6.222,
+            "p95": 24.698,
+            "p99": 24.698
+          },
+          "ttfb_ms": {
+            "p50": 3.517,
+            "p95": 20.197,
+            "p99": 20.197
+          },
+          "last_byte_ms": {
+            "p50": 6.194,
+            "p95": 24.666,
+            "p99": 24.666
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 317.418,
+            "p95": 359.446,
+            "p99": 359.446
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 15.333,
+            "p95": 23.961,
+            "p99": 23.961
+          },
+          "ttfb_ms": {
+            "p50": 4.995,
+            "p95": 12.896,
+            "p99": 12.896
+          },
+          "last_byte_ms": {
+            "p50": 15.31,
+            "p95": 23.932,
+            "p99": 23.932
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 537.652,
+            "p95": 678.235,
+            "p99": 678.235
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 44.185,
+            "p95": 66.411,
+            "p99": 66.411
+          },
+          "ttfb_ms": {
+            "p50": 10.639,
+            "p95": 13.891,
+            "p99": 13.891
+          },
+          "last_byte_ms": {
+            "p50": 44.161,
+            "p95": 66.391,
+            "p99": 66.391
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 630.25,
+            "p95": 999.87,
+            "p99": 999.87
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 26.033,
+            "p95": 46.392,
+            "p99": 46.392
+          },
+          "ttfb_ms": {
+            "p50": 6.712,
+            "p95": 40.076,
+            "p99": 40.076
+          },
+          "last_byte_ms": {
+            "p50": 26.014,
+            "p95": 46.373,
+            "p99": 46.373
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 77.313,
+            "p95": 82.513,
+            "p99": 82.513
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 57.83,
+            "p95": 67.348,
+            "p99": 67.348
+          },
+          "ttfb_ms": {
+            "p50": 17.107,
+            "p95": 43.01,
+            "p99": 43.01
+          },
+          "last_byte_ms": {
+            "p50": 57.807,
+            "p95": 67.333,
+            "p99": 67.333
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 143.072,
+            "p95": 149.866,
+            "p99": 149.866
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 123.081,
+            "p95": 134.722,
+            "p99": 134.722
+          },
+          "ttfb_ms": {
+            "p50": 18.885,
+            "p95": 42.835,
+            "p99": 42.835
+          },
+          "last_byte_ms": {
+            "p50": 123.061,
+            "p95": 134.698,
+            "p99": 134.698
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 264.099,
+            "p95": 321.525,
+            "p99": 321.525
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 15.392,
+            "p95": 15.392,
+            "p99": 15.392
+          },
+          "ttfb_ms": {
+            "p50": 9.983,
+            "p95": 9.983,
+            "p99": 9.983
+          },
+          "last_byte_ms": {
+            "p50": 15.347,
+            "p95": 15.347,
+            "p99": 15.347
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 136.65,
+            "p95": 136.65,
+            "p99": 136.65
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 33.031,
+            "p95": 33.031,
+            "p99": 33.031
+          },
+          "ttfb_ms": {
+            "p50": 11.543,
+            "p95": 11.543,
+            "p99": 11.543
+          },
+          "last_byte_ms": {
+            "p50": 32.994,
+            "p95": 32.994,
+            "p99": 32.994
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 254.247,
+            "p95": 254.247,
+            "p99": 254.247
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 41.903,
+            "p95": 41.903,
+            "p99": 41.903
+          },
+          "ttfb_ms": {
+            "p50": 14.89,
+            "p95": 14.89,
+            "p99": 14.89
+          },
+          "last_byte_ms": {
+            "p50": 41.875,
+            "p95": 41.875,
+            "p99": 41.875
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 801.3,
+            "p95": 801.3,
+            "p99": 801.3
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 52.034,
+            "p95": 52.034,
+            "p99": 52.034
+          },
+          "ttfb_ms": {
+            "p50": 43.409,
+            "p95": 43.409,
+            "p99": 43.409
+          },
+          "last_byte_ms": {
+            "p50": 52.007,
+            "p95": 52.007,
+            "p99": 52.007
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 40.324,
+            "p95": 40.324,
+            "p99": 40.324
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 75.208,
+            "p95": 75.208,
+            "p99": 75.208
+          },
+          "ttfb_ms": {
+            "p50": 47.152,
+            "p95": 47.152,
+            "p99": 47.152
+          },
+          "last_byte_ms": {
+            "p50": 75.181,
+            "p95": 75.181,
+            "p99": 75.181
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 111.579,
+            "p95": 111.579,
+            "p99": 111.579
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 109.189,
+            "p95": 109.189,
+            "p99": 109.189
+          },
+          "ttfb_ms": {
+            "p50": 47.071,
+            "p95": 47.071,
+            "p99": 47.071
+          },
+          "last_byte_ms": {
+            "p50": 109.165,
+            "p95": 109.165,
+            "p99": 109.165
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 307.373,
+            "p95": 307.373,
+            "p99": 307.373
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        }
+      },
+      "reconnects": {
+        "tcp_held": 0,
+        "websocket": 0
+      },
+      "lost_held_channels": {},
+      "udp_no_echo": 0,
+      "xudp_verified": false,
+      "resource_trends": {},
+      "resource_samples": [],
+      "pass": true,
+      "idle_resources": null,
+      "exit_code": 0
+    },
+    "xray": {
+      "schema": 1,
+      "duration_seconds": 24.012,
+      "traffic_path": "explicit_http_proxy",
+      "idle_seconds_requested": 4.0,
+      "tracks": {
+        "system_resolver": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 10.457,
+            "p95": 14.927,
+            "p99": 17.916
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": null,
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_held": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 10.428,
+            "p95": 15.524,
+            "p99": 17.894
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 11.638,
+            "p95": 11.638,
+            "p99": 11.638
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_new": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 2.327,
+            "p95": 11.256,
+            "p99": 15.963
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 1.076,
+            "p95": 4.655,
+            "p99": 11.073
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "websocket": {
+          "samples": 21,
+          "successes": 21,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 1.149,
+            "p95": 6.383,
+            "p99": 18.902
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 16.278,
+            "p95": 16.278,
+            "p99": 16.278
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 6.013,
+            "p95": 25.32,
+            "p99": 25.32
+          },
+          "ttfb_ms": {
+            "p50": 3.545,
+            "p95": 20.876,
+            "p99": 20.876
+          },
+          "last_byte_ms": {
+            "p50": 5.981,
+            "p95": 25.298,
+            "p99": 25.298
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 321.491,
+            "p95": 376.975,
+            "p99": 376.975
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 15.566,
+            "p95": 51.878,
+            "p99": 51.878
+          },
+          "ttfb_ms": {
+            "p50": 4.955,
+            "p95": 18.453,
+            "p99": 18.453
+          },
+          "last_byte_ms": {
+            "p50": 15.538,
+            "p95": 51.844,
+            "p99": 51.844
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 514.096,
+            "p95": 636.494,
+            "p99": 636.494
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 42.052,
+            "p95": 120.339,
+            "p99": 120.339
+          },
+          "ttfb_ms": {
+            "p50": 11.381,
+            "p95": 33.4,
+            "p99": 33.4
+          },
+          "last_byte_ms": {
+            "p50": 42.031,
+            "p95": 120.306,
+            "p99": 120.306
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 742.746,
+            "p95": 947.632,
+            "p99": 947.632
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 42.418,
+            "p95": 128.234,
+            "p99": 128.234
+          },
+          "ttfb_ms": {
+            "p50": 7.036,
+            "p95": 50.7,
+            "p99": 50.7
+          },
+          "last_byte_ms": {
+            "p50": 42.403,
+            "p95": 128.205,
+            "p99": 128.205
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 49.268,
+            "p95": 57.136,
+            "p99": 57.136
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 61.158,
+            "p95": 173.298,
+            "p99": 173.298
+          },
+          "ttfb_ms": {
+            "p50": 17.205,
+            "p95": 47.107,
+            "p99": 47.107
+          },
+          "last_byte_ms": {
+            "p50": 61.138,
+            "p95": 173.264,
+            "p99": 173.264
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 132.895,
+            "p95": 147.98,
+            "p99": 147.98
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 99.469,
+            "p95": 249.927,
+            "p99": 249.927
+          },
+          "ttfb_ms": {
+            "p50": 19.437,
+            "p95": 49.105,
+            "p99": 49.105
+          },
+          "last_byte_ms": {
+            "p50": 99.446,
+            "p95": 249.897,
+            "p99": 249.897
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 301.875,
+            "p95": 364.046,
+            "p99": 364.046
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 21.743,
+            "p95": 21.743,
+            "p99": 21.743
+          },
+          "ttfb_ms": {
+            "p50": 19.196,
+            "p95": 19.196,
+            "p99": 19.196
+          },
+          "last_byte_ms": {
+            "p50": 21.594,
+            "p95": 21.594,
+            "p99": 21.594
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 97.116,
+            "p95": 97.116,
+            "p99": 97.116
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 36.136,
+            "p95": 36.136,
+            "p99": 36.136
+          },
+          "ttfb_ms": {
+            "p50": 21.487,
+            "p95": 21.487,
+            "p99": 21.487
+          },
+          "last_byte_ms": {
+            "p50": 36.105,
+            "p95": 36.105,
+            "p99": 36.105
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 232.336,
+            "p95": 232.336,
+            "p99": 232.336
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 60.059,
+            "p95": 60.059,
+            "p99": 60.059
+          },
+          "ttfb_ms": {
+            "p50": 26.098,
+            "p95": 26.098,
+            "p99": 26.098
+          },
+          "last_byte_ms": {
+            "p50": 60.028,
+            "p95": 60.028,
+            "p99": 60.028
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 558.975,
+            "p95": 558.975,
+            "p99": 558.975
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 75.347,
+            "p95": 75.347,
+            "p99": 75.347
+          },
+          "ttfb_ms": {
+            "p50": 60.9,
+            "p95": 60.9,
+            "p99": 60.9
+          },
+          "last_byte_ms": {
+            "p50": 75.32,
+            "p95": 75.32,
+            "p99": 75.32
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 27.843,
+            "p95": 27.843,
+            "p99": 27.843
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 99.192,
+            "p95": 99.192,
+            "p99": 99.192
+          },
+          "ttfb_ms": {
+            "p50": 62.04,
+            "p95": 62.04,
+            "p99": 62.04
+          },
+          "last_byte_ms": {
+            "p50": 99.172,
+            "p95": 99.172,
+            "p99": 99.172
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 84.587,
+            "p95": 84.587,
+            "p99": 84.587
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 146.501,
+            "p95": 146.501,
+            "p99": 146.501
+          },
+          "ttfb_ms": {
+            "p50": 61.57,
+            "p95": 61.57,
+            "p99": 61.57
+          },
+          "last_byte_ms": {
+            "p50": 146.476,
+            "p95": 146.476,
+            "p99": 146.476
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 229.078,
+            "p95": 229.078,
+            "p99": 229.078
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        }
+      },
+      "reconnects": {
+        "tcp_held": 0,
+        "websocket": 0
+      },
+      "lost_held_channels": {},
+      "udp_no_echo": null,
+      "xudp_verified": false,
+      "resource_trends": {
+        "cpu_percent": {
+          "start": 6.2,
+          "end": 0.0,
+          "peak": 6.2,
+          "delta": -6.2,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 3.0,
+            "p99": 6.2
+          }
+        },
+        "rss_bytes": {
+          "start": 25497600,
+          "end": 27156480,
+          "peak": 27156480,
+          "delta": 1658880,
+          "distribution": {
+            "p50": 26378240,
+            "p95": 27086848,
+            "p99": 27156480
+          }
+        },
+        "handles": {
+          "start": 197,
+          "end": 199,
+          "peak": 207,
+          "delta": 2,
+          "distribution": {
+            "p50": 197,
+            "p95": 199,
+            "p99": 207
+          }
+        },
+        "threads": {
+          "start": 14,
+          "end": 14,
+          "peak": 14,
+          "delta": 0,
+          "distribution": {
+            "p50": 14,
+            "p95": 14,
+            "p99": 14
+          }
+        },
+        "established_tcp": {
+          "start": 16,
+          "end": 15,
+          "peak": 21,
+          "delta": -1,
+          "distribution": {
+            "p50": 16,
+            "p95": 17,
+            "p99": 21
+          }
+        },
+        "inet_sockets": {
+          "start": 18,
+          "end": 20,
+          "peak": 27,
+          "delta": 2,
+          "distribution": {
+            "p50": 18,
+            "p95": 24,
+            "p99": 27
+          }
+        }
+      },
+      "resource_samples": [
+        {
+          "at_seconds": 1.229,
+          "cpu_percent": 6.2,
+          "rss_bytes": 25497600,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 2.248,
+          "cpu_percent": 0.0,
+          "rss_bytes": 25649152,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 3.274,
+          "cpu_percent": 0.0,
+          "rss_bytes": 25694208,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 4.294,
+          "cpu_percent": 0.0,
+          "rss_bytes": 25927680,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 5.318,
+          "cpu_percent": 0.0,
+          "rss_bytes": 25939968,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 6.337,
+          "cpu_percent": 0.0,
+          "rss_bytes": 25964544,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 7.363,
+          "cpu_percent": 1.5,
+          "rss_bytes": 26128384,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 14,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 8.385,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26136576,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 16
+        },
+        {
+          "at_seconds": 9.412,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26161152,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 10.438,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26349568,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 11.451,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26370048,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 12.473,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26378240,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 13.499,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26406912,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 14.525,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26406912,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 15.548,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26406912,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 16.572,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26406912,
+          "threads": 14,
+          "handles": 193,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 17.589,
+          "cpu_percent": 1.5,
+          "rss_bytes": 26992640,
+          "threads": 14,
+          "handles": 207,
+          "established_tcp": 21,
+          "inet_sockets": 27
+        },
+        {
+          "at_seconds": 18.613,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26992640,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 17,
+          "inet_sockets": 24
+        },
+        {
+          "at_seconds": 19.645,
+          "cpu_percent": 0.0,
+          "rss_bytes": 26992640,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 17,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 20.68,
+          "cpu_percent": 3.0,
+          "rss_bytes": 27058176,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 17,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 21.697,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27082752,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 17,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 22.735,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27086848,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 17,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 23.77,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27156480,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 15,
+          "inet_sockets": 20
+        }
+      ],
+      "pass": true,
+      "idle_resources": {
+        "cpu_percent": {
+          "start": 0.0,
+          "end": 0.0,
+          "peak": 0.0,
+          "delta": 0.0,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        },
+        "rss_bytes": {
+          "start": 23728128,
+          "end": 23728128,
+          "peak": 23728128,
+          "delta": 0,
+          "distribution": {
+            "p50": 23728128,
+            "p95": 23728128,
+            "p99": 23728128
+          }
+        },
+        "handles": {
+          "start": 173,
+          "end": 173,
+          "peak": 173,
+          "delta": 0,
+          "distribution": {
+            "p50": 173,
+            "p95": 173,
+            "p99": 173
+          }
+        },
+        "threads": {
+          "start": 14,
+          "end": 14,
+          "peak": 14,
+          "delta": 0,
+          "distribution": {
+            "p50": 14,
+            "p95": 14,
+            "p99": 14
+          }
+        },
+        "established_tcp": {
+          "start": 0,
+          "end": 0,
+          "peak": 0,
+          "delta": 0,
+          "distribution": {
+            "p50": 0,
+            "p95": 0,
+            "p99": 0
+          }
+        },
+        "inet_sockets": {
+          "start": 1,
+          "end": 1,
+          "peak": 1,
+          "delta": 0,
+          "distribution": {
+            "p50": 1,
+            "p95": 1,
+            "p99": 1
+          }
+        }
+      },
+      "exit_code": 0
+    },
+    "mihomo": {
+      "schema": 1,
+      "duration_seconds": 24.016,
+      "traffic_path": "explicit_http_proxy",
+      "idle_seconds_requested": 4.0,
+      "tracks": {
+        "system_resolver": {
+          "samples": 20,
+          "successes": 20,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 0.97,
+            "p95": 21.709,
+            "p99": 33.652
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": null,
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_held": {
+          "samples": 20,
+          "successes": 20,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 3.917,
+            "p95": 25.343,
+            "p99": 65.489
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 21.522,
+            "p95": 21.522,
+            "p99": 21.522
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_new": {
+          "samples": 20,
+          "successes": 20,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 9.019,
+            "p95": 27.042,
+            "p99": 29.682
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 2.991,
+            "p95": 20.688,
+            "p99": 22.339
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "websocket": {
+          "samples": 20,
+          "successes": 20,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 4.168,
+            "p95": 34.261,
+            "p99": 37.529
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 29.146,
+            "p95": 29.146,
+            "p99": 29.146
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 10.374,
+            "p95": 44.785,
+            "p99": 44.785
+          },
+          "ttfb_ms": {
+            "p50": 8.23,
+            "p95": 39.694,
+            "p99": 39.694
+          },
+          "last_byte_ms": {
+            "p50": 10.334,
+            "p95": 44.746,
+            "p99": 44.746
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 112.725,
+            "p95": 317.741,
+            "p99": 317.741
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 24.334,
+            "p95": 55.744,
+            "p99": 55.744
+          },
+          "ttfb_ms": {
+            "p50": 9.455,
+            "p95": 32.812,
+            "p99": 32.812
+          },
+          "last_byte_ms": {
+            "p50": 24.298,
+            "p95": 55.709,
+            "p99": 55.709
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 232.605,
+            "p95": 531.564,
+            "p99": 531.564
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 78.819,
+            "p95": 113.073,
+            "p99": 113.073
+          },
+          "ttfb_ms": {
+            "p50": 21.758,
+            "p95": 38.204,
+            "p99": 38.204
+          },
+          "last_byte_ms": {
+            "p50": 78.794,
+            "p95": 113.035,
+            "p99": 113.035
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 400.836,
+            "p95": 722.997,
+            "p99": 722.997
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:262144": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 91.028,
+            "p95": 113.046,
+            "p99": 113.046
+          },
+          "ttfb_ms": {
+            "p50": 17.624,
+            "p95": 79.67,
+            "p99": 79.67
+          },
+          "last_byte_ms": {
+            "p50": 90.994,
+            "p95": 113.018,
+            "p99": 113.018
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 22.122,
+            "p95": 41.037,
+            "p99": 41.037
+          },
+          "body_bytes": 1572864,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:1048576": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 123.854,
+            "p95": 164.344,
+            "p99": 164.344
+          },
+          "ttfb_ms": {
+            "p50": 29.513,
+            "p95": 79.668,
+            "p99": 79.668
+          },
+          "last_byte_ms": {
+            "p50": 123.821,
+            "p95": 164.219,
+            "p99": 164.219
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 65.786,
+            "p95": 118.333,
+            "p99": 118.333
+          },
+          "body_bytes": 6291456,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:4194304": {
+          "samples": 6,
+          "successes": 6,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 181.955,
+            "p95": 246.118,
+            "p99": 246.118
+          },
+          "ttfb_ms": {
+            "p50": 34.495,
+            "p95": 77.946,
+            "p99": 77.946
+          },
+          "last_byte_ms": {
+            "p50": 181.924,
+            "p95": 246.087,
+            "p99": 246.087
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 158.348,
+            "p95": 279.699,
+            "p99": 279.699
+          },
+          "body_bytes": 25165824,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 39.823,
+            "p95": 39.823,
+            "p99": 39.823
+          },
+          "ttfb_ms": {
+            "p50": 29.451,
+            "p95": 29.451,
+            "p99": 29.451
+          },
+          "last_byte_ms": {
+            "p50": 39.786,
+            "p95": 39.786,
+            "p99": 39.786
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 52.71,
+            "p95": 52.71,
+            "p99": 52.71
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 62.199,
+            "p95": 62.199,
+            "p99": 62.199
+          },
+          "ttfb_ms": {
+            "p50": 46.056,
+            "p95": 46.056,
+            "p99": 46.056
+          },
+          "last_byte_ms": {
+            "p50": 62.167,
+            "p95": 62.167,
+            "p99": 62.167
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 134.938,
+            "p95": 134.938,
+            "p99": 134.938
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 146.479,
+            "p95": 146.479,
+            "p99": 146.479
+          },
+          "ttfb_ms": {
+            "p50": 61.537,
+            "p95": 61.537,
+            "p99": 61.537
+          },
+          "last_byte_ms": {
+            "p50": 146.447,
+            "p95": 146.447,
+            "p99": 146.447
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 229.124,
+            "p95": 229.124,
+            "p99": 229.124
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 165.518,
+            "p95": 165.518,
+            "p99": 165.518
+          },
+          "ttfb_ms": {
+            "p50": 122.122,
+            "p95": 122.122,
+            "p99": 122.122
+          },
+          "last_byte_ms": {
+            "p50": 165.487,
+            "p95": 165.487,
+            "p99": 165.487
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 12.673,
+            "p95": 12.673,
+            "p99": 12.673
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 222.344,
+            "p95": 222.344,
+            "p99": 222.344
+          },
+          "ttfb_ms": {
+            "p50": 142.862,
+            "p95": 142.862,
+            "p99": 142.862
+          },
+          "last_byte_ms": {
+            "p50": 222.311,
+            "p95": 222.311,
+            "p99": 222.311
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 37.734,
+            "p95": 37.734,
+            "p99": 37.734
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 331.975,
+            "p95": 331.975,
+            "p99": 331.975
+          },
+          "ttfb_ms": {
+            "p50": 115.875,
+            "p95": 115.875,
+            "p99": 115.875
+          },
+          "last_byte_ms": {
+            "p50": 331.944,
+            "p95": 331.944,
+            "p99": 331.944
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 101.084,
+            "p95": 101.084,
+            "p99": 101.084
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        }
+      },
+      "reconnects": {
+        "tcp_held": 0,
+        "websocket": 0
+      },
+      "lost_held_channels": {},
+      "udp_no_echo": null,
+      "xudp_verified": false,
+      "resource_trends": {
+        "cpu_percent": {
+          "start": 0.0,
+          "end": 1.5,
+          "peak": 6.0,
+          "delta": 1.5,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 4.6,
+            "p99": 6.0
+          }
+        },
+        "rss_bytes": {
+          "start": 27774976,
+          "end": 29392896,
+          "peak": 29392896,
+          "delta": 1617920,
+          "distribution": {
+            "p50": 28450816,
+            "p95": 29388800,
+            "p99": 29392896
+          }
+        },
+        "handles": {
+          "start": 201,
+          "end": 210,
+          "peak": 217,
+          "delta": 9,
+          "distribution": {
+            "p50": 199,
+            "p95": 210,
+            "p99": 217
+          }
+        },
+        "threads": {
+          "start": 14,
+          "end": 15,
+          "peak": 15,
+          "delta": 1,
+          "distribution": {
+            "p50": 14,
+            "p95": 15,
+            "p99": 15
+          }
+        },
+        "established_tcp": {
+          "start": 16,
+          "end": 12,
+          "peak": 16,
+          "delta": -4,
+          "distribution": {
+            "p50": 16,
+            "p95": 16,
+            "p99": 16
+          }
+        },
+        "inet_sockets": {
+          "start": 19,
+          "end": 20,
+          "peak": 28,
+          "delta": 1,
+          "distribution": {
+            "p50": 18,
+            "p95": 20,
+            "p99": 28
+          }
+        }
+      },
+      "resource_samples": [
+        {
+          "at_seconds": 1.363,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27774976,
+          "threads": 14,
+          "handles": 201,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        },
+        {
+          "at_seconds": 2.397,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27832320,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 3.435,
+          "cpu_percent": 0.0,
+          "rss_bytes": 27840512,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 4.471,
+          "cpu_percent": 1.5,
+          "rss_bytes": 28082176,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 5.495,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28229632,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 6.525,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28262400,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 16,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 7.542,
+          "cpu_percent": 1.5,
+          "rss_bytes": 28295168,
+          "threads": 14,
+          "handles": 199,
+          "established_tcp": 12,
+          "inet_sockets": 18
+        },
+        {
+          "at_seconds": 8.638,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28385280,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 14,
+          "inet_sockets": 16
+        },
+        {
+          "at_seconds": 9.661,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28393472,
+          "threads": 14,
+          "handles": 197,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 10.692,
+          "cpu_percent": 4.6,
+          "rss_bytes": 28413952,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 14,
+          "inet_sockets": 16
+        },
+        {
+          "at_seconds": 11.721,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28434432,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 12.747,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28450816,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 13.778,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28454912,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 14.81,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28454912,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 15.826,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28454912,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 16.855,
+          "cpu_percent": 0.0,
+          "rss_bytes": 28454912,
+          "threads": 14,
+          "handles": 195,
+          "established_tcp": 12,
+          "inet_sockets": 14
+        },
+        {
+          "at_seconds": 17.885,
+          "cpu_percent": 6.0,
+          "rss_bytes": 28868608,
+          "threads": 15,
+          "handles": 217,
+          "established_tcp": 16,
+          "inet_sockets": 28
+        },
+        {
+          "at_seconds": 18.908,
+          "cpu_percent": 0.0,
+          "rss_bytes": 29331456,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 16,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 19.934,
+          "cpu_percent": 1.5,
+          "rss_bytes": 29335552,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 16,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 20.948,
+          "cpu_percent": 1.5,
+          "rss_bytes": 29351936,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 16,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 21.965,
+          "cpu_percent": 0.0,
+          "rss_bytes": 29384704,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 16,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 23.0,
+          "cpu_percent": 0.0,
+          "rss_bytes": 29388800,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 16,
+          "inet_sockets": 20
+        },
+        {
+          "at_seconds": 24.014,
+          "cpu_percent": 1.5,
+          "rss_bytes": 29392896,
+          "threads": 15,
+          "handles": 210,
+          "established_tcp": 12,
+          "inet_sockets": 20
+        }
+      ],
+      "pass": true,
+      "idle_resources": {
+        "cpu_percent": {
+          "start": 0.0,
+          "end": 0.0,
+          "peak": 0.0,
+          "delta": 0.0,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        },
+        "rss_bytes": {
+          "start": 26529792,
+          "end": 26472448,
+          "peak": 26529792,
+          "delta": -57344,
+          "distribution": {
+            "p50": 26529792,
+            "p95": 26529792,
+            "p99": 26529792
+          }
+        },
+        "handles": {
+          "start": 179,
+          "end": 179,
+          "peak": 179,
+          "delta": 0,
+          "distribution": {
+            "p50": 179,
+            "p95": 179,
+            "p99": 179
+          }
+        },
+        "threads": {
+          "start": 14,
+          "end": 14,
+          "peak": 14,
+          "delta": 0,
+          "distribution": {
+            "p50": 14,
+            "p95": 14,
+            "p99": 14
+          }
+        },
+        "established_tcp": {
+          "start": 0,
+          "end": 0,
+          "peak": 0,
+          "delta": 0,
+          "distribution": {
+            "p50": 0,
+            "p95": 0,
+            "p99": 0
+          }
+        },
+        "inet_sockets": {
+          "start": 2,
+          "end": 2,
+          "peak": 2,
+          "delta": 0,
+          "distribution": {
+            "p50": 2,
+            "p95": 2,
+            "p99": 2
+          }
+        }
+      },
+      "exit_code": 0
+    },
+    "yokaze": {
+      "schema": 1,
+      "duration_seconds": 24.027,
+      "traffic_path": "explicit_http_proxy",
+      "idle_seconds_requested": 4.0,
+      "tracks": {
+        "system_resolver": {
+          "samples": 20,
+          "successes": 20,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 18.456,
+            "p95": 28.153,
+            "p99": 29.428
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": null,
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_held": {
+          "samples": 19,
+          "successes": 19,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 19.279,
+            "p95": 36.118,
+            "p99": 36.118
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 27.22,
+            "p95": 27.22,
+            "p99": 27.22
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "tcp_new": {
+          "samples": 19,
+          "successes": 19,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 6.55,
+            "p95": 38.448,
+            "p99": 38.448
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 2.891,
+            "p95": 27.189,
+            "p99": 27.189
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "websocket": {
+          "samples": 19,
+          "successes": 19,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 4.129,
+            "p95": 44.388,
+            "p99": 44.388
+          },
+          "ttfb_ms": null,
+          "last_byte_ms": null,
+          "connect_ms": {
+            "p50": 38.443,
+            "p95": 38.443,
+            "p99": 38.443
+          },
+          "response_mbps": null,
+          "body_bytes": 0,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:262144": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 35.886,
+            "p95": 75.091,
+            "p99": 75.091
+          },
+          "ttfb_ms": {
+            "p50": 22.094,
+            "p95": 57.165,
+            "p99": 57.165
+          },
+          "last_byte_ms": {
+            "p50": 35.845,
+            "p95": 74.894,
+            "p99": 74.894
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 58.507,
+            "p95": 126.573,
+            "p99": 126.573
+          },
+          "body_bytes": 1310720,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:1048576": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 45.021,
+            "p95": 87.129,
+            "p99": 87.129
+          },
+          "ttfb_ms": {
+            "p50": 16.401,
+            "p95": 45.011,
+            "p99": 45.011
+          },
+          "last_byte_ms": {
+            "p50": 44.986,
+            "p95": 87.092,
+            "p99": 87.092
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 186.47,
+            "p95": 230.1,
+            "p99": 230.1
+          },
+          "body_bytes": 5242880,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/1.1:4194304": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 112.0,
+            "p95": 183.856,
+            "p99": 183.856
+          },
+          "ttfb_ms": {
+            "p50": 32.44,
+            "p95": 45.572,
+            "p99": 45.572
+          },
+          "last_byte_ms": {
+            "p50": 111.968,
+            "p95": 183.78,
+            "p99": 183.78
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 299.679,
+            "p95": 382.01,
+            "p99": 382.01
+          },
+          "body_bytes": 20971520,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:262144": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 115.253,
+            "p95": 188.469,
+            "p99": 188.469
+          },
+          "ttfb_ms": {
+            "p50": 56.27,
+            "p95": 72.817,
+            "p99": 72.817
+          },
+          "last_byte_ms": {
+            "p50": 115.22,
+            "p95": 188.437,
+            "p99": 188.437
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 18.201,
+            "p95": 23.118,
+            "p99": 23.118
+          },
+          "body_bytes": 1310720,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:1048576": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 166.754,
+            "p95": 242.381,
+            "p99": 242.381
+          },
+          "ttfb_ms": {
+            "p50": 54.457,
+            "p95": 120.586,
+            "p99": 120.586
+          },
+          "last_byte_ms": {
+            "p50": 166.724,
+            "p95": 242.35,
+            "p99": 242.35
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 50.314,
+            "p95": 63.141,
+            "p99": 63.141
+          },
+          "body_bytes": 5242880,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "HTTP/2:4194304": {
+          "samples": 5,
+          "successes": 5,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 272.371,
+            "p95": 336.653,
+            "p99": 336.653
+          },
+          "ttfb_ms": {
+            "p50": 55.399,
+            "p95": 121.396,
+            "p99": 121.396
+          },
+          "last_byte_ms": {
+            "p50": 272.339,
+            "p95": 336.622,
+            "p99": 336.622
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 123.208,
+            "p95": 161.426,
+            "p99": 161.426
+          },
+          "body_bytes": 20971520,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 66.466,
+            "p95": 66.466,
+            "p99": 66.466
+          },
+          "ttfb_ms": {
+            "p50": 56.026,
+            "p95": 56.026,
+            "p99": 56.026
+          },
+          "last_byte_ms": {
+            "p50": 66.426,
+            "p95": 66.426,
+            "p99": 66.426
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 31.571,
+            "p95": 31.571,
+            "p99": 31.571
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 72.563,
+            "p95": 72.563,
+            "p99": 72.563
+          },
+          "ttfb_ms": {
+            "p50": 42.041,
+            "p95": 42.041,
+            "p99": 42.041
+          },
+          "last_byte_ms": {
+            "p50": 72.53,
+            "p95": 72.53,
+            "p99": 72.53
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 115.657,
+            "p95": 115.657,
+            "p99": 115.657
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/1.1:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 119.853,
+            "p95": 119.853,
+            "p99": 119.853
+          },
+          "ttfb_ms": {
+            "p50": 61.699,
+            "p95": 61.699,
+            "p99": 61.699
+          },
+          "last_byte_ms": {
+            "p50": 119.822,
+            "p95": 119.822,
+            "p99": 119.822
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 280.035,
+            "p95": 280.035,
+            "p99": 280.035
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:262144": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 146.348,
+            "p95": 146.348,
+            "p99": 146.348
+          },
+          "ttfb_ms": {
+            "p50": 126.228,
+            "p95": 126.228,
+            "p99": 126.228
+          },
+          "last_byte_ms": {
+            "p50": 146.318,
+            "p95": 146.318,
+            "p99": 146.318
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 14.333,
+            "p95": 14.333,
+            "p99": 14.333
+          },
+          "body_bytes": 262144,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:1048576": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 190.739,
+            "p95": 190.739,
+            "p99": 190.739
+          },
+          "ttfb_ms": {
+            "p50": 121.97,
+            "p95": 121.97,
+            "p99": 121.97
+          },
+          "last_byte_ms": {
+            "p50": 190.706,
+            "p95": 190.706,
+            "p99": 190.706
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 43.987,
+            "p95": 43.987,
+            "p99": 43.987
+          },
+          "body_bytes": 1048576,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        },
+        "after_idle:HTTP/2:4194304": {
+          "samples": 1,
+          "successes": 1,
+          "failures": 0,
+          "success_rate": 1.0,
+          "timeout_rate": 0.0,
+          "failure_types": {},
+          "latency_ms": {
+            "p50": 278.931,
+            "p95": 278.931,
+            "p99": 278.931
+          },
+          "ttfb_ms": {
+            "p50": 126.492,
+            "p95": 126.492,
+            "p99": 126.492
+          },
+          "last_byte_ms": {
+            "p50": 278.9,
+            "p95": 278.9,
+            "p99": 278.9
+          },
+          "connect_ms": null,
+          "response_mbps": {
+            "p50": 120.31,
+            "p95": 120.31,
+            "p99": 120.31
+          },
+          "body_bytes": 4194304,
+          "outages": [],
+          "max_observed_failure_span_ms": 0
+        }
+      },
+      "reconnects": {
+        "tcp_held": 0,
+        "websocket": 0
+      },
+      "lost_held_channels": {},
+      "udp_no_echo": null,
+      "xudp_verified": false,
+      "resource_trends": {
+        "cpu_percent": {
+          "start": 1.5,
+          "end": 0.0,
+          "peak": 1.5,
+          "delta": -1.5,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 1.5,
+            "p99": 1.5
+          }
+        },
+        "rss_bytes": {
+          "start": 11984896,
+          "end": 12197888,
+          "peak": 12197888,
+          "delta": 212992,
+          "distribution": {
+            "p50": 12144640,
+            "p95": 12197888,
+            "p99": 12197888
+          }
+        },
+        "handles": {
+          "start": 155,
+          "end": 155,
+          "peak": 163,
+          "delta": 0,
+          "distribution": {
+            "p50": 153,
+            "p95": 155,
+            "p99": 163
+          }
+        },
+        "threads": {
+          "start": 5,
+          "end": 5,
+          "peak": 5,
+          "delta": 0,
+          "distribution": {
+            "p50": 5,
+            "p95": 5,
+            "p99": 5
+          }
+        },
+        "established_tcp": {
+          "start": 16,
+          "end": 16,
+          "peak": 16,
+          "delta": 0,
+          "distribution": {
+            "p50": 16,
+            "p95": 16,
+            "p99": 16
+          }
+        },
+        "inet_sockets": {
+          "start": 17,
+          "end": 19,
+          "peak": 27,
+          "delta": 2,
+          "distribution": {
+            "p50": 17,
+            "p95": 19,
+            "p99": 27
+          }
+        }
+      },
+      "resource_samples": [
+        {
+          "at_seconds": 1.773,
+          "cpu_percent": 1.5,
+          "rss_bytes": 11984896,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 2.81,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 3.839,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 4.865,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 5.89,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 6.925,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 16,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 7.947,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 153,
+          "established_tcp": 12,
+          "inet_sockets": 17
+        },
+        {
+          "at_seconds": 8.974,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 10.008,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 11.057,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 12.089,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 13.13,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 14.201,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 15.237,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 16.274,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 17.314,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12144640,
+          "threads": 5,
+          "handles": 149,
+          "established_tcp": 12,
+          "inet_sockets": 13
+        },
+        {
+          "at_seconds": 18.351,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12189696,
+          "threads": 5,
+          "handles": 163,
+          "established_tcp": 16,
+          "inet_sockets": 27
+        },
+        {
+          "at_seconds": 19.392,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12197888,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        },
+        {
+          "at_seconds": 20.427,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12197888,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        },
+        {
+          "at_seconds": 21.457,
+          "cpu_percent": 1.5,
+          "rss_bytes": 12197888,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        },
+        {
+          "at_seconds": 22.484,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12197888,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        },
+        {
+          "at_seconds": 23.502,
+          "cpu_percent": 0.0,
+          "rss_bytes": 12197888,
+          "threads": 5,
+          "handles": 155,
+          "established_tcp": 16,
+          "inet_sockets": 19
+        }
+      ],
+      "pass": true,
+      "idle_resources": {
+        "cpu_percent": {
+          "start": 0.0,
+          "end": 0.0,
+          "peak": 0.0,
+          "delta": 0.0,
+          "distribution": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        },
+        "rss_bytes": {
+          "start": 10584064,
+          "end": 10584064,
+          "peak": 10584064,
+          "delta": 0,
+          "distribution": {
+            "p50": 10584064,
+            "p95": 10584064,
+            "p99": 10584064
+          }
+        },
+        "handles": {
+          "start": 134,
+          "end": 134,
+          "peak": 134,
+          "delta": 0,
+          "distribution": {
+            "p50": 134,
+            "p95": 134,
+            "p99": 134
+          }
+        },
+        "threads": {
+          "start": 4,
+          "end": 4,
+          "peak": 4,
+          "delta": 0,
+          "distribution": {
+            "p50": 4,
+            "p95": 4,
+            "p99": 4
+          }
+        },
+        "established_tcp": {
+          "start": 0,
+          "end": 0,
+          "peak": 0,
+          "delta": 0,
+          "distribution": {
+            "p50": 0,
+            "p95": 0,
+            "p99": 0
+          }
+        },
+        "inet_sockets": {
+          "start": 1,
+          "end": 1,
+          "peak": 1,
+          "delta": 0,
+          "distribution": {
+            "p50": 1,
+            "p95": 1,
+            "p99": 1
+          }
+        }
+      },
+      "exit_code": 0
+    }
+  }
+}

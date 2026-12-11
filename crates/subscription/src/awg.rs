@@ -1,0 +1,322 @@
+//! Redacted validation of the AWG formats accepted for lab preparation.
+use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{invalid, parse, read_file};
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    format: &'static str,
+    declared_version: Option<u16>,
+    header_ranges: bool,
+    signature_fields: usize,
+    ipv4_address: bool,
+    ipv6_address: bool,
+    mtu: Option<u16>,
+    pre_shared_key: bool,
+}
+
+pub fn preview_file(path: &Path) -> io::Result<Preview> {
+    let data = read_file(path)?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("conf"))
+    {
+        native(&data)
+    } else {
+        mihomo(&data)
+    }
+}
+
+fn mihomo(data: &[u8]) -> io::Result<Preview> {
+    let document = parse(data)?;
+    let mut nodes = document.proxies.into_iter().flatten().filter(|proxy| {
+        proxy.kind == "wireguard" && proxy.config.contains_key("amnezia-wg-option")
+    });
+    let node = nodes
+        .next()
+        .filter(|_| nodes.next().is_none())
+        .ok_or_else(|| invalid("expected one AWG proxy in the local Mihomo file"))?;
+    let fields = node.config;
+    let parameter = |key| fields.get(key).and_then(text);
+    let options = fields
+        .get("amnezia-wg-option")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("expected AWG options as a mapping"))?;
+    let options = options
+        .iter()
+        .map(|(key, value)| {
+            Ok((
+                key.to_ascii_lowercase(),
+                text(value).ok_or_else(|| invalid("invalid AWG option value"))?,
+            ))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    validate_key(parameter("private-key"))?;
+    validate_key(parameter("public-key"))?;
+    let pre_shared_key = validate_optional_key(parameter("pre-shared-key"))?;
+    validate_endpoint(parameter("server"), parameter("port"))?;
+    let (ipv4_address, ipv6_address) =
+        addresses([parameter("ip"), parameter("ipv6")].into_iter().flatten())?;
+    build_preview(
+        "mihomo",
+        options,
+        parameter("mtu"),
+        pre_shared_key,
+        ipv4_address,
+        ipv6_address,
+    )
+}
+
+fn native(data: &[u8]) -> io::Result<Preview> {
+    if data.len() > crate::MAX_PROFILE_BYTES {
+        return Err(invalid("AWG profile exceeds the size limit"));
+    }
+    let contents = std::str::from_utf8(data).map_err(|_| invalid("AWG profile is not UTF-8"))?;
+    let mut interface = BTreeMap::new();
+    let mut peer = BTreeMap::new();
+    let mut section = 0;
+    for line in contents
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+    {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        match line {
+            "[Interface]" if section == 0 => {
+                section = 1;
+                continue;
+            }
+            "[Peer]" if section == 1 => {
+                section = 2;
+                continue;
+            }
+            _ => {}
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid("invalid AWG profile entry"))?;
+        let fields = match section {
+            1 => &mut interface,
+            2 => &mut peer,
+            _ => return Err(invalid("AWG profile must begin with [Interface]")),
+        };
+        if fields
+            .insert(key.trim().to_ascii_lowercase(), value.trim().to_owned())
+            .is_some()
+        {
+            return Err(invalid("duplicate AWG field"));
+        }
+    }
+    if section != 2
+        || peer.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "publickey" | "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive"
+            )
+        })
+    {
+        return Err(invalid(
+            "AWG diagnostic expects one peer with supported fields",
+        ));
+    }
+    validate_key(interface.remove("privatekey"))?;
+    validate_key(peer.remove("publickey"))?;
+    let pre_shared_key = validate_optional_key(peer.remove("presharedkey"))?;
+    let (host, port) = peer
+        .get("endpoint")
+        .and_then(|endpoint| endpoint.rsplit_once(':'))
+        .ok_or_else(|| invalid("invalid AWG peer endpoint"))?;
+    validate_endpoint(Some(host.to_owned()), Some(port.to_owned()))?;
+    let interface_addresses = interface
+        .remove("address")
+        .ok_or_else(|| invalid("missing AWG address"))?;
+    let (ipv4_address, ipv6_address) = addresses(
+        interface_addresses
+            .split(',')
+            .map(str::trim)
+            .map(str::to_owned),
+    )?;
+    let mtu = interface.remove("mtu");
+    for key in ["dns", "listenport"] {
+        interface.remove(key);
+    }
+    build_preview(
+        "native_conf",
+        interface,
+        mtu,
+        pre_shared_key,
+        ipv4_address,
+        ipv6_address,
+    )
+}
+
+fn text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|number| number.to_string()))
+}
+
+fn validate_key(value: Option<String>) -> io::Result<()> {
+    let mut buffer = [0; 32];
+    if value.is_some_and(|value| STANDARD.decode_slice(value, &mut buffer) == Ok(32)) {
+        Ok(())
+    } else {
+        Err(invalid("invalid AWG key encoding"))
+    }
+}
+
+fn validate_optional_key(value: Option<String>) -> io::Result<bool> {
+    if let Some(value) = value.filter(|value| !value.is_empty()) {
+        validate_key(Some(value))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn validate_endpoint(host: Option<String>, port: Option<String>) -> io::Result<()> {
+    if !host.is_some_and(|host| {
+        !host.is_empty()
+            && host.len() <= 255
+            && !host
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '@' | '?'))
+    }) || !port
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+    {
+        return Err(invalid("invalid AWG peer endpoint"));
+    }
+    Ok(())
+}
+
+fn addresses(values: impl IntoIterator<Item = String>) -> io::Result<(bool, bool)> {
+    let (mut ipv4, mut ipv6) = (false, false);
+    for value in values {
+        let (address, prefix) = value
+            .split_once('/')
+            .map_or((value.as_str(), None), |(address, prefix)| {
+                (address, Some(prefix))
+            });
+        let ip: IpAddr = address
+            .parse()
+            .map_err(|_| invalid("invalid AWG interface address"))?;
+        if prefix.is_some_and(|prefix| {
+            prefix
+                .parse::<u8>()
+                .map_or(true, |length| length > if ip.is_ipv4() { 32 } else { 128 })
+        }) {
+            return Err(invalid("invalid AWG address prefix"));
+        }
+        ipv4 |= ip.is_ipv4();
+        ipv6 |= ip.is_ipv6();
+    }
+    if !ipv4 && !ipv6 {
+        return Err(invalid("missing AWG address"));
+    }
+    Ok((ipv4, ipv6))
+}
+
+fn build_preview(
+    format: &'static str,
+    mut options: BTreeMap<String, String>,
+    mtu: Option<String>,
+    pre_shared_key: bool,
+    ipv4_address: bool,
+    ipv6_address: bool,
+) -> io::Result<Preview> {
+    let bad_value = || invalid("invalid AWG parameter");
+    let mut number = |name| {
+        options
+            .remove(name)
+            .map(|value| value.parse::<u16>().map_err(|_| bad_value()))
+            .transpose()
+    };
+    let version = number("version")?;
+    let junk_count = number("jc")?.unwrap_or_default();
+    let minimum = number("jmin")?;
+    let maximum = number("jmax")?;
+    if junk_count != 0 && !minimum.zip(maximum).is_some_and(|(min, max)| min <= max) {
+        return Err(bad_value());
+    }
+    for name in ["s1", "s2", "s3", "s4"] {
+        number(name)?;
+    }
+    let mut ranges = Vec::new();
+    for (index, name) in ["h1", "h2", "h3", "h4"].into_iter().enumerate() {
+        let fallback = (index as u32 + 1).to_string();
+        let value = options.remove(name).unwrap_or(fallback);
+        let (first, last) = value.split_once('-').unwrap_or((&value, &value));
+        let start = first.parse::<u32>().map_err(|_| bad_value())?;
+        let end = last.parse::<u32>().map_err(|_| bad_value())?;
+        if start > end {
+            return Err(bad_value());
+        }
+        ranges.push((start, end));
+    }
+    let header_ranges = ranges.iter().any(|(start, end)| start != end);
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return Err(invalid("overlapping AWG header ranges"));
+    }
+    let mut signature_fields = 0;
+    for name in ["i1", "i2", "i3", "i4", "i5"] {
+        signature_fields +=
+            usize::from(options.remove(name).is_some_and(|value| !value.is_empty()));
+    }
+    if !options.is_empty() {
+        return Err(invalid("unsupported AWG option"));
+    }
+    let mtu = mtu
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|&value| value != 0)
+                .ok_or_else(bad_value)
+        })
+        .transpose()?;
+    Ok(Preview {
+        format,
+        declared_version: version,
+        header_ranges,
+        signature_fields,
+        ipv4_address,
+        ipv6_address,
+        mtu,
+        pre_shared_key,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_native_and_mihomo_without_returning_peer_details() {
+        let key = STANDARD.encode([1; 32]);
+        let native_conf = format!(
+            "[Interface]\nPrivateKey={key}\nAddress=192.0.2.2/32,2001:db8::2/128\nMTU=1400\nH1=100-102\n[Peer]\nPublicKey={key}\nEndpoint=fixture.test:51820\n"
+        );
+        let info = native(native_conf.as_bytes()).unwrap();
+        assert!(info.ipv4_address && info.ipv6_address && info.header_ranges);
+        assert_eq!(info.mtu, Some(1400));
+        let yaml = serde_json::json!({"proxies":[{"name":"fixture","type":"wireguard","server":"fixture.test","port":51820,
+            "ip":"192.0.2.2","private-key":key,"public-key":key,"amnezia-wg-option":{"s4":0,"h1":"100-102","version":2}}]}).to_string();
+        let info = mihomo(yaml.as_bytes()).unwrap();
+        assert_eq!(info.declared_version, Some(2));
+        let report = serde_json::to_string(&info).unwrap();
+        assert!(!report.contains("fixture.test") && !report.contains(&key));
+        let overlapping = native_conf.replace("H1=100-102", "H1=2-10");
+        assert_eq!(
+            native(overlapping.as_bytes()).unwrap_err().to_string(),
+            "overlapping AWG header ranges"
+        );
+    }
+}

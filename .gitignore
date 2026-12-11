@@ -47,6 +47,7 @@ __pycache__/
 *.local.json
 *.local.yaml
 *.local.yml
+*.local.lock
 *.key
 *.pem
 *.pfx
@@ -60,3 +61,9 @@ __pycache__/
 !/artifacts/browser-vless-continuity-2026-12-11.json
 !/artifacts/vless-interop.json
 !/artifacts/vless-loopback.json
+!/artifacts/phase4-yokaze-soak-10m.json
+!/artifacts/phase4-release-comparison.json
+!/artifacts/phase4-wintun-preflight.json
+!/artifacts/phase4-cdn-loopback.json
+!/artifacts/phase4-rules-interop.json
+!/artifacts/phase4-lifecycle-regression.json

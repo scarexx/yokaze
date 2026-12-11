@@ -8,11 +8,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub mod awg;
 pub mod groups;
 pub mod rules;
 mod vless;
 
-pub use vless::vless_tcp_outbound_file;
+pub use vless::{browser_vless_candidates, vless_tcp_outbound_file};
 
 const MAX_PROFILE_BYTES: usize = 1024 * 1024;
 
@@ -153,14 +154,17 @@ pub fn preview(bytes: &[u8]) -> io::Result<Preview> {
         }
     }
     for rule in &rules {
-        let Some((target, provider)) = rules::shape(rule) else {
+        let Some((target, providers)) = rules::shape(rule) else {
             result.unsupported_rule_shape += 1;
             continue;
         };
         if !names.contains(target) {
             return Err(invalid("rule references an unknown target"));
         }
-        if provider.is_some_and(|provider| !rule_providers.contains_key(provider)) {
+        if providers
+            .iter()
+            .any(|provider| !rule_providers.contains_key(*provider))
+        {
             return Err(invalid("rule references an unknown rule provider"));
         }
     }

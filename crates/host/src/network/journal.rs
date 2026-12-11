@@ -41,6 +41,75 @@ pub struct Configuration {
     pub dns_ipv4: Vec<Ipv4Addr>,
 }
 
+impl Configuration {
+    pub fn validate(&self) -> io::Result<()> {
+        self.operations().map(drop)
+    }
+
+    pub(super) fn captures(&self, ip: IpAddr) -> bool {
+        self.addresses
+            .iter()
+            .chain(&self.routes)
+            .filter_map(|prefix| prefix.parse::<IpNet>().ok())
+            .any(|prefix| prefix.contains(&ip))
+    }
+
+    fn operations(&self) -> io::Result<Vec<Operation>> {
+        if !self.journal.is_absolute() {
+            return Err(io::Error::other(
+                "network journal requires an absolute path",
+            ));
+        }
+        let mut operations = Vec::new();
+        let mut prefixes = Vec::new();
+        for (kind, entries) in [
+            (Kind::Address, &self.addresses),
+            (Kind::Route, &self.routes),
+        ] {
+            for entry in entries {
+                let net: IpNet = entry
+                    .parse()
+                    .map_err(|_| io::Error::other("invalid TUN IP prefix"))?;
+                if net.prefix_len() == 0 {
+                    return Err(io::Error::other(
+                        "default routes require validated physical egress binding",
+                    ));
+                }
+                // Windows also installs connected routes for interface addresses.
+                prefixes.push(net.trunc());
+                let net = if kind == Kind::Route {
+                    net.trunc()
+                } else {
+                    net
+                };
+                operations.push(Operation {
+                    kind,
+                    network: net.to_string(),
+                    applied: false,
+                    address_stamp: None,
+                });
+            }
+        }
+        if IpNet::aggregate(&prefixes)
+            .iter()
+            .any(|net| net.prefix_len() == 0)
+        {
+            return Err(io::Error::other(
+                "combined routes cover an entire address family",
+            ));
+        }
+        if self.dns_ipv4.len() > 8
+            || self
+                .dns_ipv4
+                .iter()
+                .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+        {
+            return Err(io::Error::other("invalid Wintun IPv4 DNS servers"));
+        }
+        Ok(operations)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
@@ -180,53 +249,7 @@ impl RouteLease {
         rows: &impl NetworkRows,
         mut at: impl FnMut(Resource, Stage) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut operations = Vec::new();
-        let mut routes = Vec::new();
-        for (kind, entries) in [
-            (Kind::Address, &config.addresses),
-            (Kind::Route, &config.routes),
-        ] {
-            for entry in entries {
-                let net: IpNet = entry
-                    .parse()
-                    .map_err(|_| io::Error::other("invalid TUN IP prefix"))?;
-                if net.prefix_len() == 0 {
-                    return Err(io::Error::other(
-                        "default routes require validated physical egress binding",
-                    ));
-                }
-                let net = if matches!(kind, Kind::Route) {
-                    let net = net.trunc();
-                    routes.push(net);
-                    net
-                } else {
-                    net
-                };
-                operations.push(Operation {
-                    kind,
-                    network: net.to_string(),
-                    applied: false,
-                    address_stamp: None,
-                });
-            }
-        }
-        if IpNet::aggregate(&routes)
-            .iter()
-            .any(|net| net.prefix_len() == 0)
-        {
-            return Err(io::Error::other(
-                "combined routes cover an entire address family",
-            ));
-        }
-        if config.dns_ipv4.len() > 8
-            || config
-                .dns_ipv4
-                .iter()
-                .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
-        {
-            return Err(io::Error::other("invalid Wintun IPv4 DNS servers"));
-        }
-        for operation in operations {
+        for operation in config.operations()? {
             self.add(operation, rows, &mut at)?;
         }
         self.add_dns(&config.dns_ipv4, rows, &mut at)
@@ -257,7 +280,6 @@ impl RouteLease {
         self.write()?;
         at(resource, Stage::AfterConfirmation)
     }
-
     fn write(&self) -> io::Result<()> {
         let bytes = serde_json::to_vec(&self.state)?;
         if bytes.len() > JOURNAL_LIMIT {
@@ -656,6 +678,21 @@ mod tests {
                     ))
                     .is_err()
             );
+            assert!(!config.journal.exists());
+        }
+    }
+
+    #[test]
+    fn connected_prefixes_are_included_in_full_tun_gate() {
+        let folder = tempfile::tempdir().unwrap();
+        for (address, route) in [("127.1.2.3/1", "128.0.0.0/1"), ("fd00::2/1", "::/1")] {
+            let config = Configuration {
+                journal: folder.path().join("network.json"),
+                addresses: vec![address.into()],
+                routes: vec![route.into()],
+                dns_ipv4: vec![],
+            };
+            assert!(config.validate().is_err());
             assert!(!config.journal.exists());
         }
     }

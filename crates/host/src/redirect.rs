@@ -144,6 +144,7 @@ async fn run_flow(
     let destination = context.original_destination;
     let plan = policy.plan(
         destination,
+        vpn_subscription::rules::Network::Tcp,
         None,
         None,
         process.name(),

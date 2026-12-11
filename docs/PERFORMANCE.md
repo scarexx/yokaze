@@ -30,6 +30,29 @@ Phase 3 repeated the 100+100 System Proxy baseline and separately held the first
 
 ## Release benchmarking
 
+Phase 4 compared DIRECT, Go Xray, Mihomo and Yokaze on Windows loopback. The three proxies used the same TCP VLESS peer and a local HTTP CONNECT listener. All four completed the 24-second comparison with HTTP/1.1 and HTTP/2 bodies from 256 KiB to 4 MiB, WSS, and held and fresh TCP probes. Load memory, CPU, handles, threads, established sockets, percentiles and per-response throughput are in the JSON. DIRECT has no corresponding VPN process. The UDP and resolver probes use system routes. [Comparison report](../artifacts/phase4-release-comparison.json)
+
+An independent 600-second release Yokaze run completed 108 HTTPS bodies with matching SHA-256, 529 heartbeats each over the held TCP and WebSocket connections, and 529 fresh TCP probes. All six post-idle HTTP checks passed after a requested 60-second pause. The client had zero forced reconnects in both held channels. Yokaze RSS rose by 272 KiB from the first to last loaded sample, and the handle count went from 161 to 158. This is a short loopback observation of one service build. [10-minute report](../artifacts/phase4-yokaze-soak-10m.json)
+
+Run the local fixture and the comparison in separate terminals. The fixture generates a temporary TLS certificate used only by the test client.
+
+```powershell
+py -3 -m pip install -r tests/requirements-soak.txt
+py -3 -B tests/soak_fixture.py --folder C:\lab\soak
+```
+
+```powershell
+py -3 -B tests/benchmark_windows.py --xray C:\lab\xray.exe --mihomo C:\lab\mihomo.exe `
+  --bin-dir target/release --ca C:\lab\soak\soak.pem --seconds 24 --every 3 --idle 4 `
+  --report C:\lab\comparison.local.json
+```
+
+Use `--duration 10m` with the default batch and idle intervals for the longer run. Available presets are `10m`, `30m`, `2h`, `8h` and `24h`. For a managed VPN test, `tests/soak_windows.py --help` describes the HTTPS, WSS, TCP, native UDP and system resolver inputs plus the optional service PID. Remote endpoints require `--authorize-remote`. A failed probe span uses failed sample timestamps. The surrounding successful probe times bound the observation when both exist. Cadence limits detection of shorter pauses. `response_mbps` measures individual HTTP responses with several downloads in flight.
+
+Native UDP throughput, XUDP performance, memory per flow at scale, sustained high concurrency, and comparison with Happ are unverified.
+
+The separate Phase 4 CDN loopback fixture returned 45/45 bodies per implementation for Go Xray and Yokaze across RAW, RAW + REALITY/Vision and all three tested XHTTP modes. An intentional 120 ms deadline cut off the Yokaze `packet-up` requests when the origin waited 260 ms before the tail. The report includes first and last byte and the observed tail interval. The real Yandex CDN route remains untested. [CDN fixture report](../artifacts/phase4-cdn-loopback.json)
+
 Measure the release build on fixed Windows hardware with signed Wintun and WFP User Mode. Collect TCP setup and forwarding latency, throughput, service CPU and private working set under 10,000 simultaneous connections and 1,000 new connections per second. Vary payload sizes, include separate TCP and UDP runs, and repeat with a realistic Remnawave rule corpus. Record timeout and tail-integrity rates per carrier. For GPUI, measure frame pacing and CPU in foreground, minimized and tray modes separately.
 
 The throughput, connection scale and GUI frame pacing targets are unverified.

@@ -1,0 +1,16 @@
+{
+  "aggregate_default_rejected": true,
+  "existing_adapter_count_after": 0,
+  "writes_journal": false,
+  "scope": "read_only_windows_preflight",
+  "dll_authenticode": "Valid",
+  "schema": 1,
+  "existing_adapter_count_before": 0,
+  "report": {
+    "dll_verified": true,
+    "scoped_routes": true,
+    "physical_binding_configured": true,
+    "approved_uplink_up": true,
+    "remnawave_configured": false
+  }
+}

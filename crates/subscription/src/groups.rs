@@ -59,7 +59,27 @@ impl RoutingSource {
         self.0.dns.as_ref()
     }
     pub fn open(path: &Path) -> io::Result<Self> {
-        Ok(Self(parse(&read_file(path)?)?))
+        Self::from_bytes(&read_file(path)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        Ok(Self(parse(bytes)?))
+    }
+
+    pub fn require_supported_transports(&self) -> io::Result<()> {
+        if self
+            .0
+            .proxies
+            .iter()
+            .flatten()
+            .any(|proxy| proxy.kind != "vless")
+            || !self.0.proxy_providers.is_empty()
+        {
+            return Err(invalid(
+                "profile includes unsupported proxy transports or providers",
+            ));
+        }
+        Ok(())
     }
 
     pub fn rules(&self, mrs: &BTreeMap<String, PathBuf>) -> io::Result<RoutePolicy> {
@@ -85,7 +105,8 @@ impl RoutingSource {
             .0
             .rules
             .iter()
-            .filter_map(|line| crate::rules::shape(line)?.1)
+            .filter_map(|line| crate::rules::shape(line).map(|(_, providers)| providers))
+            .flatten()
             .collect();
         names
             .into_iter()

@@ -5,6 +5,8 @@ pub mod wfp;
 pub mod redirect;
 
 #[cfg(windows)]
+pub mod browser_proxy;
+#[cfg(windows)]
 pub mod flows;
 #[cfg(windows)]
 mod http;

@@ -241,3 +241,93 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Egress, FlowPolicy};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use vpn_subscription::rules::Network;
+
+    // Mihomo 1.19.34 domain MRS generated from before.test and after.test.
+    const BEFORE: &[u8] = &[
+        40, 181, 47, 253, 4, 0, 53, 1, 0, 100, 1, 77, 82, 83, 1, 0, 8, 106, 170, 170, 0, 11, 116,
+        115, 101, 116, 46, 101, 114, 111, 102, 101, 98, 5, 0, 96, 152, 157, 242, 104, 186, 193, 50,
+        1, 174, 211, 2, 24, 170, 78, 200,
+    ];
+    const AFTER: &[u8] = &[
+        40, 181, 47, 253, 4, 0, 45, 1, 0, 84, 1, 77, 82, 83, 1, 0, 4, 26, 170, 170, 0, 10, 116,
+        115, 101, 116, 46, 114, 101, 116, 102, 97, 5, 0, 96, 152, 157, 242, 104, 186, 193, 50, 1,
+        174, 211, 2, 169, 117, 97, 156,
+    ];
+
+    #[tokio::test]
+    async fn refresh_replaces_live_mrs_and_keeps_last_valid_snapshot_on_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rules", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (tag, validator, body) in [
+                ("one", None, BEFORE),
+                ("two", Some("one"), AFTER),
+                ("bad", Some("two"), b"invalid"),
+            ] {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(client.read_u8().await.unwrap());
+                }
+                if let Some(validator) = validator {
+                    assert!(
+                        String::from_utf8_lossy(&request)
+                            .contains(&format!("if-none-match: \"{validator}\""))
+                    );
+                }
+                client.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"{tag}\"\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                client.write_all(body).await.unwrap();
+            }
+        });
+        let source = RoutingSource::from_bytes(serde_json::to_string(&serde_json::json!({
+            "rule-providers": {"volatile": {"type":"http","format":"mrs","behavior":"domain","url":url}},
+            "rules":["RULE-SET,volatile,REJECT","MATCH,DIRECT"]
+        })).unwrap().as_bytes()).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        let folder = tempfile::tempdir().unwrap();
+        let mut manager =
+            ProviderManager::prepare(source, live.clone(), &BTreeMap::new(), folder.path())
+                .await
+                .unwrap();
+        let policy = FlowPolicy::Live(live);
+        let route = |domain| {
+            policy.plan(
+                "192.0.2.1:443".parse().unwrap(),
+                Network::Tcp,
+                Some(domain),
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            route("before.test").egress,
+            Egress::Reject("rejected_by_policy")
+        ));
+        let admitted = route("after.test");
+        assert!(matches!(admitted.egress, Egress::Direct));
+        assert_eq!(admitted.decision.revision, 1);
+        manager.refresh(0).await.unwrap();
+        assert!(matches!(route("before.test").egress, Egress::Direct));
+        assert!(matches!(
+            route("after.test").egress,
+            Egress::Reject("rejected_by_policy")
+        ));
+        assert_eq!(route("after.test").decision.revision, 2);
+        assert!(manager.refresh(0).await.is_err());
+        assert_eq!(fs::read(&manager.entries[0].path).unwrap(), AFTER);
+        assert_eq!(route("after.test").decision.revision, 2);
+        assert!(matches!(admitted.egress, Egress::Direct));
+        server.await.unwrap();
+    }
+}

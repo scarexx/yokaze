@@ -9,10 +9,14 @@ use std::{
     sync::Arc,
 };
 
+pub use meow_common::Network;
 use meow_common::{Metadata, Rule, RuleMatchHelper, RuleType};
 use meow_rules::{
     ParserContext, RuleSetBehavior, RuleSets, build_rule_set_checked,
-    build_rule_set_from_mrs_with_behavior, parse_rule_with_rule_sets,
+    build_rule_set_from_mrs_with_behavior,
+    logic::AndRule,
+    parse_rule_with_rule_sets,
+    parser::{matching_paren, split_logic_groups},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -28,6 +32,8 @@ pub struct RouteInput<'a> {
     pub ip: Option<IpAddr>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
+    pub network: Option<Network>,
+    pub destination_port: Option<u16>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -44,6 +50,9 @@ pub enum Decision<'a> {
         line: usize,
     },
     NeedsProcess {
+        line: usize,
+    },
+    NeedsFlow {
         line: usize,
     },
     NoMatch,
@@ -81,14 +90,15 @@ impl RoutePolicy {
         let mut providers = RuleSets::new();
         let mut rules = Vec::with_capacity(document.rules.len());
         for (index, line) in document.rules.iter().enumerate() {
-            let (target, provider) =
+            let (target, dependencies) =
                 shape(line).ok_or_else(|| rule_error(index, "unsupported rule"))?;
             if !names.contains(target) {
                 return Err(rule_error(index, "unknown rule target"));
             }
-            if let Some(name) = provider
-                && !providers.contains_key(name)
-            {
+            for name in dependencies {
+                if providers.contains_key(name) {
+                    continue;
+                }
                 let config = document
                     .rule_providers
                     .get(name)
@@ -127,6 +137,8 @@ impl RoutePolicy {
             dst_ip: input.ip,
             process: process.into(),
             process_path: path.into(),
+            network: input.network.unwrap_or(Network::Tcp),
+            dst_port: input.destination_port.unwrap_or_default(),
             ..Metadata::default()
         };
         for (index, rule) in self.rules.iter().enumerate() {
@@ -134,27 +146,71 @@ impl RoutePolicy {
             if rule.adapter() == "PASS" {
                 continue;
             }
-            if rule.should_resolve_ip() && metadata.dst_ip.is_none() && !metadata.host.is_empty() {
-                return Decision::NeedsIp { line };
-            }
-            let needs_process = match rule.rule_type() {
-                RuleType::ProcessPath => path.is_empty(),
-                RuleType::ProcessName => process.is_empty(),
-                _ => false,
-            };
-            if needs_process {
-                return Decision::NeedsProcess { line };
-            }
-            if rule.match_metadata(&metadata, &RuleMatchHelper) {
-                return Decision::Matched {
-                    line,
-                    rule: rule.rule_type().as_str(),
-                    target: rule.adapter(),
-                    provider: (rule.rule_type() == RuleType::RuleSet).then(|| rule.payload()),
-                };
+            match evaluate(rule.as_ref(), &metadata, &input) {
+                Match::Miss => continue,
+                Match::Ip => return Decision::NeedsIp { line },
+                Match::Process => return Decision::NeedsProcess { line },
+                Match::Flow => return Decision::NeedsFlow { line },
+                Match::Yes => {
+                    return Decision::Matched {
+                        line,
+                        rule: rule.rule_type().as_str(),
+                        target: rule.adapter(),
+                        provider: (rule.rule_type() == RuleType::RuleSet).then(|| rule.payload()),
+                    };
+                }
             }
         }
         Decision::NoMatch
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    Yes,
+    Flow,
+    Process,
+    Ip,
+    Miss,
+}
+
+fn evaluate(rule: &dyn Rule, metadata: &Metadata, input: &RouteInput<'_>) -> Match {
+    if rule.never_matches() {
+        return Match::Miss;
+    }
+    if let Some(and) = rule
+        .as_any()
+        .and_then(|rule| rule.downcast_ref::<AndRule>())
+    {
+        let mut outcome = Match::Yes;
+        for subrule in and.sub_rules() {
+            outcome = outcome.max(evaluate(subrule.as_ref(), metadata, input));
+            if outcome == Match::Miss {
+                break;
+            }
+        }
+        return outcome;
+    }
+    if (rule.rule_type() == RuleType::Network && input.network.is_none())
+        || (rule.rule_type() == RuleType::DstPort && input.destination_port.is_none())
+    {
+        return Match::Flow;
+    }
+    if rule.should_resolve_ip() && metadata.dst_ip.is_none() && !metadata.host.is_empty() {
+        return Match::Ip;
+    }
+    if rule.should_find_process()
+        && match rule.rule_type() {
+            RuleType::ProcessPath | RuleType::ProcessPathRegex => metadata.process_path.is_empty(),
+            _ => metadata.process.is_empty(),
+        }
+    {
+        return Match::Process;
+    }
+    if rule.match_metadata(metadata, &RuleMatchHelper) {
+        Match::Yes
+    } else {
+        Match::Miss
     }
 }
 
@@ -209,28 +265,91 @@ fn read_mrs(
         .map_err(|_| "invalid .mrs provider or behavior mismatch")
 }
 
-pub(super) fn shape(line: &str) -> Option<(&str, Option<&str>)> {
+pub(super) fn shape(line: &str) -> Option<(&str, Vec<&str>)> {
+    let (kind, body) = line.split_once(',')?;
+    if kind.trim() == "AND" {
+        let body = body.trim_start();
+        let end = logic_end(body)?;
+        let target = body[end + 1..].trim().strip_prefix(',')?.trim();
+        if target.is_empty() || target.contains(',') {
+            return None;
+        }
+        let mut providers = Vec::new();
+        logic_dependencies(&body[1..end], &mut providers, 0)?;
+        return Some((target, providers));
+    }
+    if matches!(kind.trim(), "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX") {
+        let (pattern, target) = body.rsplit_once(',')?;
+        return (!pattern.trim().is_empty() && !target.trim().is_empty())
+            .then_some((target.trim(), Vec::new()));
+    }
     let fields = line.splitn(5, ',').map(str::trim).collect::<Vec<_>>();
     match fields.as_slice() {
-        ["MATCH", target] => Some((target, None)),
+        ["MATCH", target] => Some((target, Vec::new())),
         ["RULE-SET", provider, target] | ["RULE-SET", provider, target, "no-resolve"]
             if !provider.is_empty() =>
         {
-            Some((target, Some(provider)))
+            Some((target, vec![provider]))
         }
         [
             "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "PROCESS-NAME"
-            | "PROCESS-PATH",
+            | "PROCESS-PATH" | "NETWORK" | "DST-PORT",
             value,
             target,
         ]
         | ["IP-CIDR" | "IP-CIDR6", value, target, "no-resolve"]
             if !value.is_empty() =>
         {
-            Some((target, None))
+            Some((target, Vec::new()))
         }
         _ => None,
     }
+}
+
+fn logic_end(body: &str) -> Option<usize> {
+    body.starts_with('(')
+        .then(|| matching_paren(body))
+        .flatten()
+}
+
+fn logic_dependencies<'a>(
+    inner: &'a str,
+    providers: &mut Vec<&'a str>,
+    depth: usize,
+) -> Option<()> {
+    if depth >= 16 {
+        return None;
+    }
+    let legs = split_logic_groups(inner).ok()?;
+    if legs.is_empty() {
+        return None;
+    }
+    for leg in legs {
+        let (kind, body) = leg.trim().split_once(',')?;
+        let body = body.trim();
+        match kind.trim() {
+            "AND" => {
+                let end = logic_end(body)?;
+                if end + 1 != body.len() {
+                    return None;
+                }
+                logic_dependencies(&body[1..end], providers, depth + 1)?;
+            }
+            "RULE-SET" => {
+                let (name, flags) = body.split_once(',').unwrap_or((body, ""));
+                if name.trim().is_empty() || !matches!(flags.trim(), "" | "no-resolve") {
+                    return None;
+                }
+                providers.push(name.trim());
+            }
+            "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6"
+            | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
+            | "NETWORK" | "DST-PORT"
+                if !body.is_empty() => {}
+            _ => return None,
+        }
+    }
+    Some(())
 }
 
 fn rule_error(index: usize, message: &'static str) -> io::Error {
@@ -309,5 +428,44 @@ rules: ['RULE-SET,private,DIRECT', 'MATCH,REJECT']
         .err()
         .unwrap();
         assert_eq!(error.to_string(), "rule 1: invalid inline provider entry");
+    }
+
+    #[test]
+    fn nested_and_uses_actual_packet_metadata_and_excludes_impossible_matches() {
+        let compiled = RoutePolicy::compile(
+            br#"
+rule-providers:
+  private: { type: inline, behavior: ipcidr, payload: ['10.0.0.0/8'] }
+rules:
+  - 'AND,((PROCESS-NAME-REGEX,^fixture[.]exe$),(NETWORK,udp),(DST-PORT,443)),REJECT'
+  - 'AND,((RULE-SET,private,no-resolve),(NETWORK,tcp)),DIRECT'
+  - 'DST-PORT,80,REJECT'
+  - 'MATCH,DIRECT'
+"#,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for (network, port, process, ip, expected_line) in [
+            (Network::Tcp, 443, None, Some("10.0.0.5"), 2),
+            (Network::Tcp, 80, None, None, 3),
+            (Network::Udp, 443, Some("fixture.exe"), None, 1),
+            (Network::Udp, 443, Some("other.exe"), None, 4),
+            (Network::Udp, 53, None, None, 4),
+        ] {
+            assert!(matches!(compiled.decide(RouteInput {
+                host: Some("fixture.test"),
+                ip: ip.map(|ip| ip.parse().unwrap()),
+                network: Some(network), destination_port: Some(port), process_name: process,
+                ..RouteInput::default()
+            }), Decision::Matched { line, .. } if line == expected_line));
+        }
+        assert_eq!(
+            compiled.decide(RouteInput {
+                network: Some(Network::Udp),
+                destination_port: Some(443),
+                ..RouteInput::default()
+            }),
+            Decision::NeedsProcess { line: 1 }
+        );
     }
 }

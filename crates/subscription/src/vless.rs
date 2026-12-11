@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Proxy, invalid, parse, read_file};
@@ -42,6 +42,52 @@ struct Xhttp {
     mode: Option<String>,
     headers: Option<std::collections::BTreeMap<String, String>>,
     no_grpc_header: Option<bool>,
+    x_padding_bytes: Option<IntegerRange>,
+    reuse_settings: Option<XhttpReuse>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum IntegerRange {
+    Number(i32),
+    Text(String),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    rename_all(serialize = "camelCase", deserialize = "kebab-case")
+)]
+struct XhttpReuse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_concurrency: Option<IntegerRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_connections: Option<IntegerRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    c_max_reuse_times: Option<IntegerRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h_max_request_times: Option<IntegerRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h_max_reusable_secs: Option<IntegerRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h_keep_alive_period: Option<i64>,
+}
+
+/// Transport candidates in subscription order, independent of tunnel policy.
+pub fn browser_vless_candidates(path: &Path) -> io::Result<(Vec<Value>, usize)> {
+    let profile = parse(&read_file(path)?)?;
+    let mut candidates = Vec::new();
+    let mut skipped = 0;
+    for proxy in profile.proxies.into_iter().flatten() {
+        match (proxy.kind == "vless" && candidates.len() < 12)
+            .then(|| outbound_from_proxy(proxy).ok())
+            .flatten()
+        {
+            Some(outbound) => candidates.push(outbound),
+            None => skipped += 1,
+        }
+    }
+    Ok((candidates, skipped))
 }
 
 /// Translates one inline Mihomo VLESS node for an explicit TCP diagnostic.
@@ -93,6 +139,12 @@ pub(super) fn outbound_from_proxy(proxy: Proxy) -> io::Result<Value> {
             }
             if let Some(no_grpc_header) = xhttp.no_grpc_header {
                 options["noGRPCHeader"] = json!(no_grpc_header);
+            }
+            if let Some(padding) = xhttp.x_padding_bytes {
+                options["xPaddingBytes"] = json!(padding);
+            }
+            if let Some(reuse) = xhttp.reuse_settings {
+                options["xmux"] = json!(reuse);
             }
             json!({"network": "xhttp", "xhttpSettings": options})
         }
@@ -168,7 +220,13 @@ proxies:
     servername: cover.example
     client-fingerprint: chrome
     reality-opts: {public-key: fixture-key, short-id: "0123"}
-    xhttp-opts: {path: /data, host: cover.example, mode: packet-up, no-grpc-header: true}
+    xhttp-opts:
+      path: /data
+      host: cover.example
+      mode: packet-up
+      no-grpc-header: true
+      x-padding-bytes: '100-1000'
+      reuse-settings: {max-concurrency: '8-16', h-max-request-times: 512}
     udp: true
     packet-encoding: xudp
 "#;
@@ -183,6 +241,9 @@ proxies:
         assert_eq!(stream["xhttpSettings"]["path"], "/data");
         assert_eq!(stream["xhttpSettings"]["mode"], "packet-up");
         assert_eq!(stream["xhttpSettings"]["noGRPCHeader"], true);
+        assert_eq!(stream["xhttpSettings"]["xPaddingBytes"], "100-1000");
+        assert_eq!(stream["xhttpSettings"]["xmux"]["maxConcurrency"], "8-16");
+        assert_eq!(stream["xhttpSettings"]["xmux"]["hMaxRequestTimes"], 512);
     }
 
     #[test]

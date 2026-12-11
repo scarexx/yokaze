@@ -50,9 +50,18 @@ impl TunPolicy {
 #[async_trait::async_trait]
 impl TunFlowRouter for TunPolicy {
     async fn route(&self, flow: TunRouteInput<'_>) -> TunRouteAction {
-        let mut plan = self
-            .policy
-            .plan(flow.destination, flow.domain, flow.ip, None, None);
+        let rule_network = match flow.network {
+            Network::Tcp => vpn_subscription::rules::Network::Tcp,
+            Network::Udp => vpn_subscription::rules::Network::Udp,
+        };
+        let mut plan = self.policy.plan(
+            flow.destination,
+            rule_network,
+            flow.domain,
+            flow.ip,
+            None,
+            None,
+        );
         if matches!(plan.egress, Egress::Reject("rule_needs_process")) {
             let Some(source) = flow.source else {
                 return TunRouteAction::Reject;
@@ -77,6 +86,7 @@ impl TunFlowRouter for TunPolicy {
             .unwrap_or_default();
             plan = self.policy.plan(
                 flow.destination,
+                rule_network,
                 flow.domain,
                 flow.ip,
                 identity.name(),
@@ -113,7 +123,15 @@ pub(crate) async fn prepare(
             .get(selected_profile)
             .ok_or_else(|| io::Error::other("unknown Remnawave profile"))?
     };
-    let source = RoutingSource::open(profile)?;
+    prepare_source(options, RoutingSource::open(profile)?, core, protection).await
+}
+
+pub(super) async fn prepare_source(
+    options: &TunPolicyConfig,
+    source: RoutingSource,
+    core: &mut CoreConfig,
+    protection: Option<Arc<dyn SocketProtector>>,
+) -> io::Result<(Arc<LivePolicy>, Option<ProviderManager>)> {
     let outbounds = source.outbounds()?;
     let mut generated = vec![json!({"tag": DIRECT, "protocol": "freedom"})];
     if core.outbounds.iter().any(|value| {

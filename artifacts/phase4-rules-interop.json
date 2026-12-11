@@ -1,0 +1,53 @@
+{
+  "scope": "synthetic_loopback_mrs_and_rules",
+  "cases": [
+    {
+      "case": "blocked.allowed.test",
+      "rule_line": 1,
+      "target": "REJECT",
+      "mihomo_http": 502
+    },
+    {
+      "case": "child.allowed.test",
+      "rule_line": 2,
+      "target": "DIRECT",
+      "mihomo_http": 200
+    },
+    {
+      "case": "exact.test",
+      "rule_line": 2,
+      "target": "DIRECT",
+      "mihomo_http": 200
+    },
+    {
+      "case": "127.0.0.1",
+      "rule_line": 4,
+      "target": "REJECT",
+      "mihomo_http": 502
+    },
+    {
+      "case": "known-ip.test",
+      "rule_line": 4,
+      "target": "REJECT",
+      "mihomo_http": 502
+    },
+    {
+      "case": "compound.test",
+      "rule_line": 3,
+      "target": "DIRECT",
+      "mihomo_http": 200
+    },
+    {
+      "case": "fallback.test",
+      "rule_line": 5,
+      "target": "REJECT",
+      "mihomo_http": 502
+    }
+  ],
+  "additional": [
+    "ipv6_prefix",
+    "missing_mrs",
+    "mrs_behavior_mismatch",
+    "no_resolve"
+  ]
+}

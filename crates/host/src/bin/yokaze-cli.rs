@@ -51,8 +51,31 @@ enum Action {
     JournalStatus {
         file: PathBuf,
     },
+    /// Validate a local Wintun configuration without applying it.
+    WintunPreflight {
+        file: PathBuf,
+    },
+    /// Remove verified Yokaze lab guard filters with the service stopped.
+    #[cfg(feature = "experimental-persistent-guard")]
+    GuardRecover {
+        #[arg(long, required = true)]
+        isolated_lab: bool,
+    },
     /// Validate the shape and preview a local Mihomo YAML without applying it.
     PreviewProfile {
+        file: PathBuf,
+    },
+    /// Validate AWG fields in a local Mihomo profile or native .conf without printing credentials.
+    PreviewAwg {
+        file: PathBuf,
+    },
+    /// Fetch and validate a subscription using credentials from a local JSON file.
+    RefreshProfile {
+        config: PathBuf,
+        source: PathBuf,
+    },
+    /// Run a loopback browser proxy with one working VLESS node from local YAML.
+    BrowserProxy {
         file: PathBuf,
     },
     /// Evaluate an ordered local rule list without routing traffic or querying DNS.
@@ -100,9 +123,19 @@ struct ExplainRoute {
     process_name: Option<String>,
     #[arg(long)]
     process_path: Option<String>,
+    #[arg(long, value_enum)]
+    network: Option<FlowNetwork>,
+    #[arg(long)]
+    destination_port: Option<u16>,
     /// Map a rule provider name to a local cache file. Repeat for each provider.
     #[arg(long, value_parser = parse_provider, value_name = "NAME=PATH")]
     mrs: Vec<(String, PathBuf)>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FlowNetwork {
+    Tcp,
+    Udp,
 }
 
 fn parse_provider(value: &str) -> Result<(String, PathBuf), &'static str> {
@@ -128,6 +161,11 @@ fn explain(options: ExplainRoute) -> Result<(), Box<dyn std::error::Error>> {
         ip: options.ip,
         process_name: options.process_name.as_deref(),
         process_path: options.process_path.as_deref(),
+        network: options.network.map(|network| match network {
+            FlowNetwork::Tcp => vpn_subscription::rules::Network::Tcp,
+            FlowNetwork::Udp => vpn_subscription::rules::Network::Udp,
+        }),
+        destination_port: options.destination_port,
     });
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
@@ -162,6 +200,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = vpn_subscription::preview_file(&file)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Action::PreviewAwg { file } => {
+            let report = vpn_subscription::awg::preview_file(&file)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Action::RefreshProfile { config, source } => {
+            let manager = vpn_host::network::NetworkLifecycle::from_file(&config)?;
+            let report = manager.refresh_subscription(&source).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Action::BrowserProxy { file } => vpn_host::browser_proxy::run(&file).await?,
         Action::ExplainRoute(options) => return explain(options),
         Action::JournalStatus { file } => {
             println!(
@@ -169,6 +217,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&vpn_host::network::journal::inspect(&file)?)?
             );
         }
+        Action::WintunPreflight { file } => {
+            let report =
+                vpn_host::network::NetworkLifecycle::from_file(&file)?.wintun_preflight()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        #[cfg(feature = "experimental-persistent-guard")]
+        Action::GuardRecover { isolated_lab: true } => {
+            let removed = vpn_host::network::recover_persistent_guard()?;
+            println!("{}", serde_json::json!({"filters_removed": removed}));
+        }
+        #[cfg(feature = "experimental-persistent-guard")]
+        Action::GuardRecover {
+            isolated_lab: false,
+        } => return Err("isolated lab authorization required".into()),
         Action::FlowOwner { local, remote } => {
             let owner = if let Some(remote) = remote {
                 lookup_tcp(local, remote)?

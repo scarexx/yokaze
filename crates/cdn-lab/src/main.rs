@@ -48,6 +48,9 @@ enum Action {
         /// Explicit HTTP or SOCKS5 proxy URL for this round.
         #[arg(long)]
         proxy: Option<String>,
+        /// Open a fresh proxy connection for every HTTP measurement.
+        #[arg(long)]
+        fresh: bool,
         /// Local Mihomo YAML for a direct, in-process VLESS run to an HTTP fixture.
         #[arg(long, requires = "node", conflicts_with = "proxy")]
         vless_profile: Option<PathBuf>,
@@ -73,6 +76,8 @@ struct Probe<'a> {
     headers_ms: Option<f64>,
     first_body_ms: Option<f64>,
     last_body_ms: Option<f64>,
+    before_tail_ms: Option<f64>,
+    tail_complete_ms: Option<f64>,
     elapsed_ms: f64,
     response_http: Option<String>,
     result: &'static str,
@@ -89,6 +94,8 @@ impl<'a> Probe<'a> {
             headers_ms: None,
             first_body_ms: None,
             last_body_ms: None,
+            before_tail_ms: None,
+            tail_complete_ms: None,
             elapsed_ms: 0.0,
             response_http: None,
             result: "complete",
@@ -104,6 +111,14 @@ impl<'a> Probe<'a> {
         self.last_body_ms = Some(at);
         hash.update(data);
         self.received_bytes += data.len();
+        if self.expected_bytes > 16 * 1024 {
+            if self.received_bytes <= self.expected_bytes - 8192 {
+                self.before_tail_ms = Some(at);
+            }
+            if self.received_bytes == self.expected_bytes {
+                self.tail_complete_ms = self.before_tail_ms.map(|before| at - before);
+            }
+        }
         if self.received_bytes > self.expected_bytes {
             self.result = "oversized_body";
             return false;
@@ -239,6 +254,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mut origin,
             label,
             proxy,
+            fresh,
             vless_profile,
             node,
             attempts,
@@ -278,6 +294,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .no_proxy()
                         .redirect(reqwest::redirect::Policy::none())
                         .timeout(timeout);
+                    if fresh {
+                        builder = builder.pool_max_idle_per_host(0);
+                    }
                     if let Some(proxy) = proxy {
                         builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| {
                             io::Error::new(io::ErrorKind::InvalidInput, "invalid proxy URL")

@@ -49,6 +49,25 @@ pub async fn fetch(
     last_modified: Option<&str>,
     max_body: usize,
 ) -> io::Result<Response> {
+    let mut headers = hyper::HeaderMap::new();
+    for (name, value) in [
+        (header::IF_NONE_MATCH, etag),
+        (header::IF_MODIFIED_SINCE, last_modified),
+    ] {
+        if let Some(value) = value.and_then(|value| HeaderValue::from_str(value).ok()) {
+            headers.insert(name, value);
+        }
+    }
+    fetch_with_headers(url, proxy, protector, &headers, max_body).await
+}
+
+pub async fn fetch_with_headers(
+    url: &Url,
+    proxy: Option<&TcpRelay>,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    headers: &hyper::HeaderMap,
+    max_body: usize,
+) -> io::Result<Response> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let host = url
             .host_str()
@@ -97,9 +116,9 @@ pub async fn fetch(
             let stream = TlsConnector::from(config.clone())
                 .connect(server, stream)
                 .await?;
-            request(stream, url, etag, last_modified, max_body).await
+            request(stream, url, headers, max_body).await
         } else {
-            request(stream, url, etag, last_modified, max_body).await
+            request(stream, url, headers, max_body).await
         }
     })
     .await?
@@ -116,8 +135,7 @@ impl Drop for ConnectionTask {
 async fn request(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     url: &Url,
-    etag: Option<&str>,
-    last_modified: Option<&str>,
+    headers: &hyper::HeaderMap,
     max_body: usize,
 ) -> io::Result<Response> {
     let (mut client, connection) = http1::handshake(TokioIo::new(stream))
@@ -133,13 +151,8 @@ async fn request(
         .header(header::HOST, url.authority())
         .header(header::ACCEPT_ENCODING, "identity")
         .header(header::CONNECTION, "close");
-    for (name, value) in [
-        (header::IF_NONE_MATCH, etag),
-        (header::IF_MODIFIED_SINCE, last_modified),
-    ] {
-        if let Some(value) = value.and_then(|value| HeaderValue::from_str(value).ok()) {
-            builder = builder.header(name, value);
-        }
+    for (name, value) in headers {
+        builder = builder.header(name, value);
     }
     let response = client
         .send_request(

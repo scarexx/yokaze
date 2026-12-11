@@ -244,6 +244,7 @@ impl FlowPolicy {
     pub fn plan(
         &self,
         destination: SocketAddr,
+        network: vpn_subscription::rules::Network,
         domain: Option<&str>,
         resolved_ip: Option<IpAddr>,
         name: Option<&str>,
@@ -279,6 +280,8 @@ impl FlowPolicy {
             ip: resolved_ip.or_else(|| domain.is_none().then_some(destination.ip())),
             process_name: name,
             process_path: path,
+            network: Some(network),
+            destination_port: Some(destination.port()),
         });
         let egress = match result {
             Decision::Matched {
@@ -320,6 +323,10 @@ impl FlowPolicy {
             Decision::NeedsIp { line } => {
                 decision.rule_line = Some(line);
                 Egress::Reject("rule_needs_ip")
+            }
+            Decision::NeedsFlow { line } => {
+                decision.rule_line = Some(line);
+                Egress::Reject("rule_needs_flow")
             }
             Decision::NeedsProcess { line } => {
                 decision.rule_line = Some(line);

@@ -1,7 +1,7 @@
 """Use a separately supplied Go Xray server to verify the Rust client on loopback."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import socket
@@ -88,7 +88,7 @@ def wait_for_port(process, port):
     raise TimeoutError("reference server did not start")
 
 
-def check_case(lab, xray, folder, origin, private, public, cover_port, label, mode, use_reality):
+def check_case(lab, xray, folder, origin, private, public, cover_port, label, mode, use_reality, compare_go):
     port = unused_port()
     destination_port = urlsplit(origin).port
     user_id = str(uuid4())
@@ -150,7 +150,33 @@ def check_case(lab, xray, folder, origin, private, public, cover_port, label, mo
                 else:
                     assert probe.returncode == 2 and rows[-1]["timeouts"] == 9, rows
                     assert any(0 < row["received_bytes"] < row["expected_bytes"] for row in rows[:-1]), rows
-                runs.append({"case": label, "timeout_ms": timeout_ms, "rows": rows})
+                runs.append({"case": label, "client": "yokaze", "timeout_ms": timeout_ms, "rows": rows})
+            if compare_go:
+                proxy_port = unused_port()
+                client_stream = {"network": network, "security": stream["security"]}
+                if mode:
+                    client_stream["xhttpSettings"] = stream["xhttpSettings"]
+                if use_reality:
+                    client_stream["realitySettings"] = {"serverName": SERVER_NAME, "fingerprint": "chrome",
+                                                        "publicKey": public, "shortId": SHORT_ID}
+                client_file = folder / "go-client.local.json"
+                client_file.write_text(json.dumps({
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [{"listen": HOST, "port": proxy_port, "protocol": "socks"}],
+                    "outbounds": [{"protocol": "vless", "streamSettings": client_stream,
+                                   "settings": {"address": HOST, "port": port, "encryption": "none", **client}}],
+                }), encoding="utf-8")
+                with ExitStack() as cleanup:
+                    proxy = cleanup.enter_context(subprocess.Popen([xray, "run", "-c", client_file], **PROCESS_OPTIONS))
+                    cleanup.callback(stop, proxy)
+                    wait_for_port(proxy, proxy_port)
+                    result = subprocess.run([lab, "probe", "--origin", origin, "--label", label,
+                                             "--proxy", f"socks5://{HOST}:{proxy_port}", "--fresh", "--timeout-ms", "2500"],
+                                            **PROCESS_OPTIONS, timeout=45)
+                    rows = [json.loads(line) for line in result.stdout.splitlines()]
+                    assert result.returncode == 0 and rows[-1]["successes"] == 9, rows
+                    print(f"go-xray {label}", rows[-1], flush=True)
+                    runs.append({"case": label, "client": "go-xray", "timeout_ms": 2500, "rows": rows})
         except Exception:
             stop(server)
             stdout, stderr = server.communicate()
@@ -166,6 +192,7 @@ if __name__ == "__main__":
     parser.add_argument("--xray", required=True, type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--report", type=Path, help="Write measurements as JSON")
+    parser.add_argument("--compare-go", action="store_true", help="compare the Go client against the same peer")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
     lab = binaries / "yokaze-cdn-lab.exe"
@@ -188,7 +215,7 @@ if __name__ == "__main__":
                         ("xhttp-packet-up-reality", "packet-up", True),
                     ]:
                         report["runs"].extend(
-                            check_case(lab, xray, folder, origin, private, public, port, label, mode, reality)
+                            check_case(lab, xray, folder, origin, private, public, port, label, mode, reality, args.compare_go)
                         )
                 finally:
                     stop(fixture)

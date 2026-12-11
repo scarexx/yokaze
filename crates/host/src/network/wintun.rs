@@ -13,14 +13,12 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, task::JoinHandle};
 use windows_sys::Win32::{
-    Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND,
-        GetLastError,
-    },
-    NetworkManagement::{IpHelper::ConvertInterfaceAliasToLuid, Ndis::NET_LUID_LH},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, GetLastError},
+    NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2},
     Storage::FileSystem::FILE_SHARE_READ,
     System::Threading::CreateMutexW,
 };
+use windows_sys::core::GUID;
 use wintun_bindings::{Adapter, Session, Wintun};
 use xray_tun::TunEndpoint;
 
@@ -39,6 +37,64 @@ pub struct PersistentAdapter {
 pub fn verify(path: &Path) -> io::Result<()> {
     drop(load(path)?);
     Ok(())
+}
+
+fn existing_adapter() -> io::Result<Option<(&'static str, u64)>> {
+    struct Table(*mut MIB_IF_TABLE2);
+    impl Drop for Table {
+        fn drop(&mut self) {
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+    let mut table = std::ptr::null_mut();
+    let result = unsafe { GetIfTable2(&mut table) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let table = Table(table);
+    // GetIfTable2 owns a variable length array and guarantees NumEntries rows.
+    let rows: &[MIB_IF_ROW2] = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*table.0).Table).cast(),
+            (*table.0).NumEntries as usize,
+        )
+    };
+    let expected = GUID::from_u128(ADAPTER_GUID);
+    let mut existing = None;
+    for row in rows {
+        let name_len = row
+            .Alias
+            .iter()
+            .position(|&part| part == 0)
+            .unwrap_or(row.Alias.len());
+        let name = String::from_utf16_lossy(&row.Alias[..name_len]);
+        let guid = row.InterfaceGuid;
+        let owned = (guid.data1, guid.data2, guid.data3, guid.data4)
+            == (
+                expected.data1,
+                expected.data2,
+                expected.data3,
+                expected.data4,
+            );
+        if let Some(alias) = [ADAPTER_NAME, LEGACY_ADAPTER_NAME]
+            .into_iter()
+            .find(|alias| name.eq_ignore_ascii_case(alias))
+        {
+            if !owned || existing.is_some() {
+                return Err(io::Error::other("ambiguous Yokaze Wintun adapter identity"));
+            }
+            existing = Some((alias, unsafe { row.InterfaceLuid.Value }));
+        } else if owned {
+            return Err(io::Error::other(
+                "Yokaze Wintun identity has an unexpected interface alias",
+            ));
+        }
+    }
+    Ok(existing)
+}
+
+pub fn existing_luid() -> io::Result<Option<u64>> {
+    Ok(existing_adapter()?.map(|(_, luid)| luid))
 }
 
 fn load(path: &Path) -> io::Result<Wintun> {
@@ -84,23 +140,8 @@ impl PersistentAdapter {
             ));
         }
         let library = load(path)?;
-        let mut existing = None;
-        for alias in [ADAPTER_NAME, LEGACY_ADAPTER_NAME] {
-            let name: Vec<_> = alias.encode_utf16().chain([0]).collect();
-            let mut luid = NET_LUID_LH::default();
-            match unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) } {
-                0 if existing.is_none() => existing = Some(alias),
-                0 => {
-                    return Err(io::Error::other(
-                        "both current and legacy Wintun adapter names exist",
-                    ));
-                }
-                ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND => {}
-                error => return Err(io::Error::from_raw_os_error(error as i32)),
-            }
-        }
-        let adapter = match existing {
-            Some(alias) => Adapter::open(&library, alias),
+        let adapter = match existing_adapter()? {
+            Some((alias, _)) => Adapter::open(&library, alias),
             None => Adapter::create(&library, ADAPTER_NAME, "Yokaze", Some(ADAPTER_GUID)),
         }
         .map_err(io::Error::from)?;

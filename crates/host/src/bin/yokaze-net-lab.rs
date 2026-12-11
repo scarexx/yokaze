@@ -25,6 +25,9 @@ struct Args {
     first: Option<String>,
     #[arg(requires = "config", required_unless_present_any = ["observe_ms", "serve"])]
     second: Option<String>,
+    /// Authorize scoped Wintun changes on an isolated Windows test host.
+    #[arg(long, requires_all = ["config", "tcp_peer", "udp_peer", "dns_peer", "windows_dns_suffix"])]
+    isolated_wintun: bool,
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
     cycles: u32,
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
@@ -105,6 +108,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(NetworkLifecycle::from_file)
         .transpose()?;
+    let wintun = lifecycle
+        .as_ref()
+        .is_some_and(NetworkLifecycle::uses_wintun);
+    if wintun != args.isolated_wintun {
+        return Err(
+            io::Error::other("Wintun tests require --isolated-wintun and external peers").into(),
+        );
+    }
+    if wintun {
+        let lifecycle = lifecycle.as_ref().expect("Wintun configuration");
+        if [args.tcp_peer, args.udp_peer, args.dns_peer]
+            .into_iter()
+            .flatten()
+            .any(|peer| {
+                peer.ip().is_loopback()
+                    || peer.ip().is_unspecified()
+                    || peer.ip().is_multicast()
+                    || lifecycle.captures_address(peer.ip())
+            })
+        {
+            return Err(io::Error::other(
+                "Wintun tests require unicast peers outside loopback and capture prefixes",
+            )
+            .into());
+        }
+        let report = lifecycle.wintun_preflight()?;
+        if !report.scoped_routes || !report.approved_uplink_up {
+            return Err(io::Error::other(
+                "Wintun tests require scoped routes and a live approved uplink",
+            )
+            .into());
+        }
+    }
     let started = Instant::now();
     let (stop, ending) = watch::channel(false);
     let mut peers = JoinSet::new();
@@ -142,12 +178,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(Duration::from_millis(32)).await;
 
     let mut completed = 0;
+    let mut adapter = None;
     let operations: io::Result<()> = if let Some(lifecycle) = &mut lifecycle {
         let first = args.first.as_deref().expect("first carrier");
         let second = args.second.as_deref().expect("second carrier");
         let result = async {
             for _ in 0..args.cycles {
                 lifecycle.connect(Some(first)).await?;
+                if wintun {
+                    let current = lifecycle
+                        .adapter_luid()
+                        .ok_or_else(|| io::Error::other("Wintun reported no adapter"))?;
+                    if *adapter.get_or_insert(current) != current {
+                        return Err(io::Error::other(
+                            "Wintun adapter changed between connections",
+                        ));
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(8)).await;
                 lifecycle.disconnect().await?;
                 completed += 1;
@@ -159,7 +206,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lifecycle
                     .switch(if index % 2 == 0 { second } else { first })
                     .await?;
-                if lifecycle.proxy_address() != proxy {
+                if lifecycle.proxy_address() != proxy
+                    || (wintun && lifecycle.adapter_luid() != adapter)
+                {
                     return Err(io::Error::other(
                         "managed listener changed across a transport switch",
                     ));
@@ -203,6 +252,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({
             "scope": scope,
+            "backend": if wintun { "wintun" } else if lifecycle.is_some() { "system_proxy" } else { "observer" },
+            "wintun_adapter_reused": wintun.then_some(adapter.is_some() && operations.is_ok()),
             "cycle_pairs": completed,
             "transitions": lifecycle.as_ref().map(|manager| &manager.counts),
             "duration_ms": started.elapsed().as_millis() as u64,

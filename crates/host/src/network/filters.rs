@@ -13,6 +13,9 @@ use windows_sys::{
     core::GUID,
 };
 
+#[cfg(feature = "experimental-persistent-guard")]
+pub(super) mod persistent;
+
 const SUBLAYER: GUID = GUID::from_u128(0x71a1b50c_3441_4eee_bcd4_f13713d20002);
 
 /// Dynamic filters are scoped to this BFE session and to the named apps.
