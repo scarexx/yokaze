@@ -1,0 +1,16 @@
+[package]
+name = "vpn-gui"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vpn"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+tokio.workspace = true
+vpn-ipc = { path = "../ipc" }

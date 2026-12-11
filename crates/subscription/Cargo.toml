@@ -1,0 +1,12 @@
+[package]
+name = "vpn-subscription"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+meow-common = "=0.31.0"
+meow-rules = "=0.31.0"
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }

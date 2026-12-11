@@ -1,0 +1,63 @@
+{
+  "backend": "system_proxy",
+  "reference": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)",
+  "scope": "loopback_direct_flows",
+  "cycle_pairs": 100,
+  "transitions": {
+    "connects": 101,
+    "disconnects": 101,
+    "switches": 100
+  },
+  "duration_ms": 4794,
+  "tcp": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.6793,
+    "max_reply_gap_ms": 35.4578
+  },
+  "udp": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.6165,
+    "max_reply_gap_ms": 35.458200000000005
+  },
+  "dns": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.5771,
+    "max_reply_gap_ms": 35.4554
+  },
+  "crash_check": {
+    "gui_exit_ms": 2103,
+    "service_exit_ms": 2188,
+    "service_restarted_ms": 4527,
+    "scope": "loopback_direct_flows",
+    "cycle_pairs": 0,
+    "transitions": null,
+    "duration_ms": 12061,
+    "tcp": {
+      "sent": 769,
+      "received": 769,
+      "lost": 0,
+      "max_rtt_ms": 2.1837,
+      "max_reply_gap_ms": 19.3711
+    },
+    "udp": {
+      "sent": 769,
+      "received": 769,
+      "lost": 0,
+      "max_rtt_ms": 0.9179,
+      "max_reply_gap_ms": 19.4129
+    },
+    "dns": {
+      "sent": 769,
+      "received": 769,
+      "lost": 0,
+      "max_rtt_ms": 0.8484999999999999,
+      "max_reply_gap_ms": 19.4156
+    }
+  }
+}

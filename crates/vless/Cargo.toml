@@ -1,0 +1,22 @@
+[package]
+name = "vpn-vless"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror = "2"
+xray-config = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-core-rs = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-routing = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-transport = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+
+[target.'cfg(windows)'.dependencies]
+# The upstream device feature references a Wintun error type on Windows even
+# with TUN disabled. Unify the feature to build upstream unchanged.
+xray-gotatun = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb", default-features = false, features = ["tun"] }
+
+[dev-dependencies]
+tokio.workspace = true
+uuid = { version = "1", features = ["v4"] }

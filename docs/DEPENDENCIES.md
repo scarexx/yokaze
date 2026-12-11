@@ -1,0 +1,6 @@
+# Dependency boundaries
+
+- The Windows GPUI build uses Direct3D 11 and DirectWrite through the native backend. `usvg` uses `simplecss` for SVG support. Windows SDK and MSVC are build inputs. [GPUI platform docs](https://gpui.rs/docs/platforms/windows/)
+- The CDN diagnostic client selects Rustls through reqwest. Its `ring` dependency includes compiled C and assembly. GPUI has C/C++ build tooling transitively through `embed-resource` and `vswhom-sys`. Verify the Windows graph with `cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build`.
+- The VLESS adapter pins `xray-rust v0.11.0` to `fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb`. Its transport graph builds AWS-LC, ring and other native dependencies with the C/C++ toolchain. A Windows-only `xray-gotatun/tun` feature supplies a Wintun error type that upstream references unconditionally on Windows. The lab opens VLESS streams without creating a TUN device. [Upstream source](https://github.com/aimalygin/xray-rust/tree/fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb)
+- `meow-rules` and `meow-common` 0.31.0 provide in-process rule and `.mrs` parsing without the meow-rs VPN runtime. Go Xray and Mihomo run only as comparison programs in the laboratory. [Third-party inventory](THIRD_PARTY.md)
