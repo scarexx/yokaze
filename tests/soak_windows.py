@@ -139,11 +139,11 @@ async def https_request(client, root, size, expected, version):
             "last_byte_ms": (last - started) * 1000}
 
 
-async def open_tcp(peer, proxy):
+async def open_tcp(peer, proxy, local_addr=None):
     if not proxy:
-        return await asyncio.open_connection(*peer)
+        return await asyncio.open_connection(*peer, local_addr=local_addr)
     settings = urlsplit(proxy)
-    reader, writer = await asyncio.open_connection(settings.hostname, settings.port)
+    reader, writer = await asyncio.open_connection(settings.hostname, settings.port, local_addr=local_addr)
     host, port = peer
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     try:

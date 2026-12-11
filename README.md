@@ -11,6 +11,7 @@ Windows 11 x64 workspace for a native GPUI VPN client. The service supports SCM,
 - A separate System Proxy test kept an active HTTP tunnel on VLESS RAW while a new tunnel used XHTTP with REALITY. The reference server confirmed both transports and both complete response bodies matched the expected SHA-256. [Phase 3 report](artifacts/network-continuity-phase3.json)
 - End-to-end Wintun, physical-network continuity, Full TUN, crash-resistant WFP enforcement, AWG and gaming acceptance remain open. [Roadmap](docs/ROADMAP.md) · [Windows acceptance](docs/NETWORK_RELIABILITY.md)
 - Phase 4 adds Wintun preflight, an isolated-host acceptance runner, atomic subscription refresh for supported profiles, and a gated persistent WFP lab guard with independent recovery. The 10-minute System Proxy soak verified HTTPS over HTTP/1.1 and HTTP/2, WSS, fresh and held TCP, and complete payload hashes on loopback. [Phase 4 acceptance](docs/PHASE4_ACCEPTANCE.md) · [Performance](docs/PERFORMANCE.md)
+- Phase 4.5 adds an independent route journal recovery command, YAML and text rule providers, and a measured `--io-workers` setting. System acceptance remains gated on a verified rollback and physical egress. [Phase 4.5 acceptance](docs/PHASE45_ACCEPTANCE.md)
 
 ## Build and run
 

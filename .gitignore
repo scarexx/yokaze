@@ -67,3 +67,15 @@ __pycache__/
 !/artifacts/phase4-cdn-loopback.json
 !/artifacts/phase4-rules-interop.json
 !/artifacts/phase4-lifecycle-regression.json
+!/artifacts/phase45-cadence-3s.json
+!/artifacts/phase45-cadence-30s.json
+!/artifacts/phase45-native-matrix.json
+!/artifacts/phase45-native-ramp.json
+!/artifacts/phase45-native-ramp-guarded.json
+!/artifacts/phase45-native-10000.json
+!/artifacts/phase45-native-udp.json
+!/artifacts/phase45-recovery-probe.json
+!/artifacts/phase45-rules-interop.json
+!/artifacts/phase45-watchdog.json
+!/artifacts/phase45-windows-safety.json
+!/artifacts/phase45-system-proxy-regression.json

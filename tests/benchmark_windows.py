@@ -43,7 +43,7 @@ def idle(pid):
     return resource_trends(readings)
 
 
-def run(options, directory):
+def run(options, directory, measurement=None, peer_command=None):
     target_ports = f"{options.https_port},{options.tcp_port}"
     peer_port, user = unused_port(), str(uuid4())
     peer_config = write(directory, "peer.local.json", {
@@ -60,6 +60,10 @@ def run(options, directory):
     })
 
     def measure(label, address=None, pid=None):
+        if measurement is not None:
+            data = measurement(label, address, pid)
+            print(f"{label} {json.dumps({'pass': data['pass']})}", flush=True)
+            return data
         baseline = idle(pid) if pid else None
         report = directory / f"{label}.json"
         url = f"{HOST}:{options.https_port}"
@@ -84,13 +88,15 @@ def run(options, directory):
         return data
 
     results = {}
-    with process([options.xray, "run", "-c", peer_config]) as peer:
+    launch_peer = peer_command(peer_port, options.tcp_port, user, directory) if peer_command else [options.xray, "run", "-c", peer_config]
+    with process(launch_peer) as peer:
         wait_for_port(peer, peer_port)
         for label in options.cases:
             if label == "direct":
                 results[label] = measure(label)
                 continue
-            port = unused_port() if label != "yokaze" else 0
+            native = label.startswith("yokaze")
+            port = 0 if native else unused_port()
             inbound = {"listen": HOST, "port": port, "protocol": "http"}
             outbound = {"tag": "vless", "protocol": "vless", "settings": {"address": HOST,
                         "port": peer_port, "id": user, "encryption": "none"}}
@@ -112,8 +118,10 @@ def run(options, directory):
                                 "core_profile": str(core)})
                 launch = [options.bin_dir / "yokaze-service.exe", "--foreground", "--pipe",
                           f"yokaze-bench-{uuid4().hex}", "--network-config", profile]
+                if label != "yokaze":
+                    launch += ["--io-workers", label.removeprefix("yokaze-")]
             with process(launch) as proxy:
-                if label == "yokaze":
+                if native:
                     ready_line(proxy)
                     address = ready_line(proxy)
                     if not address.startswith("SYSTEM_PROXY_READY "):

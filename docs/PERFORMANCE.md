@@ -56,3 +56,34 @@ The separate Phase 4 CDN loopback fixture returned 45/45 bodies per implementati
 Measure the release build on fixed Windows hardware with signed Wintun and WFP User Mode. Collect TCP setup and forwarding latency, throughput, service CPU and private working set under 10,000 simultaneous connections and 1,000 new connections per second. Vary payload sizes, include separate TCP and UDP runs, and repeat with a realistic Remnawave rule corpus. Record timeout and tail-integrity rates per carrier. For GPUI, measure frame pacing and CPU in foreground, minimized and tray modes separately.
 
 The throughput, connection scale and GUI frame pacing targets are unverified.
+
+## Phase 4.5
+
+The release matrix uses the same Go Xray VLESS RAW peer and TLS fixture for each client. It runs five rotated repetitions, two warmup batches and five recorded batches per client. During each recorded batch six objects are downloaded concurrently, with SHA-256 verification. Reported rates include request setup and transfer. TCP connection latency ends at the first successful echo. Rates and latency below are medians across the five rounds of each round’s reported statistic. [Matrix JSON](../artifacts/phase45-native-matrix.json)
+
+| Client | HTTP/1.1 4 MiB, Mbit/s | HTTP/2 4 MiB, Mbit/s | p95 TCP connect + echo, ms |
+|---|---:|---:|---:|
+| DIRECT | 632.3 | 271.3 | 25.4 |
+| Go Xray | 978.6 | 378.6 | 35.7 |
+| Mihomo | 932.3 | 383.4 | 31.8 |
+| Yokaze, 1 worker | 960.2 | 360.9 | 46.0 |
+| Yokaze, 2 workers | 914.5 | 375.7 | 37.4 |
+| Yokaze, 4 workers | 952.8 | 377.2 | 35.1 |
+
+The four-worker configuration reduced the 100-connection p95 by 24% in this workload. Its median sampled memory per held connection was 23.0 KiB versus 20.6 KiB for one worker. The HTTPS measurement window used 5.1% of one core versus 3.1%, with batch gaps included. The default stays at one worker. Windows rejected WPR CPU profile start with `0xc5585011`. Reports contain process CPU and I/O deltas and sampled thread CPU times. Function-level CPU, lock contention, allocation, Wintun bridge costs and flamegraphs remain unmeasured. [WPR documentation](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options)
+
+The original short test had five regular 4 MiB observations per protocol for Yokaze. The 10-minute test had 17. They used different spacing, process order and idle windows. In a separate same-binary 5-batch replay, the 3-second spacing yielded 929.6/366.3 Mbit/s for HTTP/1.1 and HTTP/2. The 30-second spacing yielded 647.2/305.3 Mbit/s. This reversed the direction of the original discrepancy. The original measurements do not identify a single cause. [3-second replay](../artifacts/phase45-cadence-3s.json) · [30-second replay](../artifacts/phase45-cadence-30s.json)
+
+The first 1,000-connection ramp had failures in later repetitions. Immediately afterward, 15,765 of the host’s 16,384 IPv4 ephemeral TCP ports were occupied. The runner now checks the budget before a case and waits for ports to become available. One synthetic VLESS echo run held 100, 1,000, 5,000 and 10,000 sockets with four workers and zero failed echo checks. At the final point Yokaze used 220.6 MiB RSS, approximately 20.0 KiB per held flow above baseline. The scale peer echoes within the same connection. It does not open a second outbound socket for every flow. The scale test uses explicit loopback client ports and preserves a reserve of ephemeral ports. [First ramp](../artifacts/phase45-native-ramp.json) · [10,000-socket JSON](../artifacts/phase45-native-10000.json)
+
+With the port budget enforced, all 15 cases in the five-repeat, three-configuration ramp reached 1,000 connections through the Go Xray peer with zero failed held checks. The median round p95 for connect plus first echo was 61.1 ms with one worker, 57.7 ms with two and 44.5 ms with four. [Guarded ramp](../artifacts/phase45-native-ramp-guarded.json)
+
+The direct IPv4 UDP control ran five 512-packet rounds with zero loss and about 210–218 Mbit/s of returned 1,200-byte payloads. HTTP CONNECT has no UDP path in this test. Physical TUN, proxied UDP/XUDP throughput and Happ in an equivalent managed configuration remain unmeasured. [UDP JSON](../artifacts/phase45-native-udp.json)
+
+```powershell
+py -3 -B tests/native_perf_windows.py --xray C:\lab\xray.exe --mihomo C:\lab\mihomo.exe `
+  --bin-dir target/release --ca C:\lab\soak\soak.pem --connections 100 `
+  --repeat 5 --report C:\lab\native-matrix.local.json
+```
+
+For the standalone TCP scale case select `--cases yokaze-4 --scale-only --connections 100 1000 5000 10000 --repeat 1`. The loopback results are separate from physical Wintun and remote throughput.

@@ -68,6 +68,8 @@ def flow_check(args, profile_file, fixture_port, gate, expected, access_log):
     pipe = f"yokaze-flow-check-{uuid4().hex}"
     service_command = [args.bin_dir / "yokaze-service.exe", "--foreground", "--pipe", pipe,
                        "--network-config", profile_file, "--control-sid"]
+    if args.io_workers is not None:
+        service_command[1:1] = ["--io-workers", str(args.io_workers)]
     with subprocess.Popen([*service_command, "S-1-5-19" if sid == "S-1-5-18" else "S-1-5-18"],
                           **PROCESS_OPTIONS) as denied_service:
         try:
@@ -138,6 +140,8 @@ def crash_check(args, profile_file, fixture):
     pipe = f"nexus-crash-check-{uuid4().hex}"
     service_command = [args.bin_dir / "yokaze-service.exe", "--foreground", "--pipe", pipe,
                        "--network-config", profile_file]
+    if args.io_workers is not None:
+        service_command[1:1] = ["--io-workers", str(args.io_workers)]
 
     def proxy_ready(service):
         ipc, proxy = ready_line(service), ready_line(service)
@@ -304,6 +308,8 @@ if __name__ == "__main__":
     parser.add_argument("--switches", type=int, default=100)
     parser.add_argument("--crash-check", action="store_true", help="requires an interactive desktop")
     parser.add_argument("--flow-check", action="store_true", help="validate active HTTP tunnels, selected carriers and IPC controls")
+    parser.add_argument("--io-workers", type=int, choices=range(1, 17),
+                        help="Tokio workers for the foreground service used by flow and crash checks")
     parser.add_argument("--report", type=Path)
     options = parser.parse_args()
     options.xray = options.xray.resolve()
@@ -311,5 +317,7 @@ if __name__ == "__main__":
     version = command([options.xray, "version"]).splitlines()[0]
     with TemporaryDirectory(prefix="nexus-network-") as directory:
         report = {"backend": "system_proxy", "reference": version, **run(options, Path(directory))}
+    if options.io_workers is not None:
+        report["foreground_service_workers"] = options.io_workers
     if options.report:
         options.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

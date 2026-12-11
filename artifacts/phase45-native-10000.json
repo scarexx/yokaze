@@ -1,0 +1,191 @@
+{
+  "schema": 1,
+  "scope": "synthetic_loopback_vless_echo",
+  "platform": "Windows",
+  "logical_cpus": 12,
+  "warmup": 2,
+  "batches": 5,
+  "batch_spacing_s": 0.1,
+  "parallel_batch": true,
+  "held_connections": [
+    100,
+    1000,
+    5000,
+    10000
+  ],
+  "seed": 4261,
+  "xray": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)",
+  "mihomo": null,
+  "rounds": [
+    {
+      "order": [
+        "yokaze-4"
+      ],
+      "clients": {
+        "yokaze-4": {
+          "pass": true,
+          "idle": {
+            "cpu_percent": {
+              "start": 0.0,
+              "end": 0.0,
+              "peak": 0.0,
+              "delta": 0.0,
+              "distribution": {
+                "p50": 0.0,
+                "p95": 0.0,
+                "p99": 0.0
+              }
+            },
+            "rss_bytes": {
+              "start": 26951680,
+              "end": 26951680,
+              "peak": 26951680,
+              "delta": 0,
+              "distribution": {
+                "p50": 26951680,
+                "p95": 26951680,
+                "p99": 26951680
+              }
+            },
+            "handles": {
+              "start": 138,
+              "end": 138,
+              "peak": 138,
+              "delta": 0,
+              "distribution": {
+                "p50": 138,
+                "p95": 138,
+                "p99": 138
+              }
+            },
+            "threads": {
+              "start": 8,
+              "end": 8,
+              "peak": 8,
+              "delta": 0,
+              "distribution": {
+                "p50": 8,
+                "p95": 8,
+                "p99": 8
+              }
+            },
+            "established_tcp": {
+              "start": 0,
+              "end": 0,
+              "peak": 0,
+              "delta": 0,
+              "distribution": {
+                "p50": 0,
+                "p95": 0,
+                "p99": 0
+              }
+            },
+            "inet_sockets": {
+              "start": 1,
+              "end": 1,
+              "peak": 1,
+              "delta": 0,
+              "distribution": {
+                "p50": 1,
+                "p95": 1,
+                "p99": 1
+              }
+            }
+          },
+          "port_admission": {
+            "start": 49152,
+            "capacity": 16384,
+            "occupied": 718,
+            "estimated_new": 10000
+          },
+          "tcp": {
+            "100": {
+              "pass": true,
+              "connected": 100,
+              "failed_held_checks": 0,
+              "elapsed_s": 0.097,
+              "connect_and_first_echo_ms": {
+                "p50": 18.868,
+                "p95": 29.508,
+                "p99": 30.382
+              },
+              "tcp_echo_mbps_one_direction": 3451.481,
+              "resources": {
+                "cpu_percent": 0.0,
+                "rss_bytes": 29691904,
+                "threads": 9,
+                "handles": 355,
+                "established_tcp": 200,
+                "inet_sockets": 201
+              },
+              "rss_bytes_per_held_flow": 27402.2
+            },
+            "1000": {
+              "pass": true,
+              "connected": 1000,
+              "failed_held_checks": 0,
+              "elapsed_s": 0.652,
+              "connect_and_first_echo_ms": {
+                "p50": 23.344,
+                "p95": 28.978,
+                "p99": 30.714
+              },
+              "tcp_echo_mbps_one_direction": 2808.455,
+              "resources": {
+                "cpu_percent": 0.0,
+                "rss_bytes": 49201152,
+                "threads": 9,
+                "handles": 2211,
+                "established_tcp": 2000,
+                "inet_sockets": 2001
+              },
+              "rss_bytes_per_held_flow": 22249.5
+            },
+            "5000": {
+              "pass": true,
+              "connected": 5000,
+              "failed_held_checks": 0,
+              "elapsed_s": 3.238,
+              "connect_and_first_echo_ms": {
+                "p50": 26.636,
+                "p95": 34.284,
+                "p99": 38.217
+              },
+              "tcp_echo_mbps_one_direction": 3053.54,
+              "resources": {
+                "cpu_percent": 0.0,
+                "rss_bytes": 130375680,
+                "threads": 9,
+                "handles": 10461,
+                "established_tcp": 10000,
+                "inet_sockets": 10001
+              },
+              "rss_bytes_per_held_flow": 20684.8
+            },
+            "10000": {
+              "pass": true,
+              "connected": 10000,
+              "failed_held_checks": 0,
+              "elapsed_s": 4.817,
+              "connect_and_first_echo_ms": {
+                "p50": 28.582,
+                "p95": 37.837,
+                "p99": 43.186
+              },
+              "tcp_echo_mbps_one_direction": 2737.015,
+              "resources": {
+                "cpu_percent": 0.0,
+                "rss_bytes": 231301120,
+                "threads": 9,
+                "handles": 20774,
+                "established_tcp": 20000,
+                "inet_sockets": 20001
+              },
+              "rss_bytes_per_held_flow": 20434.9
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,70 @@
+{
+  "scope": "ipv4_loopback_direct_udp",
+  "rounds": [
+    {
+      "sent": 512,
+      "received": 512,
+      "loss": 0,
+      "rtt_ms": {
+        "p50": 0.295,
+        "p95": 0.417,
+        "p99": 0.489
+      },
+      "payload_bytes": 1200,
+      "window": 16,
+      "received_payload_mbps": 210.088
+    },
+    {
+      "sent": 512,
+      "received": 512,
+      "loss": 0,
+      "rtt_ms": {
+        "p50": 0.285,
+        "p95": 0.428,
+        "p99": 0.49
+      },
+      "payload_bytes": 1200,
+      "window": 16,
+      "received_payload_mbps": 215.459
+    },
+    {
+      "sent": 512,
+      "received": 512,
+      "loss": 0,
+      "rtt_ms": {
+        "p50": 0.283,
+        "p95": 0.458,
+        "p99": 0.509
+      },
+      "payload_bytes": 1200,
+      "window": 16,
+      "received_payload_mbps": 212.731
+    },
+    {
+      "sent": 512,
+      "received": 512,
+      "loss": 0,
+      "rtt_ms": {
+        "p50": 0.282,
+        "p95": 0.457,
+        "p99": 0.586
+      },
+      "payload_bytes": 1200,
+      "window": 16,
+      "received_payload_mbps": 213.278
+    },
+    {
+      "sent": 512,
+      "received": 512,
+      "loss": 0,
+      "rtt_ms": {
+        "p50": 0.274,
+        "p95": 0.434,
+        "p99": 0.542
+      },
+      "payload_bytes": 1200,
+      "window": 16,
+      "received_payload_mbps": 218.469
+    }
+  ]
+}

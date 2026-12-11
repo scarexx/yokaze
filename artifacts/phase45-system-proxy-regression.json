@@ -1,0 +1,49 @@
+{
+  "backend": "system_proxy",
+  "reference": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)",
+  "scope": "loopback_direct_flows",
+  "wintun_adapter_reused": null,
+  "cycle_pairs": 100,
+  "transitions": {
+    "connects": 101,
+    "disconnects": 101,
+    "switches": 100
+  },
+  "duration_ms": 4771,
+  "tcp": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.4471,
+    "max_reply_gap_ms": 34.0102
+  },
+  "udp": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.4064,
+    "max_reply_gap_ms": 34.009299999999996
+  },
+  "dns": {
+    "sent": 306,
+    "received": 306,
+    "lost": 0,
+    "max_rtt_ms": 3.3739,
+    "max_reply_gap_ms": 34.0077
+  },
+  "windows_dns": null,
+  "flow_check": {
+    "scope": "proxied_tcp_loopback",
+    "old_transport": "VLESS RAW",
+    "new_transport": "XHTTP stream-one + REALITY",
+    "held_connection_survived": true,
+    "same_socket_followup": true,
+    "first_bytes_before_switch": 16384,
+    "old_response_bytes": 524288,
+    "new_response_bytes": 524288,
+    "sha256": "33bc8aab40703678c3ebe94d2dd8f2afff285dd901f9234e841e4679f8204fd5",
+    "unauthorized_sid_rejected": true,
+    "mismatched_pipe_pid_rejected": true
+  },
+  "foreground_service_workers": 4
+}

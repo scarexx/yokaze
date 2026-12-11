@@ -53,6 +53,9 @@ struct Args {
     /// Settings for the Wintun or System Proxy backend.
     #[arg(long)]
     network_config: Option<PathBuf>,
+    /// Tokio network workers. One retains the compact single-thread scheduler.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=16))]
+    io_workers: u32,
     /// Delegate managed network operations to one Windows user SID.
     #[arg(long, requires = "network_config", value_parser = control_sid)]
     control_sid: Option<String>,
@@ -186,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.foreground {
         let (shutdown, stop) = watch::channel(false);
-        runtime()?.block_on(async {
+        runtime(args.io_workers)?.block_on(async {
             let listener = listen(&args.pipe, true)?;
             let network = ServiceNetwork::prepare(&args).await?;
             let shutdown_task = tokio::spawn(async move {
@@ -218,10 +221,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+fn runtime(workers: u32) -> io::Result<tokio::runtime::Runtime> {
+    let mut builder = if workers == 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
+            .worker_threads(workers as usize)
+            .thread_name("yokaze-io");
+        builder
+    };
+    builder.enable_all().build()
 }
 
 fn service_main(args: Vec<OsString>) {
@@ -256,7 +266,8 @@ fn run_as_service(name: &str) -> Result<(), Box<dyn std::error::Error>> {
         ServiceControlAccept::empty(),
         0,
     ))?;
-    let result = runtime().and_then(|runtime| {
+    let workers = SCM_OPTIONS.get().map_or(1, |options| options.io_workers);
+    let result = runtime(workers).and_then(|runtime| {
         runtime.block_on(async {
             let listener = listen(DEFAULT_PIPE, true)?;
             let legacy = listen(LEGACY_PIPE, true)?;

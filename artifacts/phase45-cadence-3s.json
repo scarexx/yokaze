@@ -1,0 +1,237 @@
+{
+  "schema": 1,
+  "scope": "controlled_loopback_vless_raw_http_connect",
+  "platform": "Windows",
+  "logical_cpus": 12,
+  "warmup": 2,
+  "batches": 5,
+  "batch_spacing_s": 3.0,
+  "parallel_batch": true,
+  "held_connections": [],
+  "seed": 4261,
+  "xray": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)",
+  "mihomo": null,
+  "rounds": [
+    {
+      "order": [
+        "yokaze"
+      ],
+      "clients": {
+        "yokaze": {
+          "pass": true,
+          "idle": {
+            "cpu_percent": {
+              "start": 0.0,
+              "end": 0.0,
+              "peak": 0.0,
+              "delta": 0.0,
+              "distribution": {
+                "p50": 0.0,
+                "p95": 0.0,
+                "p99": 0.0
+              }
+            },
+            "rss_bytes": {
+              "start": 10678272,
+              "end": 10678272,
+              "peak": 10678272,
+              "delta": 0,
+              "distribution": {
+                "p50": 10678272,
+                "p95": 10678272,
+                "p99": 10678272
+              }
+            },
+            "handles": {
+              "start": 134,
+              "end": 134,
+              "peak": 134,
+              "delta": 0,
+              "distribution": {
+                "p50": 134,
+                "p95": 134,
+                "p99": 134
+              }
+            },
+            "threads": {
+              "start": 4,
+              "end": 4,
+              "peak": 4,
+              "delta": 0,
+              "distribution": {
+                "p50": 4,
+                "p95": 4,
+                "p99": 4
+              }
+            },
+            "established_tcp": {
+              "start": 0,
+              "end": 0,
+              "peak": 0,
+              "delta": 0,
+              "distribution": {
+                "p50": 0,
+                "p95": 0,
+                "p99": 0
+              }
+            },
+            "inet_sockets": {
+              "start": 1,
+              "end": 1,
+              "peak": 1,
+              "delta": 0,
+              "distribution": {
+                "p50": 1,
+                "p95": 1,
+                "p99": 1
+              }
+            }
+          },
+          "port_admission": {
+            "start": 49152,
+            "capacity": 16384,
+            "occupied": 9902,
+            "estimated_new": 128
+          },
+          "https": {
+            "counts": {
+              "HTTP/1.1": {
+                "262144": 5,
+                "1048576": 5,
+                "4194304": 5
+              },
+              "HTTP/2": {
+                "262144": 5,
+                "1048576": 5,
+                "4194304": 5
+              }
+            },
+            "summary": {
+              "HTTP/1.1": {
+                "262144": {
+                  "mbps": {
+                    "p50": 379.472,
+                    "p95": 400.755,
+                    "p99": 400.755
+                  },
+                  "ttfb_ms": {
+                    "p50": 3.136,
+                    "p95": 3.466,
+                    "p99": 3.466
+                  },
+                  "last_byte_ms": {
+                    "p50": 5.526,
+                    "p95": 5.572,
+                    "p99": 5.572
+                  }
+                },
+                "1048576": {
+                  "mbps": {
+                    "p50": 592.805,
+                    "p95": 638.271,
+                    "p99": 638.271
+                  },
+                  "ttfb_ms": {
+                    "p50": 4.873,
+                    "p95": 5.017,
+                    "p99": 5.017
+                  },
+                  "last_byte_ms": {
+                    "p50": 14.151,
+                    "p95": 15.375,
+                    "p99": 15.375
+                  }
+                },
+                "4194304": {
+                  "mbps": {
+                    "p50": 929.643,
+                    "p95": 1007.931,
+                    "p99": 1007.931
+                  },
+                  "ttfb_ms": {
+                    "p50": 10.104,
+                    "p95": 10.376,
+                    "p99": 10.376
+                  },
+                  "last_byte_ms": {
+                    "p50": 36.094,
+                    "p95": 39.085,
+                    "p99": 39.085
+                  }
+                }
+              },
+              "HTTP/2": {
+                "262144": {
+                  "mbps": {
+                    "p50": 53.71,
+                    "p95": 60.331,
+                    "p99": 60.331
+                  },
+                  "ttfb_ms": {
+                    "p50": 5.88,
+                    "p95": 19.353,
+                    "p99": 19.353
+                  },
+                  "last_byte_ms": {
+                    "p50": 39.045,
+                    "p95": 40.001,
+                    "p99": 40.001
+                  }
+                },
+                "1048576": {
+                  "mbps": {
+                    "p50": 154.043,
+                    "p95": 161.177,
+                    "p99": 161.177
+                  },
+                  "ttfb_ms": {
+                    "p50": 17.54,
+                    "p95": 18.818,
+                    "p99": 18.818
+                  },
+                  "last_byte_ms": {
+                    "p50": 54.456,
+                    "p95": 61.61,
+                    "p99": 61.61
+                  }
+                },
+                "4194304": {
+                  "mbps": {
+                    "p50": 366.317,
+                    "p95": 392.137,
+                    "p99": 392.137
+                  },
+                  "ttfb_ms": {
+                    "p50": 18.112,
+                    "p95": 19.176,
+                    "p99": 19.176
+                  },
+                  "last_byte_ms": {
+                    "p50": 91.599,
+                    "p95": 97.666,
+                    "p99": 97.666
+                  }
+                }
+              }
+            },
+            "profile": {
+              "window_s": 12.55,
+              "cpu_s": 0.0312,
+              "cpu_pct_of_one_core": 0.249,
+              "context_switch_delta": 540,
+              "process_io_delta": 0,
+              "thread_cpu_s_descending": [
+                0.0312,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "rss_delta_bytes": 135168
+            }
+          }
+        }
+      }
+    }
+  ]
+}
