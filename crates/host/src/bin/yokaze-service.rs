@@ -9,16 +9,17 @@ use std::{
 use clap::Parser;
 use tokio::{
     net::windows::named_pipe::NamedPipeServer,
-    sync::{Semaphore, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
 use vpn_host::{
     flows::FlowJournal,
     identity::pipe_sid,
-    network::{NetworkLifecycle, verify_wintun},
+    network::{ControlRequest, NetworkLifecycle, verify_wintun},
 };
 use vpn_ipc::{
-    Command, NetworkState, Reply, Request, ServiceMode, Snapshot, VERSION, deadline,
-    pipe::{DEFAULT_PIPE, listen, local_client_pid},
+    CONTROL_VERSION, Command, Control, NetworkState, Reply, Request, ServiceMode, Snapshot,
+    VERSION, deadline,
+    pipe::{DEFAULT_PIPE, LEGACY_PIPE, listen, local_client_pid},
     receive, send,
 };
 use windows_service::{
@@ -37,7 +38,8 @@ use {
     vpn_host::redirect::RedirectListener,
 };
 
-const SERVICE_NAME: &str = "NexusVpn";
+const SERVICE_NAME: &str = "Yokaze";
+const LEGACY_SERVICE_NAME: &str = "NexusVpn";
 const MAX_CLIENTS: usize = 16;
 static SCM_OPTIONS: OnceLock<Args> = OnceLock::new();
 
@@ -51,12 +53,29 @@ struct Args {
     /// Settings for the Wintun or System Proxy backend.
     #[arg(long)]
     network_config: Option<PathBuf>,
+    /// Delegate managed network operations to one Windows user SID.
+    #[arg(long, requires = "network_config", value_parser = control_sid)]
+    control_sid: Option<String>,
     /// Validate and load the official DLL without creating a network adapter.
     #[arg(long)]
     verify_wintun: Option<PathBuf>,
     #[cfg(feature = "experimental-wfp-redirect")]
     #[command(flatten)]
     redirect: RedirectOptions,
+}
+
+fn control_sid(value: &str) -> Result<String, &'static str> {
+    let tail = value
+        .strip_prefix("S-1-")
+        .ok_or("expected a canonical SID")?;
+    if value.len() > 184
+        || tail
+            .split('-')
+            .any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err("expected a canonical SID");
+    }
+    Ok(value.into())
 }
 
 #[cfg(feature = "experimental-wfp-redirect")]
@@ -177,7 +196,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             println!("IPC_READY");
             network.announce()?;
-            let result = run(args.pipe, listener, ServiceMode::Foreground, stop, network).await;
+            let result = run(
+                args.pipe,
+                listener,
+                ServiceMode::Foreground,
+                stop,
+                network,
+                args.control_sid,
+                None,
+            )
+            .await;
             shutdown_task.abort();
             result
         })?;
@@ -196,13 +224,17 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn service_main(_: Vec<OsString>) {
-    let _ = run_as_service();
+fn service_main(args: Vec<OsString>) {
+    let name = match args.first().and_then(|name| name.to_str()) {
+        Some(name) if name.eq_ignore_ascii_case(LEGACY_SERVICE_NAME) => LEGACY_SERVICE_NAME,
+        _ => SERVICE_NAME,
+    };
+    let _ = run_as_service(name);
 }
 
-fn run_as_service() -> Result<(), Box<dyn std::error::Error>> {
+fn run_as_service(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown, stop) = watch::channel(false);
-    let state = service_control_handler::register(SERVICE_NAME, move |event| match event {
+    let state = service_control_handler::register(name, move |event| match event {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             shutdown.send_replace(true);
             ServiceControlHandlerResult::NoError
@@ -227,6 +259,7 @@ fn run_as_service() -> Result<(), Box<dyn std::error::Error>> {
     let result = runtime().and_then(|runtime| {
         runtime.block_on(async {
             let listener = listen(DEFAULT_PIPE, true)?;
+            let legacy = listen(LEGACY_PIPE, true)?;
             let network = match SCM_OPTIONS.get() {
                 Some(options) => ServiceNetwork::prepare(options).await?,
                 None => ServiceNetwork::Idle,
@@ -244,6 +277,10 @@ fn run_as_service() -> Result<(), Box<dyn std::error::Error>> {
                 ServiceMode::WindowsService,
                 stop,
                 network,
+                SCM_OPTIONS
+                    .get()
+                    .and_then(|options| options.control_sid.clone()),
+                Some(legacy),
             )
             .await
         })
@@ -265,6 +302,8 @@ async fn run(
     service_mode: ServiceMode,
     mut stop: watch::Receiver<bool>,
     network: ServiceNetwork,
+    control_sid: Option<String>,
+    legacy: Option<NamedPipeServer>,
 ) -> io::Result<()> {
     let journal = Arc::new(FlowJournal::default());
     let started = SystemTime::now()
@@ -283,8 +322,14 @@ async fn run(
         flows: Vec::new(),
     });
     if matches!(network, ServiceNetwork::Idle) {
-        return run_pipe(pipe_name, listener, state, stop, journal).await;
+        return run_pipes(pipe_name, listener, legacy, state, stop, journal, None).await;
     }
+    let (control, commands) = if let Some(sid) = control_sid {
+        let (sender, receiver) = mpsc::channel(8);
+        (Some(Arc::new(Controller { sid, sender })), Some(receiver))
+    } else {
+        (None, None)
+    };
     let (shutdown, backend_stop) = watch::channel(false);
     let shutdown_from_parent = shutdown.clone();
     let parent = tokio::spawn(async move {
@@ -293,12 +338,14 @@ async fn run(
     });
     let (pipe, backend) = tokio::join!(
         async {
-            let result = run_pipe(
+            let result = run_pipes(
                 pipe_name,
                 listener,
+                legacy,
                 state.clone(),
                 backend_stop.clone(),
                 journal.clone(),
+                control,
             )
             .await;
             shutdown.send_replace(true);
@@ -308,7 +355,7 @@ async fn run(
             let result = match network {
                 ServiceNetwork::Managed(manager) => {
                     manager
-                        .run(backend_stop.clone(), |network| {
+                        .run(backend_stop.clone(), commands, |network| {
                             publish_network(&state, network)
                         })
                         .await
@@ -325,6 +372,51 @@ async fn run(
     );
     parent.abort();
     pipe.and(backend)
+}
+
+async fn run_pipes(
+    name: String,
+    listener: NamedPipeServer,
+    legacy: Option<NamedPipeServer>,
+    state: watch::Sender<Snapshot>,
+    stop: watch::Receiver<bool>,
+    journal: Arc<FlowJournal>,
+    control: Option<Arc<Controller>>,
+) -> io::Result<()> {
+    if let Some(legacy) = legacy {
+        tokio::try_join!(
+            run_pipe(
+                name,
+                listener,
+                state.clone(),
+                stop.clone(),
+                journal.clone(),
+                control.clone()
+            ),
+            run_pipe(LEGACY_PIPE.into(), legacy, state, stop, journal, control),
+        )?;
+        Ok(())
+    } else {
+        run_pipe(name, listener, state, stop, journal, control).await
+    }
+}
+
+struct Controller {
+    sid: String,
+    sender: mpsc::Sender<ControlRequest>,
+}
+
+impl Controller {
+    fn authorized(&self, sid: &str, operation: &Control) -> bool {
+        match operation {
+            Control::Connect { .. }
+            | Control::Disconnect
+            | Control::Select { .. }
+            | Control::Profiles
+            | Control::UseProfile { .. }
+            | Control::Diagnostics => sid == self.sid,
+        }
+    }
 }
 
 fn publish_network(state: &watch::Sender<Snapshot>, network: NetworkState) {
@@ -344,6 +436,7 @@ async fn run_pipe(
     state: watch::Sender<Snapshot>,
     mut stop: watch::Receiver<bool>,
     journal: Arc<FlowJournal>,
+    control: Option<Arc<Controller>>,
 ) -> io::Result<()> {
     let snapshots = state.subscribe();
     let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
@@ -363,9 +456,10 @@ async fn run_pipe(
                 let pipe = std::mem::replace(&mut listener, listen(&pipe_name, false)?);
                 let snapshots = snapshots.clone();
                 let journal = journal.clone();
+                let control = control.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = handle(pipe, snapshots, journal).await;
+                    let _ = handle(pipe, snapshots, journal, control).await;
                 });
             }
         }
@@ -383,12 +477,25 @@ async fn handle(
     mut pipe: NamedPipeServer,
     mut state: watch::Receiver<Snapshot>,
     journal: Arc<FlowJournal>,
+    control: Option<Arc<Controller>>,
 ) -> io::Result<()> {
     local_client_pid(&pipe)?;
     let first = deadline(receive(&mut pipe)).await?;
     match first {
         Request::Hello { version: VERSION } => {
             deadline(send(&mut pipe, &Reply::Hello { version: VERSION })).await?
+        }
+        Request::Hello {
+            version: CONTROL_VERSION,
+        } => {
+            deadline(send(
+                &mut pipe,
+                &Reply::Hello {
+                    version: CONTROL_VERSION,
+                },
+            ))
+            .await?;
+            return handle_control(&mut pipe, control.as_deref()).await;
         }
         Request::Hello { .. } => {
             return deadline(send(&mut pipe, &Reply::Incompatible { supported: VERSION })).await;
@@ -441,4 +548,42 @@ async fn handle(
         }
     }
     Ok(())
+}
+
+async fn handle_control(
+    pipe: &mut NamedPipeServer,
+    controller: Option<&Controller>,
+) -> io::Result<()> {
+    let Request::Control { id, command } = deadline(receive(pipe)).await? else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control request required",
+        ));
+    };
+    let sid = pipe_sid(pipe);
+    let result = async {
+        let controller = controller.ok_or("network control is disabled")?;
+        let sid = sid.map_err(|_| "client identity could not be verified")?;
+        if !controller.authorized(&sid, &command) {
+            return Err("operation is not authorized for this Windows user");
+        }
+        let (reply, result) = oneshot::channel();
+        controller
+            .sender
+            .try_send(ControlRequest { command, reply })
+            .map_err(|_| "network controller unavailable or busy")?;
+        tokio::time::timeout(Duration::from_secs(28), result)
+            .await
+            .map_err(|_| "operation did not complete before the response deadline")?
+            .map_err(|_| "network controller stopped")?
+    }
+    .await;
+    let reply = match result {
+        Ok(status) => Reply::Controlled { id, status },
+        Err(reason) => Reply::Denied {
+            id,
+            reason: reason.into(),
+        },
+    };
+    deadline(send(pipe, &reply)).await
 }

@@ -127,6 +127,21 @@ impl TcpRelay {
         .await
     }
 
+    /// Dedicated to service-owned sockets that share the same physical uplink.
+    pub async fn connect_host_on(
+        &self,
+        host: &str,
+        port: u16,
+        protector: Arc<dyn SocketProtector>,
+    ) -> Result<BoxedTransportStream, Error> {
+        if host.is_empty() || host.len() > 255 || !host.is_ascii() || port == 0 {
+            return Err(Error::Destination);
+        }
+        let target = Target::new(TargetAddr::Domain(host.to_owned()), port, Network::Tcp);
+        let dialer = self.dialer.clone().with_socket_protector(protector);
+        self.open(&target, &SystemDnsResolver, &dialer).await
+    }
+
     async fn connect_protected(
         &self,
         target: Target,

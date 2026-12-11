@@ -44,7 +44,7 @@ def reference_status(port, hostname, origin_port):
 
 
 def compare(reference, bin_dir, folder):
-    cli = bin_dir / "vpn-cli.exe"
+    cli = bin_dir / "yokaze-cli.exe"
     domains = convert(reference, folder, "domains", "domain", ["+.allowed.test", "exact.test"])
     nets = convert(reference, folder, "nets", "ipcidr", ["127.0.0.1/32", "2001:db8:20::/48"])
     mappings = ["--mrs", f"domains={domains}", "--mrs", f"nets={nets}"]
@@ -67,7 +67,7 @@ def compare(reference, bin_dir, folder):
                   "RULE-SET,nets,REJECT,no-resolve", "MATCH,REJECT"],
     }
     profile.write_text(json.dumps(config), encoding="utf-8")
-    with subprocess.Popen([bin_dir / "cdn-lab.exe", "serve"], **PROCESS_OPTIONS) as origin:
+    with subprocess.Popen([bin_dir / "yokaze-cdn-lab.exe", "serve"], **PROCESS_OPTIONS) as origin:
         try:
             origin_port = urlsplit(ready_line(origin)).port
             with subprocess.Popen([reference, "-d", folder, "-f", profile], **PROCESS_OPTIONS) as server:

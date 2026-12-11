@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "yokaze-cdn-lab"
+path = "src/main.rs"
+
 [dependencies]
 axum = "0.8"
 clap.workspace = true

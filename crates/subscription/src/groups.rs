@@ -37,6 +37,24 @@ impl RoutingProfile {
 }
 
 impl RoutingSource {
+    pub fn udp_disabled_nodes(&self) -> BTreeSet<String> {
+        self.0
+            .proxies
+            .iter()
+            .flatten()
+            .filter(|proxy| {
+                proxy.kind == "vless"
+                    && (proxy.config.get("udp").and_then(Value::as_bool) == Some(false)
+                        || proxy
+                            .config
+                            .get("packet-encoding")
+                            .and_then(Value::as_str)
+                            .is_some_and(|encoding| encoding != "xudp"))
+            })
+            .map(|proxy| proxy.name.clone())
+            .collect()
+    }
+
     pub fn dns(&self) -> Option<&serde_json::Map<String, Value>> {
         self.0.dns.as_ref()
     }

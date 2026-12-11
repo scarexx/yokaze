@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     net::{IpAddr, SocketAddr},
@@ -19,7 +19,7 @@ use vpn_subscription::{
     groups::{Health, HealthCheck, ProxyGroups, RoutingSource, Selections},
     rules::{Decision, RouteInput, RoutePolicy},
 };
-use vpn_vless::TcpRelay;
+use vpn_vless::{SocketProtector, TcpRelay};
 
 pub enum Egress {
     Direct,
@@ -40,10 +40,12 @@ pub enum FlowPolicy {
 pub struct LivePolicy {
     rules: RwLock<Option<(u64, RoutePolicy)>>,
     groups: ProxyGroups,
-    selections: Selections,
+    selections: RwLock<Selections>,
     health: RwLock<(Health, Selections)>,
     relays: BTreeMap<String, Arc<TcpRelay>>,
     checks: Vec<(HealthCheck, Url)>,
+    udp_disabled: BTreeSet<String>,
+    pub(crate) protection: Option<Arc<dyn SocketProtector>>,
 }
 
 impl LivePolicy {
@@ -60,7 +62,22 @@ impl LivePolicy {
     }
 
     pub(crate) fn bootstrap(source: &RoutingSource, selections: Option<&Path>) -> io::Result<Self> {
-        let (groups, nodes) = source.outbounds()?;
+        Self::from_nodes(
+            source.outbounds()?,
+            selections,
+            true,
+            None,
+            source.udp_disabled_nodes(),
+        )
+    }
+
+    pub(crate) fn from_nodes(
+        (groups, nodes): (ProxyGroups, BTreeMap<String, serde_json::Value>),
+        selections: Option<&Path>,
+        redirect: bool,
+        protection: Option<Arc<dyn SocketProtector>>,
+        udp_disabled: BTreeSet<String>,
+    ) -> io::Result<Self> {
         let selections = selections
             .map(read_selections)
             .transpose()?
@@ -77,7 +94,7 @@ impl LivePolicy {
         let mut relays = BTreeMap::new();
         for (name, config) in nodes {
             let relay = TcpRelay::from_outbound(&config).map_err(io::Error::other)?;
-            if !relay.supports_redirect() {
+            if redirect && !relay.supports_redirect() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "VLESS node requires an unsupported redirected carrier",
@@ -88,11 +105,27 @@ impl LivePolicy {
         Ok(Self {
             rules: RwLock::new(None),
             groups,
-            selections,
+            selections: RwLock::new(selections),
             health: RwLock::new((Health::new(), Selections::new())),
             relays,
             checks,
+            udp_disabled,
+            protection,
         })
+    }
+
+    pub(crate) fn udp_disabled(&self, node: &str) -> bool {
+        self.udp_disabled.contains(node)
+    }
+
+    pub(crate) fn select(&self, group: &str, member: &str) -> io::Result<()> {
+        let mut selections = self.selections.write().expect("group selection lock");
+        let next = [(group.to_owned(), member.to_owned())]
+            .into_iter()
+            .collect();
+        self.groups.validate_selections(&next)?;
+        selections.extend(next);
+        Ok(())
     }
 
     pub(crate) fn publish(&self, rules: RoutePolicy, revision: u64) {
@@ -101,9 +134,10 @@ impl LivePolicy {
 
     pub(crate) fn provider_route(&self, target: &str) -> io::Result<&TcpRelay> {
         let health = self.health.read().expect("group health lock");
+        let selections = self.selections.read().expect("group selection lock");
         let node = self
             .groups
-            .resolve(target, &self.selections, &health.0, &health.1)
+            .resolve(target, &selections, &health.0, &health.1)
             .ok_or_else(|| io::Error::other("provider proxy has no healthy bootstrap member"))?;
         self.relays
             .get(node)
@@ -137,12 +171,20 @@ impl LivePolicy {
                             continue;
                         };
                         let (url, node) = (url.clone(), node.clone());
+                        let protection = policy.protection.clone();
                         probes.spawn(async move {
                             let _permit = budget.acquire().await.ok()?;
                             let start = Instant::now();
-                            let response = http::fetch(&url, Some(&relay), None, None, 64 * 1024)
-                                .await
-                                .ok()?;
+                            let response = http::fetch(
+                                &url,
+                                Some(&relay),
+                                protection.as_ref(),
+                                None,
+                                None,
+                                64 * 1024,
+                            )
+                            .await
+                            .ok()?;
                             response
                                 .status
                                 .is_success()
@@ -162,10 +204,11 @@ impl LivePolicy {
                     }
                     {
                         let mut health = policy.health.write().expect("group health lock");
+                        let selections = policy.selections.read().expect("group selection lock");
                         health.0.insert(group.clone(), sample);
                         let selected = policy
                             .groups
-                            .resolve(&group, &policy.selections, &health.0, &health.1)
+                            .resolve(&group, &selections, &health.0, &health.1)
                             .map(str::to_owned);
                         if let Some(selected) = selected {
                             health.1.insert(group.clone(), selected);
@@ -256,9 +299,10 @@ impl FlowPolicy {
                         decision.group = Some(target.into());
                     }
                     let health = policy.health.read().expect("group health lock");
+                    let selections = policy.selections.read().expect("group selection lock");
                     match policy
                         .groups
-                        .resolve(target, &policy.selections, &health.0, &health.1)
+                        .resolve(target, &selections, &health.0, &health.1)
                     {
                         Some("REJECT" | "REJECT-DROP") => Egress::Reject("rejected_by_policy"),
                         Some(node) => match policy.relays.get(node) {

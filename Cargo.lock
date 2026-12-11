@@ -6579,6 +6579,7 @@ dependencies = [
 name = "vpn-host"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "clap",
  "http-body-util",
@@ -6604,6 +6605,7 @@ dependencies = [
  "wintun-bindings",
  "xray-config",
  "xray-core-rs",
+ "xray-routing",
  "xray-transport",
  "xray-tun",
 ]
@@ -7688,7 +7690,6 @@ dependencies = [
 [[package]]
 name = "xray-core-rs"
 version = "0.11.0"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
  "aes",
  "aes-gcm",

@@ -2,7 +2,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::Parser;
@@ -41,6 +41,11 @@ struct Args {
     udp_peer: Option<SocketAddr>,
     #[arg(long, requires = "tcp_peer")]
     dns_peer: Option<SocketAddr>,
+    /// Resolve unique names below a controlled wildcard zone with Windows' resolver.
+    #[arg(long, requires = "windows_dns_ip", conflicts_with = "serve")]
+    windows_dns_suffix: Option<String>,
+    #[arg(long, requires = "windows_dns_suffix")]
+    windows_dns_ip: Option<IpAddr>,
 }
 
 #[derive(Default, Serialize)]
@@ -83,6 +88,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(address) = args.serve {
         return Ok(serve(address).await?);
     }
+    if let Some(suffix) = &args.windows_dns_suffix
+        && (suffix.len() > 200
+            || suffix.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || !label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+    {
+        return Err(io::Error::other("invalid controlled Windows DNS suffix").into());
+    }
     let mut lifecycle = args
         .config
         .as_deref()
@@ -117,6 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tcp = tokio::spawn(tcp_probe(client, ending.clone()));
     let udp = tokio::spawn(datagram_probe(udp, false, ending.clone()));
+    let system_dns = args
+        .windows_dns_suffix
+        .zip(args.windows_dns_ip)
+        .map(|(suffix, ip)| tokio::spawn(windows_dns_probe(suffix, ip, ending.clone())));
     let dns = tokio::spawn(datagram_probe(dns, true, ending));
     tokio::time::sleep(Duration::from_millis(32)).await;
 
@@ -166,8 +187,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     stop.send_replace(true);
     let (mut tcp, mut udp, mut dns) = (tcp.await?, udp.await?, dns.await?);
+    let mut system_dns = match system_dns {
+        Some(task) => Some(task.await?),
+        None => None,
+    };
     let ended = Instant::now();
     for report in [&mut tcp, &mut udp, &mut dns] {
+        report.observe_gap(ended);
+    }
+    if let Some(report) = &mut system_dns {
         report.observe_gap(ended);
     }
     peers.shutdown().await;
@@ -179,11 +207,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "transitions": lifecycle.as_ref().map(|manager| &manager.counts),
             "duration_ms": started.elapsed().as_millis() as u64,
             "tcp": tcp, "udp": udp, "dns": dns,
+            "windows_dns": system_dns,
         })
     );
     operations?;
     if [tcp, udp, dns]
         .into_iter()
+        .chain(system_dns)
         .any(|samples| samples.sent == 0 || samples.lost != 0)
     {
         return Err(
@@ -191,6 +221,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+async fn windows_dns_probe(
+    suffix: String,
+    expected: IpAddr,
+    mut stop: watch::Receiver<bool>,
+) -> Samples {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut ticks = interval(Duration::from_millis(250));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut samples = Samples::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|requested| *requested) => return samples,
+            _ = ticks.tick() => {},
+        }
+        let started = Instant::now();
+        let name = format!("y{epoch:x}-{}.{suffix}.", samples.sent);
+        let ok = match timeout(Duration::from_secs(2), tokio::net::lookup_host((name, 0))).await {
+            Ok(Ok(mut sockets)) => sockets.any(|socket| socket.ip() == expected),
+            _ => false,
+        };
+        samples.finish(started, ok);
+    }
 }
 
 fn cadence() -> tokio::time::Interval {

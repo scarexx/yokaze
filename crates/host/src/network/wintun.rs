@@ -24,7 +24,8 @@ use windows_sys::Win32::{
 use wintun_bindings::{Adapter, Session, Wintun};
 use xray_tun::TunEndpoint;
 
-const ADAPTER_NAME: &str = "Nexus Wintun";
+const ADAPTER_NAME: &str = "Yokaze Wintun";
+const LEGACY_ADAPTER_NAME: &str = "Nexus Wintun";
 const ADAPTER_GUID: u128 = 0x58abdb6d_3747_4ba0_a4e5_20b763e05791;
 const DLL_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 const RING_CAPACITY: u32 = 4 * 1024 * 1024;
@@ -66,6 +67,7 @@ fn load(path: &Path) -> io::Result<Wintun> {
 
 impl PersistentAdapter {
     pub fn open_or_create(path: &Path) -> io::Result<Self> {
+        // Legacy releases use this same lock when opening the owned adapter.
         let name: Vec<_> = "Global\\Nexus-Wintun-58abdb6d37474ba0"
             .encode_utf16()
             .chain([0])
@@ -78,24 +80,33 @@ impl PersistentAdapter {
         let lock = unsafe { OwnedHandle::from_raw_handle(raw) };
         if result == ERROR_ALREADY_EXISTS {
             return Err(io::Error::other(
-                "Nexus adapter is already managed by another process",
+                "Yokaze adapter is already managed by another process",
             ));
         }
         let library = load(path)?;
-        let name: Vec<_> = ADAPTER_NAME.encode_utf16().chain([0]).collect();
-        let mut luid = NET_LUID_LH::default();
-        let lookup = unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) };
-        let adapter = match lookup {
-            0 => Adapter::open(&library, ADAPTER_NAME),
-            ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND => {
-                Adapter::create(&library, ADAPTER_NAME, "Nexus", Some(ADAPTER_GUID))
+        let mut existing = None;
+        for alias in [ADAPTER_NAME, LEGACY_ADAPTER_NAME] {
+            let name: Vec<_> = alias.encode_utf16().chain([0]).collect();
+            let mut luid = NET_LUID_LH::default();
+            match unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) } {
+                0 if existing.is_none() => existing = Some(alias),
+                0 => {
+                    return Err(io::Error::other(
+                        "both current and legacy Wintun adapter names exist",
+                    ));
+                }
+                ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND => {}
+                error => return Err(io::Error::from_raw_os_error(error as i32)),
             }
-            error => return Err(io::Error::from_raw_os_error(error as i32)),
+        }
+        let adapter = match existing {
+            Some(alias) => Adapter::open(&library, alias),
+            None => Adapter::create(&library, ADAPTER_NAME, "Yokaze", Some(ADAPTER_GUID)),
         }
         .map_err(io::Error::from)?;
         if adapter.get_guid() != ADAPTER_GUID {
             return Err(io::Error::other(
-                "found an adapter with the Nexus name and a different identity",
+                "found an adapter with a Yokaze alias and a different identity",
             ));
         }
         Ok(Self {

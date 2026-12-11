@@ -51,7 +51,7 @@ impl AppGuard {
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
             displayData: FWPM_DISPLAY_DATA0 {
-                name: windows_sys::core::w!("Nexus app guard").cast_mut(),
+                name: windows_sys::core::w!("Yokaze app guard").cast_mut(),
                 description: null_mut(),
             },
             weight: 0x100,
@@ -102,7 +102,7 @@ impl AppGuard {
             ] {
                 let filter = FWPM_FILTER0 {
                     displayData: FWPM_DISPLAY_DATA0 {
-                        name: windows_sys::core::w!("Nexus block outside tunnel").cast_mut(),
+                        name: windows_sys::core::w!("Yokaze block outside tunnel").cast_mut(),
                         description: null_mut(),
                     },
                     layerKey: layer,

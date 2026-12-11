@@ -56,5 +56,6 @@ __pycache__/
 # Reviewed, credential-free lab reports
 /artifacts/*
 !/artifacts/network-continuity.json
+!/artifacts/network-continuity-phase3.json
 !/artifacts/vless-interop.json
 !/artifacts/vless-loopback.json

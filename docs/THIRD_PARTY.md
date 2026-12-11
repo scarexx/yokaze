@@ -5,7 +5,7 @@ The locked dependency graph is in `Cargo.lock`. Product builds use the following
 | Component | Role | License source |
 |---|---|---|
 | GPUI 0.3.0 | Native user interface | [GPUI crate](https://crates.io/crates/gpui/0.3.0) |
-| xray-rust v0.11.0 | Embedded core used by the service and laboratory | [Upstream MPL-2.0 metadata](https://github.com/aimalygin/xray-rust/blob/fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb/Cargo.toml) |
+| xray-rust v0.11.0 | Embedded core used by the service and laboratory | [Local patch and provenance](../vendor/xray-core-rs/UPSTREAM.md) · [Upstream MPL-2.0 metadata](https://github.com/aimalygin/xray-rust/blob/fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb/Cargo.toml) |
 | Wintun 0.14.1 AMD64 | External signed Windows DLL and adapter | [Upstream distribution and license](https://www.wintun.net/) |
 | meow-rules and meow-common 0.31.0 | Embedded rule and `.mrs` parser | [Upstream MIT metadata](https://github.com/meow-rs/meow-rs/blob/138f378247d03de950b658116ed35011e7a4f424/Cargo.toml) |
 | Mihomo 1.19.34 | Independent rules reference in the laboratory | [Reference repository](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) |

@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 use url::Url;
-use vpn_vless::TcpRelay;
+use vpn_vless::{SocketProtector, TcpRelay, connect_direct};
 
 pub struct Response {
     pub status: StatusCode,
@@ -44,6 +44,7 @@ pub fn parse_url(url: &str) -> io::Result<Url> {
 pub async fn fetch(
     url: &Url,
     proxy: Option<&TcpRelay>,
+    protector: Option<&Arc<dyn SocketProtector>>,
     etag: Option<&str>,
     last_modified: Option<&str>,
     max_body: usize,
@@ -54,12 +55,27 @@ pub async fn fetch(
             .expect("validated HTTP URL")
             .trim_matches(['[', ']']);
         let port = url.port_or_known_default().expect("validated HTTP port");
-        let stream: vpn_vless::BoxedTransportStream = match proxy {
-            Some(relay) => relay
+        let stream: vpn_vless::BoxedTransportStream = match (proxy, protector) {
+            (Some(relay), Some(protector)) => relay
+                .connect_host_on(host, port, protector.clone())
+                .await
+                .map_err(io::Error::other)?,
+            (Some(relay), None) => relay
                 .connect_host(host, port)
                 .await
                 .map_err(io::Error::other)?,
-            None => Box::new(tokio::net::TcpStream::connect((host, port)).await?),
+            (None, Some(protector)) => {
+                let sockets = tokio::net::lookup_host((host, port)).await?;
+                let mut stream = None;
+                for socket in sockets {
+                    if let Ok(connected) = connect_direct(socket, protector.as_ref()).await {
+                        stream = Some(connected);
+                        break;
+                    }
+                }
+                stream.ok_or_else(|| io::Error::other("provider physical egress failed"))?
+            }
+            (None, None) => Box::new(tokio::net::TcpStream::connect((host, port)).await?),
         };
         if url.scheme() == "https" {
             static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();

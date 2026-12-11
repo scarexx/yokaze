@@ -41,7 +41,7 @@ pub struct Configuration {
     pub dns_ipv4: Vec<Ipv4Addr>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Address,
@@ -77,6 +77,81 @@ pub struct RouteLease {
     state: State,
 }
 
+#[derive(Serialize)]
+pub struct JournalStatus {
+    version: u8,
+    adapter_luid: u64,
+    confirmed_rows: usize,
+    uncertain_rows: usize,
+    dns_confirmed: Option<bool>,
+}
+
+pub fn inspect(path: &std::path::Path) -> io::Result<JournalStatus> {
+    let state: State = super::read_json(path, JOURNAL_LIMIT as u64)?;
+    let confirmed_rows = state.changes.iter().filter(|row| row.applied).count();
+    Ok(JournalStatus {
+        version: state.version,
+        adapter_luid: state.luid,
+        confirmed_rows,
+        uncertain_rows: state.changes.len() - confirmed_rows,
+        dns_confirmed: state.dns.map(|dns| dns.applied),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resource {
+    Address,
+    Route,
+    Dns,
+}
+
+impl From<Kind> for Resource {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Address => Self::Address,
+            Kind::Route => Self::Route,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    BeforeIntent,
+    AfterIntent,
+    AfterMutation,
+    AfterConfirmation,
+}
+
+trait NetworkRows {
+    fn exists(&self, op: &Operation) -> io::Result<bool>;
+    fn create(&self, op: &Operation) -> io::Result<Option<i64>>;
+    fn remove(&self, op: &Operation) -> io::Result<()>;
+    fn get_dns(&self) -> io::Result<Vec<Ipv4Addr>>;
+    fn set_dns(&self, servers: &[Ipv4Addr]) -> io::Result<()>;
+}
+
+struct WindowsRows(u64);
+
+impl NetworkRows for WindowsRows {
+    fn exists(&self, op: &Operation) -> io::Result<bool> {
+        WindowsRow::new(self.0, op)?.exists()
+    }
+    fn create(&self, op: &Operation) -> io::Result<Option<i64>> {
+        let row = WindowsRow::new(self.0, op)?;
+        row.create()?;
+        row.address_stamp()
+    }
+    fn remove(&self, op: &Operation) -> io::Result<()> {
+        WindowsRow::new(self.0, op)?.remove_if_owned(op.address_stamp)
+    }
+    fn get_dns(&self) -> io::Result<Vec<Ipv4Addr>> {
+        dns_servers(interface_guid(self.0)?)
+    }
+    fn set_dns(&self, servers: &[Ipv4Addr]) -> io::Result<()> {
+        set_dns_servers(interface_guid(self.0)?, servers)
+    }
+}
+
 impl RouteLease {
     pub fn new(config: &Configuration, luid: u64) -> io::Result<Self> {
         if !config.journal.is_absolute() {
@@ -96,7 +171,17 @@ impl RouteLease {
     }
 
     pub fn install(&mut self, config: &Configuration) -> io::Result<()> {
+        self.install_with(config, &WindowsRows(self.state.luid), |_, _| Ok(()))
+    }
+
+    fn install_with(
+        &mut self,
+        config: &Configuration,
+        rows: &impl NetworkRows,
+        mut at: impl FnMut(Resource, Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut operations = Vec::new();
+        let mut routes = Vec::new();
         for (kind, entries) in [
             (Kind::Address, &config.addresses),
             (Kind::Route, &config.routes),
@@ -111,7 +196,9 @@ impl RouteLease {
                     ));
                 }
                 let net = if matches!(kind, Kind::Route) {
-                    net.trunc()
+                    let net = net.trunc();
+                    routes.push(net);
+                    net
                 } else {
                     net
                 };
@@ -123,6 +210,14 @@ impl RouteLease {
                 });
             }
         }
+        if IpNet::aggregate(&routes)
+            .iter()
+            .any(|net| net.prefix_len() == 0)
+        {
+            return Err(io::Error::other(
+                "combined routes cover an entire address family",
+            ));
+        }
         if config.dns_ipv4.len() > 8
             || config
                 .dns_ipv4
@@ -132,29 +227,35 @@ impl RouteLease {
             return Err(io::Error::other("invalid Wintun IPv4 DNS servers"));
         }
         for operation in operations {
-            self.add(operation)?;
+            self.add(operation, rows, &mut at)?;
         }
-        self.add_dns(&config.dns_ipv4)
+        self.add_dns(&config.dns_ipv4, rows, &mut at)
     }
 
-    fn add(&mut self, operation: Operation) -> io::Result<()> {
-        let row = WindowsRow::new(self.state.luid, &operation)?;
-        if row.exists()? {
+    fn add(
+        &mut self,
+        operation: Operation,
+        rows: &impl NetworkRows,
+        at: &mut impl FnMut(Resource, Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let resource = Resource::from(operation.kind);
+        if rows.exists(&operation)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "refusing to overwrite an existing Windows row",
             ));
         }
+        at(resource, Stage::BeforeIntent)?;
         self.state.changes.push(operation);
         self.write()?;
-        if let Err(error) = row.create() {
-            self.state.changes.pop();
-            return Err(error);
-        }
+        at(resource, Stage::AfterIntent)?;
+        let stamp = rows.create(self.state.changes.last().expect("pending operation"))?;
+        at(resource, Stage::AfterMutation)?;
         let last = self.state.changes.last_mut().expect("pending operation");
         last.applied = true;
-        last.address_stamp = row.address_stamp()?;
-        self.write()
+        last.address_stamp = stamp;
+        self.write()?;
+        at(resource, Stage::AfterConfirmation)
     }
 
     fn write(&self) -> io::Result<()> {
@@ -167,15 +268,20 @@ impl RouteLease {
         crate::providers::write_atomic(&self.file, &bytes)
     }
 
-    fn add_dns(&mut self, servers: &[Ipv4Addr]) -> io::Result<()> {
+    fn add_dns(
+        &mut self,
+        servers: &[Ipv4Addr],
+        rows: &impl NetworkRows,
+        at: &mut impl FnMut(Resource, Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
         if servers.is_empty() {
             return Ok(());
         }
-        let guid = interface_guid(self.state.luid)?;
-        let existing = dns_servers(guid)?;
+        let existing = rows.get_dns()?;
         if existing == servers {
             return Ok(());
         }
+        at(Resource::Dns, Stage::BeforeIntent)?;
         if !existing.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -187,14 +293,17 @@ impl RouteLease {
             applied: false,
         });
         self.write()?;
-        set_dns_servers(guid, servers)?;
+        at(Resource::Dns, Stage::AfterIntent)?;
+        rows.set_dns(servers)?;
+        at(Resource::Dns, Stage::AfterMutation)?;
         self.state
             .dns
             .as_mut()
             .expect("pending DNS operation")
             .applied = true;
         self.write()?;
-        if dns_servers(guid)? != servers {
+        at(Resource::Dns, Stage::AfterConfirmation)?;
+        if rows.get_dns()? != servers {
             return Err(io::Error::other(
                 "Windows did not apply the expected Wintun DNS setting",
             ));
@@ -203,35 +312,57 @@ impl RouteLease {
     }
 
     pub fn restore(&mut self) -> io::Result<()> {
+        self.restore_with(&WindowsRows(self.state.luid), |_, _| Ok(()))
+    }
+
+    fn restore_with(
+        &mut self,
+        rows: &impl NetworkRows,
+        mut at: impl FnMut(Resource, Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut uncertain = false;
         if let Some(dns) = &self.state.dns {
-            let guid = interface_guid(self.state.luid)?;
-            if dns_servers(guid)? == dns.servers {
+            at(Resource::Dns, Stage::BeforeIntent)?;
+            at(Resource::Dns, Stage::AfterIntent)?;
+            if rows.get_dns()? == dns.servers {
                 if !dns.applied {
-                    return Err(io::Error::other(
-                        "uncommitted DNS setting requires ownership verification",
-                    ));
-                }
-                set_dns_servers(guid, &[])?;
-                if dns_servers(guid)? == dns.servers {
-                    return Err(io::Error::other(
-                        "Windows did not release the Wintun DNS setting",
-                    ));
+                    uncertain = true;
+                } else {
+                    rows.set_dns(&[])?;
+                    at(Resource::Dns, Stage::AfterMutation)?;
+                    if rows.get_dns()? == dns.servers {
+                        return Err(io::Error::other(
+                            "Windows did not release the Wintun DNS setting",
+                        ));
+                    }
                 }
             }
-            self.state.dns = None;
-            self.write()?;
+            if !uncertain {
+                self.state.dns = None;
+                self.write()?;
+                at(Resource::Dns, Stage::AfterConfirmation)?;
+            }
         }
-        while let Some(last) = self.state.changes.last() {
-            let row = WindowsRow::new(self.state.luid, last)?;
+        for index in (0..self.state.changes.len()).rev() {
+            let last = &self.state.changes[index];
+            let resource = Resource::from(last.kind);
+            at(resource, Stage::BeforeIntent)?;
+            at(resource, Stage::AfterIntent)?;
             if last.applied {
-                row.remove_if_owned(last.address_stamp)?;
-            } else if row.exists()? {
-                return Err(io::Error::other(
-                    "network recovery found an uncommitted Windows row whose ownership cannot be proven",
-                ));
+                rows.remove(last)?;
+                at(resource, Stage::AfterMutation)?;
+            } else if rows.exists(last)? {
+                uncertain = true;
+                continue;
             }
-            self.state.changes.pop();
+            self.state.changes.remove(index);
             self.write()?;
+            at(resource, Stage::AfterConfirmation)?;
+        }
+        if uncertain {
+            return Err(io::Error::other(
+                "network journal still contains changes of uncertain ownership",
+            ));
         }
         match fs::remove_file(&self.file) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -464,5 +595,137 @@ fn result(status: u32) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    #[derive(Default)]
+    struct Model {
+        rows: RefCell<BTreeMap<String, i64>>,
+        dns: RefCell<Vec<Ipv4Addr>>,
+    }
+
+    impl NetworkRows for Model {
+        fn exists(&self, op: &Operation) -> io::Result<bool> {
+            Ok(self.rows.borrow().contains_key(&op.network))
+        }
+        fn create(&self, op: &Operation) -> io::Result<Option<i64>> {
+            assert!(
+                self.rows
+                    .borrow_mut()
+                    .insert(op.network.clone(), 42)
+                    .is_none()
+            );
+            Ok(Some(42))
+        }
+        fn remove(&self, op: &Operation) -> io::Result<()> {
+            let mut rows = self.rows.borrow_mut();
+            if rows.get(&op.network).copied() == op.address_stamp {
+                rows.remove(&op.network);
+            }
+            Ok(())
+        }
+        fn get_dns(&self) -> io::Result<Vec<Ipv4Addr>> {
+            Ok(self.dns.borrow().clone())
+        }
+        fn set_dns(&self, servers: &[Ipv4Addr]) -> io::Result<()> {
+            *self.dns.borrow_mut() = servers.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn combined_default_routes_are_rejected_before_any_write() {
+        let folder = tempfile::tempdir().unwrap();
+        for routes in [["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]] {
+            let config = Configuration {
+                journal: folder.path().join("network.json"),
+                addresses: vec!["198.18.11.2/30".into()],
+                routes: routes.map(str::to_owned).to_vec(),
+                dns_ipv4: vec![],
+            };
+            let mut lease = RouteLease::new(&config, 3).unwrap();
+            assert!(
+                lease
+                    .install_with(&config, &Model::default(), |_, _| panic!(
+                        "a route write was attempted"
+                    ))
+                    .is_err()
+            );
+            assert!(!config.journal.exists());
+        }
+    }
+
+    #[test]
+    fn interrupted_writes_keep_foreign_rows_and_only_uncertain_owned_rows() {
+        for install in [true, false] {
+            for resource in [Resource::Address, Resource::Route, Resource::Dns] {
+                for stage in [
+                    Stage::BeforeIntent,
+                    Stage::AfterIntent,
+                    Stage::AfterMutation,
+                    Stage::AfterConfirmation,
+                ] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let config = Configuration {
+                        journal: temp.path().join("network.json"),
+                        addresses: vec!["198.18.11.2/30".into()],
+                        routes: vec!["198.19.3.0/24".into()],
+                        dns_ipv4: vec![Ipv4Addr::new(192, 0, 2, 53)],
+                    };
+                    let model = Model::default();
+                    let foreign = "203.0.113.0/24".to_owned();
+                    model.rows.borrow_mut().insert(foreign.clone(), 7);
+                    let mut lease = RouteLease::new(&config, 3).unwrap();
+                    let fault = |r, s| {
+                        if (r, s) == (resource, stage) {
+                            Err(io::Error::other("test crash"))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if install {
+                        assert!(lease.install_with(&config, &model, fault).is_err());
+                    } else {
+                        lease.install_with(&config, &model, |_, _| Ok(())).unwrap();
+                        assert!(lease.restore_with(&model, fault).is_err());
+                    }
+                    drop(lease);
+                    let reconstructed =
+                        super::super::read_json(&config.journal, JOURNAL_LIMIT as u64);
+                    let unresolved = install && stage == Stage::AfterMutation;
+                    if let Ok(state) = reconstructed {
+                        let mut recovered = RouteLease {
+                            file: config.journal,
+                            state,
+                        };
+                        assert_eq!(
+                            recovered.restore_with(&model, |_, _| Ok(())).is_err(),
+                            unresolved,
+                            "{resource:?} {stage:?} install={install}"
+                        );
+                    } else {
+                        assert!(!unresolved);
+                    }
+                    assert_eq!(model.rows.borrow().get(&foreign), Some(&7));
+                    assert_eq!(
+                        model.rows.borrow().len(),
+                        if unresolved && resource != Resource::Dns {
+                            2
+                        } else {
+                            1
+                        }
+                    );
+                    assert_eq!(
+                        !model.dns.borrow().is_empty(),
+                        unresolved && resource == Resource::Dns
+                    );
+                }
+            }
+        }
     }
 }

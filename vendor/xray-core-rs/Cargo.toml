@@ -1,0 +1,37 @@
+[package]
+name = "xray-core-rs"
+version = "0.11.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MPL-2.0"
+repository = "https://github.com/aimalygin/xray-rust"
+publish = false
+description = "Runtime core coordinating inbounds, routing, transports, and TUN flows"
+
+[features]
+fuzzing = []
+
+[dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+async-trait = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hkdf = "0.13"
+libc = "0.2"
+rand = "0.8"
+sha2 = "0.11"
+smoltcp = { package = "xray-smoltcp", git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb", version = "0.14.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+xray-config = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-proxy = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-routing = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-runtime = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-transport = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-wireguard = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-tun = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-vless-encryption = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+zeroize = "1"

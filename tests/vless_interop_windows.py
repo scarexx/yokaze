@@ -168,7 +168,7 @@ if __name__ == "__main__":
     parser.add_argument("--report", type=Path, help="Write measurements as JSON")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
-    lab = binaries / "cdn-lab.exe"
+    lab = binaries / "yokaze-cdn-lab.exe"
     xray = args.xray.resolve()
     version = command([xray, "version"]).splitlines()[0]
     print(version)

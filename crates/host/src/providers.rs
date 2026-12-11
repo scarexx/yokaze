@@ -175,6 +175,7 @@ async fn download(
     let response = http::fetch(
         &entry.url,
         proxy,
+        policy.protection.as_ref(),
         validators.etag.as_deref(),
         validators.last_modified.as_deref(),
         MAX_MRS,

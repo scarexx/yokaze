@@ -121,9 +121,9 @@ def screenshot(gui, args, image_path, keyboard=False):
 
 def check_ipc(bin_dir, output):
     name = f"nexus-vpn-check-{os.getpid()}"
-    cli = bin_dir / "vpn-cli.exe"
-    gui = bin_dir / "vpn.exe"
-    with subprocess.Popen([bin_dir / "vpn-service.exe", "--foreground", "--pipe", name], **PROCESS_OPTIONS) as service:
+    cli = bin_dir / "yokaze-cli.exe"
+    gui = bin_dir / "yokaze.exe"
+    with subprocess.Popen([bin_dir / "yokaze-service.exe", "--foreground", "--pipe", name], **PROCESS_OPTIONS) as service:
         try:
             assert ready_line(service) == "IPC_READY"
             snapshot = run_status(cli, name)
@@ -145,7 +145,7 @@ def check_ipc(bin_dir, output):
 
 
 def check_cdn_lab(bin_dir):
-    lab = bin_dir / "cdn-lab.exe"
+    lab = bin_dir / "yokaze-cdn-lab.exe"
     with subprocess.Popen([lab, "serve", "--tail-delay-ms", "220"], **PROCESS_OPTIONS) as origin:
         try:
             url = ready_line(origin)
@@ -172,7 +172,7 @@ def check_redirect_listener(bin_dir):
             "port": upstream.getsockname()[1], "uuid": str(uuid4()),
         }]}), encoding="utf-8")
         args = [
-            bin_dir / "vpn-service.exe", "--foreground", "--pipe", name, "--redirect-profile", profile,
+            bin_dir / "yokaze-service.exe", "--foreground", "--pipe", name, "--redirect-profile", profile,
             "--redirect-node", "local", "--redirect-listen", "127.0.0.1:0",
         ]
         with subprocess.Popen(args, **PROCESS_OPTIONS) as service:
@@ -195,7 +195,7 @@ def check_redirect_listener(bin_dir):
                 else:
                     connection.close()
                     raise AssertionError("a socket without WFP records reached the upstream")
-                assert run_status(bin_dir / "vpn-cli.exe", name)["network"] == "unavailable"
+                assert run_status(bin_dir / "yokaze-cli.exe", name)["network"] == "unavailable"
                 print("Service redirect listener rejected an ordinary socket without dialing upstream")
             finally:
                 stop(service)

@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod pipe;
 
 pub const VERSION: u16 = 1;
+pub const CONTROL_VERSION: u16 = 2;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -83,10 +84,41 @@ pub enum Command {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Control {
+    Connect { outbound: Option<String> },
+    Disconnect,
+    Select { outbound: String },
+    Profiles,
+    UseProfile { profile: String },
+    Diagnostics,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ControlStatus {
+    pub network: NetworkState,
+    pub profile: String,
+    pub profiles: Vec<String>,
+    pub outbound: Option<String>,
+    pub rollback_pending: bool,
+    pub uplink_index: Option<u32>,
+    pub proxy_address: Option<std::net::SocketAddr>,
+    pub protection: ProtectionState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionState {
+    Inactive,
+    Dynamic,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Hello { version: u16 },
     Query { id: u64, command: Command },
+    Control { id: u64, command: Control },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +128,8 @@ pub enum Reply {
     Incompatible { supported: u16 },
     Status { id: u64, snapshot: Snapshot },
     Event { snapshot: Snapshot },
+    Controlled { id: u64, status: ControlStatus },
+    Denied { id: u64, reason: String },
 }
 
 pub async fn receive<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {

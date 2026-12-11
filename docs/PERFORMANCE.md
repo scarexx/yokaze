@@ -15,7 +15,7 @@ These are individual measurements on loopback with an intentional delay. Reprodu
 
 ## Direct-flow continuity
 
-System Proxy mode used VLESS RAW and XHTTP `stream-one` with REALITY against Go Xray 26.11.9. Direct probes used Windows loopback. `nexus-net-lab` held the original TCP connection open and measured echoed TCP samples, UDP sequence numbers and DNS replies.
+System Proxy mode used VLESS RAW and XHTTP `stream-one` with REALITY against Go Xray 26.11.9. Direct probes used Windows loopback. `yokaze-net-lab` held the original TCP connection open and measured echoed TCP samples, UDP sequence numbers and DNS replies.
 
 | Scenario | Duration | TCP replies | UDP replies | DNS replies | Longest reply gap |
 |---|---:|---:|---:|---:|---:|
@@ -25,6 +25,8 @@ System Proxy mode used VLESS RAW and XHTTP `stream-one` with REALITY against Go 
 The switch run made one additional connection for switching and kept one listener address throughout. A candidate with an unknown outbound tag failed. The crash run verified a proxy response after the GUI exited and another after the service restarted. A separate IPv4 loopback responder test confirmed that shutting down the responder produces nonzero loss for all three protocols and a failing exit status. These measurements cover the loopback fixture. The physical-interface run and Wintun routing and DNS timings are pending. [Reproduction steps](TEST_PLAN.md)
 
 This Windows host denied a TCP connection to `::1` with `WSAEACCES` in both the Rust peer test and an independent Python socket check. IPv6 TCP acceptance remains pending.
+
+Phase 3 repeated the 100+100 System Proxy baseline and separately held the first 16,384 bytes of a 524,288-byte HTTP response on a VLESS RAW tunnel. The test switched to XHTTP `stream-one` with REALITY, verified the transport of a second connection in Go Xray's access log, then completed the first response and sent another request on its original TCP socket. Both complete bodies matched the expected SHA-256. [Phase 3 report](../artifacts/network-continuity-phase3.json)
 
 ## Release benchmarking
 

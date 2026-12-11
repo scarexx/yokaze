@@ -10,15 +10,22 @@ use vpn_host::{
     network::owners::{Attribution, lookup_tcp, lookup_udp},
 };
 use vpn_ipc::{
-    Command,
+    Command, Control,
     pipe::{Client, DEFAULT_PIPE},
 };
 use vpn_subscription::rules::{RouteInput, RoutePolicy};
+use windows_service::{
+    service::{ServiceAccess, ServiceState},
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
 
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = DEFAULT_PIPE)]
     pipe: String,
+    /// Trusted foreground service PID. The default pipe otherwise uses the SCM.
+    #[arg(long)]
+    server_pid: Option<u32>,
     #[command(subcommand)]
     action: Action,
 }
@@ -27,6 +34,23 @@ struct Args {
 enum Action {
     Status,
     Watch,
+    Connect {
+        #[arg(long)]
+        outbound: Option<String>,
+    },
+    Disconnect,
+    Select {
+        outbound: String,
+    },
+    Profiles,
+    UseProfile {
+        profile: String,
+    },
+    Diagnostics,
+    /// Summarize an existing network journal without editing network settings.
+    JournalStatus {
+        file: PathBuf,
+    },
     /// Validate the shape and preview a local Mihomo YAML without applying it.
     PreviewProfile {
         file: PathBuf,
@@ -41,6 +65,28 @@ enum Action {
         #[arg(long)]
         remote: Option<SocketAddr>,
     },
+}
+
+fn service_pid() -> io::Result<u32> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(io::Error::other)?;
+    for service in ["Yokaze", "NexusVpn"] {
+        match manager.open_service(service, ServiceAccess::QUERY_STATUS) {
+            Ok(service) => {
+                let info = service.query_status().map_err(io::Error::other)?;
+                if info.current_state == ServiceState::Running
+                    && let Some(pid) = info.process_id.filter(|&pid| pid != 0)
+                {
+                    return Ok(pid);
+                }
+            }
+            Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1060) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Err(io::Error::other(
+        "no trusted running Yokaze service found in SCM",
+    ))
 }
 
 #[derive(ClapArgs)]
@@ -89,7 +135,11 @@ fn explain(options: ExplainRoute) -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Args { pipe, action } = Args::parse();
+    let Args {
+        pipe,
+        action,
+        server_pid,
+    } = Args::parse();
     match action {
         Action::Status => {
             let mut client = Client::connect(&pipe).await?;
@@ -113,6 +163,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Action::ExplainRoute(options) => return explain(options),
+        Action::JournalStatus { file } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&vpn_host::network::journal::inspect(&file)?)?
+            );
+        }
         Action::FlowOwner { local, remote } => {
             let owner = if let Some(remote) = remote {
                 lookup_tcp(local, remote)?
@@ -126,6 +182,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 serde_json::json!({"owner": owner, "process": identity.name(), "process_path": identity.image})
+            );
+        }
+        network => {
+            let command = match network {
+                Action::Connect { outbound } => Control::Connect { outbound },
+                Action::Disconnect => Control::Disconnect,
+                Action::Select { outbound } => Control::Select { outbound },
+                Action::Profiles => Control::Profiles,
+                Action::UseProfile { profile } => Control::UseProfile { profile },
+                Action::Diagnostics => Control::Diagnostics,
+                _ => unreachable!(),
+            };
+            let pid = match server_pid {
+                Some(pid) => pid,
+                None if pipe == DEFAULT_PIPE => service_pid()?,
+                None => {
+                    return Err(
+                        io::Error::other("a custom pipe requires a trusted --server-pid").into(),
+                    );
+                }
+            };
+            let mut client = Client::connect_verified(&pipe, pid).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&client.control(command).await?)?
             );
         }
     }

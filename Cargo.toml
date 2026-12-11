@@ -9,6 +9,7 @@ members = [
     "crates/vless",
 ]
 resolver = "3"
+exclude = ["vendor/xray-core-rs"]
 
 [workspace.package]
 edition = "2024"
@@ -23,3 +24,6 @@ tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time", "macr
 
 [profile.dev]
 debug = 0
+
+[patch."https://github.com/aimalygin/xray-rust.git"]
+xray-core-rs = { path = "vendor/xray-core-rs" }

@@ -5,18 +5,24 @@ use std::{
     io::{self, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::watch;
-use vpn_ipc::NetworkState;
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+use vpn_ipc::{Control, ControlStatus, NetworkState, ProtectionState};
+use vpn_vless::SocketProtector;
 use xray_config::{CoreConfig, InboundProtocol};
 use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 
 mod filters;
 pub mod journal;
 pub mod owners;
+mod tun_policy;
 mod uplink;
 mod wintun;
 
@@ -32,6 +38,8 @@ pub enum Backend {
         #[serde(default)]
         guard_apps: Vec<PathBuf>,
         uplink_index: Option<u32>,
+        #[serde(default)]
+        uplink_candidates: Vec<u32>,
     },
     SystemProxy,
 }
@@ -44,6 +52,7 @@ pub struct NetworkConfig {
     pub control: Option<PathBuf>,
     pub selector: Option<String>,
     pub health_url: Option<String>,
+    pub remnawave: Option<tun_policy::TunPolicyConfig>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -51,6 +60,11 @@ pub struct NetworkConfig {
 pub struct Intent {
     pub connected: bool,
     pub outbound: Option<String>,
+}
+
+pub struct ControlRequest {
+    pub command: Control,
+    pub reply: oneshot::Sender<Result<ControlStatus, &'static str>>,
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -64,11 +78,15 @@ pub struct NetworkLifecycle {
     config: NetworkConfig,
     profile: CoreConfig,
     adapter: Option<PersistentAdapter>,
+    physical: Option<Arc<uplink::PhysicalEgress>>,
     active: Option<Core>,
     bridge: Option<PacketBridge>,
     routes: Option<journal::RouteLease>,
     guard: Option<filters::AppGuard>,
+    live: Option<Arc<crate::policy::LivePolicy>>,
+    maintenance: JoinSet<()>,
     selected: Option<String>,
+    selected_profile: String,
     rollback_pending: bool,
     pub counts: TransitionCounts,
 }
@@ -109,6 +127,28 @@ impl NetworkLifecycle {
         if let Some(url) = &config.health_url {
             crate::http::parse_url(url)?;
         }
+        if config.remnawave.is_some()
+            && !matches!(
+                &config.backend,
+                Backend::Wintun {
+                    uplink_index: Some(_),
+                    ..
+                }
+            )
+        {
+            return Err(io::Error::other(
+                "the Remnawave TUN profile requires a Wintun uplink",
+            ));
+        }
+        if let Some(policy) = &config.remnawave
+            && (policy.profiles.len() > 32
+                || policy
+                    .profiles
+                    .keys()
+                    .any(|name| name == "default" || !valid_name(name)))
+        {
+            return Err(io::Error::other("invalid Remnawave profile catalog"));
+        }
         if let Backend::Wintun {
             routes: Some(routes),
             ..
@@ -123,11 +163,15 @@ impl NetworkLifecycle {
             config,
             profile: parsed.config,
             adapter: None,
+            physical: None,
             active: None,
             bridge: None,
             routes: None,
             guard: None,
+            live: None,
+            maintenance: JoinSet::new(),
             selected: None,
+            selected_profile: "default".into(),
             rollback_pending: false,
             counts: TransitionCounts::default(),
         })
@@ -140,10 +184,11 @@ impl NetworkLifecycle {
         if self.active.is_some() {
             return Ok(());
         }
-        let mut core = if let Backend::Wintun {
+        let protection: Option<Arc<dyn SocketProtector>> = if let Backend::Wintun {
             dll,
             routes,
             uplink_index,
+            uplink_candidates,
             ..
         } = &self.config.backend
         {
@@ -160,27 +205,63 @@ impl NetworkLifecycle {
                 journal::recover(config, luid)?;
             }
             if let Some(index) = uplink_index {
-                let socket = uplink::PhysicalEgress::new(*index, luid)?;
-                let dialer = xray_transport::TransportDialer::system_with_socket_protector(Some(
-                    std::sync::Arc::new(socket),
-                ))
-                .map_err(core_error)?;
-                Core::with_transport_dialer_and_tun_options(
-                    self.profile.clone(),
-                    std::sync::Arc::new(dialer),
-                    xray_core_rs::TunRuntimeOptions::default(),
-                )
-                .map_err(core_error)?
+                if self.physical.is_none() {
+                    self.physical = Some(Arc::new(uplink::PhysicalEgress::new(
+                        *index,
+                        uplink_candidates,
+                        luid,
+                    )?));
+                }
+                if self
+                    .physical
+                    .as_ref()
+                    .and_then(|uplink| uplink.current_index())
+                    .is_none()
+                {
+                    return Err(io::Error::other("no approved uplink is available"));
+                }
+                self.physical
+                    .clone()
+                    .map(|uplink| uplink as Arc<dyn SocketProtector>)
             } else {
-                Core::new(self.profile.clone()).map_err(core_error)?
+                None
             }
         } else {
-            Core::new(self.profile.clone()).map_err(core_error)?
+            None
         };
+        let mut profile = self.profile.clone();
+        let (live, providers) = if let Some(policy) = &self.config.remnawave {
+            let (live, providers) = tun_policy::prepare(
+                policy,
+                &self.selected_profile,
+                &mut profile,
+                protection.clone(),
+            )
+            .await?;
+            (Some(live), providers)
+        } else {
+            (None, None)
+        };
+        let mut core = if protection.is_some() {
+            let dialer = xray_transport::TransportDialer::system_with_socket_protector(protection)
+                .map_err(core_error)?;
+            Core::with_transport_dialer_and_tun_options(
+                profile,
+                Arc::new(dialer),
+                Default::default(),
+            )
+            .map_err(core_error)?
+        } else {
+            Core::new(profile).map_err(core_error)?
+        };
+        if let Some(live) = &live {
+            core.set_tun_router(Arc::new(tun_policy::TunPolicy::new(live.clone())))
+                .map_err(core_error)?;
+        }
         core.start().await.map_err(core_error)?;
         let result = async {
             if let Some(candidate) = candidate {
-                Self::check_and_switch(&self.config, &core, candidate).await?;
+                Self::check_and_switch(&self.config, &core, live.as_deref(), candidate).await?;
             }
             if let Some(adapter) = &self.adapter {
                 self.bridge = Some(PacketBridge::start(adapter, core.tun_handle())?);
@@ -207,6 +288,20 @@ impl NetworkLifecycle {
             return Err(error);
         }
         self.active = Some(core);
+        if let Some(live) = &live {
+            let live = live.clone();
+            self.maintenance.spawn(async move {
+                let (_keep_open, stop) = watch::channel(false);
+                live.check_groups(stop).await;
+            });
+        }
+        if let Some(providers) = providers {
+            self.maintenance.spawn(async move {
+                let (_keep_open, stop) = watch::channel(false);
+                providers.run(stop).await;
+            });
+        }
+        self.live = live;
         self.selected = candidate.map(str::to_owned);
         self.counts.connects += 1;
         Ok(())
@@ -223,7 +318,7 @@ impl NetworkLifecycle {
             .as_ref()
             .ok_or_else(|| io::Error::other("network is disconnected"))?;
         if self.selected.as_deref() != Some(outbound) {
-            Self::check_and_switch(&self.config, core, outbound).await?;
+            Self::check_and_switch(&self.config, core, self.live.as_deref(), outbound).await?;
             self.selected = Some(outbound.into());
             self.counts.switches += 1;
         }
@@ -233,6 +328,7 @@ impl NetworkLifecycle {
     async fn check_and_switch(
         config: &NetworkConfig,
         core: &Core,
+        live: Option<&crate::policy::LivePolicy>,
         outbound: &str,
     ) -> io::Result<()> {
         let selector = config
@@ -247,24 +343,37 @@ impl NetworkLifecycle {
             .probe_outbound_url(StartupProbeOptions {
                 url,
                 timeout: Duration::from_secs(8),
-                outbound_tag: Some(outbound.into()),
+                outbound_tag: Some(if live.is_some() {
+                    tun_policy::node_tag(outbound)
+                } else {
+                    outbound.into()
+                }),
             })
             .await
             .map_err(core_error)?;
         if !matches!(result, OutboundProbeOutcome::Reachable { .. }) {
             return Err(io::Error::other("candidate transport health check failed"));
         }
-        core.set_outbound_selector_override(selector, outbound)
-            .map_err(core_error)?;
+        if let Some(live) = live {
+            live.select(selector, outbound)?;
+        } else {
+            core.set_outbound_selector_override(selector, outbound)
+                .map_err(core_error)?;
+        }
         Ok(())
     }
 
     pub async fn disconnect(&mut self) -> io::Result<()> {
         if let Some(routes) = &mut self.routes {
-            routes.restore()?;
+            if let Err(error) = routes.restore() {
+                self.rollback_pending = true;
+                return Err(error);
+            }
             self.routes = None;
         }
         self.guard = None;
+        self.maintenance.shutdown().await;
+        self.live = None;
         let bridge_result = if let Some(bridge) = self.bridge.take() {
             bridge.stop().await
         } else {
@@ -290,8 +399,13 @@ impl NetworkLifecycle {
     pub async fn run(
         mut self,
         mut stop: watch::Receiver<bool>,
+        mut controller: Option<mpsc::Receiver<ControlRequest>>,
         mut status: impl FnMut(NetworkState),
     ) -> io::Result<()> {
+        let manual = controller.is_some();
+        if manual && self.config.control.is_some() {
+            return Err(io::Error::other("select a single network control source"));
+        }
         if let Backend::Wintun {
             dll,
             routes: Some(routes),
@@ -312,6 +426,16 @@ impl NetworkLifecycle {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => break,
+                request = receive_control(&mut controller) => {
+                    match request {
+                        Some(request) if !request.reply.is_closed() => {
+                            let answer = self.apply_control(request.command, &mut status).await;
+                            let _ = request.reply.send(answer);
+                        }
+                        Some(_) => {},
+                        None => controller = None,
+                    }
+                }
                 _ = ticks.tick() => {}
             }
             if let Some(bridge) = &self.bridge
@@ -320,6 +444,9 @@ impl NetworkLifecycle {
                 status(NetworkState::Stopping);
                 self.disconnect().await?;
                 return Err(io::Error::other("Wintun packet bridge stopped"));
+            }
+            if manual {
+                continue;
             }
             let next = match &self.config.control {
                 Some(path) => match read_json(path, 16 * 1024) {
@@ -378,6 +505,104 @@ impl NetworkLifecycle {
         status(NetworkState::Disconnected);
         Ok(())
     }
+
+    async fn apply_control(
+        &mut self,
+        command: Control,
+        status: &mut impl FnMut(NetworkState),
+    ) -> Result<ControlStatus, &'static str> {
+        let answer = match command {
+            Control::Connect { outbound } => {
+                if outbound.as_deref().is_some_and(|name| !valid_name(name)) {
+                    return Err("invalid outbound name");
+                }
+                if self.active.is_none() || self.rollback_pending {
+                    status(NetworkState::Connecting);
+                    self.connect(outbound.as_deref())
+                        .await
+                        .map_err(|_| "connection failed")
+                } else if let Some(outbound) = &outbound {
+                    self.switch(outbound)
+                        .await
+                        .map_err(|_| "outbound selection failed")
+                } else {
+                    Ok(())
+                }
+            }
+            Control::Disconnect => {
+                status(NetworkState::Stopping);
+                self.disconnect()
+                    .await
+                    .map_err(|_| "disconnect or network rollback failed")
+            }
+            Control::Select { outbound } => {
+                if !valid_name(&outbound) {
+                    return Err("invalid outbound name");
+                }
+                self.switch(&outbound)
+                    .await
+                    .map_err(|_| "outbound selection failed")
+            }
+            Control::UseProfile { profile } => {
+                if self.active.is_some() {
+                    return Err("disconnect before changing the profile");
+                }
+                if profile != "default"
+                    && !self
+                        .config
+                        .remnawave
+                        .as_ref()
+                        .is_some_and(|config| config.profiles.contains_key(&profile))
+                {
+                    return Err("unknown profile");
+                }
+                self.selected_profile = profile;
+                Ok(())
+            }
+            Control::Profiles | Control::Diagnostics => Ok(()),
+        };
+        let network = match (self.active.is_some(), self.rollback_pending) {
+            (_, true) => NetworkState::Stopping,
+            (true, false) => NetworkState::Connected,
+            (false, false) => NetworkState::Disconnected,
+        };
+        status(network);
+        answer?;
+        let mut profiles = vec!["default".into()];
+        if let Some(policy) = &self.config.remnawave {
+            profiles.extend(policy.profiles.keys().cloned());
+        }
+        Ok(ControlStatus {
+            network,
+            profile: self.selected_profile.clone(),
+            profiles,
+            outbound: self.selected.clone(),
+            rollback_pending: self.rollback_pending,
+            proxy_address: self.proxy_address(),
+            protection: if self.guard.is_some() {
+                ProtectionState::Dynamic
+            } else {
+                ProtectionState::Inactive
+            },
+            uplink_index: self
+                .physical
+                .as_ref()
+                .and_then(|uplink| uplink.current_index()),
+        })
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
+async fn receive_control(
+    receiver: &mut Option<mpsc::Receiver<ControlRequest>>,
+) -> Option<ControlRequest> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub fn verify_wintun(path: &Path) -> io::Result<()> {
@@ -405,7 +630,11 @@ fn core_error(_: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{net::UdpSocket, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+        time::timeout,
+    };
 
     #[tokio::test]
     async fn raw_packet_boundary_roundtrips_udp_via_a_real_local_peer() {
@@ -427,6 +656,22 @@ mod tests {
         let mut core = Core::new(parsed.config).unwrap();
         core.start().await.unwrap();
         let payload = b"nexus-packet-boundary";
+        let data = udp_packet([127, 0, 0, 1], 45080, port, payload);
+        core.tun().push_inbound(data).await.unwrap();
+        let answer = timeout(Duration::from_secs(4), core.tun().poll_outbound()).await;
+        core.stop().await.unwrap();
+        let answer = answer.unwrap().unwrap();
+        assert_eq!(&answer[12..20], &[127, 0, 0, 1, 198, 18, 0, 2]);
+        assert_eq!(&answer[28..], payload);
+        peer.await.unwrap();
+    }
+
+    fn udp_packet(
+        destination: [u8; 4],
+        source_port: u16,
+        port: u16,
+        payload: &[u8],
+    ) -> bytes::Bytes {
         let mut data = vec![0u8; 28 + payload.len()];
         data[0] = 0x45;
         let total = data.len() as u16;
@@ -434,7 +679,7 @@ mod tests {
         data[8] = 64;
         data[9] = 17;
         data[12..16].copy_from_slice(&[198, 18, 0, 2]);
-        data[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        data[16..20].copy_from_slice(&destination);
         let sum: u32 = data[..20]
             .as_chunks::<2>()
             .0
@@ -443,19 +688,195 @@ mod tests {
             .sum();
         let sum = (sum & 0xffff) + (sum >> 16);
         data[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-        data[20..22].copy_from_slice(&45080u16.to_be_bytes());
+        data[20..22].copy_from_slice(&source_port.to_be_bytes());
         data[22..24].copy_from_slice(&port.to_be_bytes());
         data[24..26].copy_from_slice(&(8 + payload.len() as u16).to_be_bytes());
         data[28..].copy_from_slice(payload);
-        core.tun()
-            .push_inbound(bytes::Bytes::from(data))
+        bytes::Bytes::from(data)
+    }
+
+    fn tcp_packet(
+        destination: [u8; 4],
+        sequence: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> bytes::Bytes {
+        fn checksum(data: &[u8]) -> u16 {
+            let (words, tail) = data.as_chunks::<2>();
+            let mut sum = words
+                .iter()
+                .map(|word| u32::from(u16::from_be_bytes(*word)))
+                .sum::<u32>();
+            if let Some(byte) = tail.first() {
+                sum += u32::from(*byte) << 8;
+            }
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        let length = 40 + payload.len();
+        let mut data = vec![0; length];
+        data[0] = 0x45;
+        data[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+        data[8..10].copy_from_slice(&[64, 6]);
+        data[12..16].copy_from_slice(&[198, 18, 0, 2]);
+        data[16..20].copy_from_slice(&destination);
+        let header_checksum = checksum(&data[..20]);
+        data[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+        data[20..22].copy_from_slice(&45084u16.to_be_bytes());
+        data[22..24].copy_from_slice(&0x3456u16.to_be_bytes());
+        data[24..28].copy_from_slice(&sequence.to_be_bytes());
+        data[28..32].copy_from_slice(&ack.to_be_bytes());
+        data[32..36].copy_from_slice(&[0x50, flags, 0xff, 0xff]);
+        data[40..].copy_from_slice(payload);
+        let mut pseudo = data[12..20].to_vec();
+        pseudo.extend([0, 6]);
+        pseudo.extend(((length - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&data[20..]);
+        data[36..38].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+        bytes::Bytes::from(data)
+    }
+
+    #[tokio::test]
+    async fn tun_recovers_a_fake_domain_and_routes_tcp_and_xudp_to_the_live_vless_peer() {
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let port = endpoint.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = endpoint.accept().await.unwrap();
+            let mut request = [0; 19];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0], 0);
+            assert_eq!(&request[1..17], id.as_bytes());
+            assert_eq!(&request[17..], &[0, 3]);
+            assert_eq!(socket.read_u16().await.unwrap(), 30);
+            let mut metadata = [0; 30];
+            socket.read_exact(&mut metadata).await.unwrap();
+            assert_eq!(&metadata[..9], &[0, 0, 1, 1, 2, 0x34, 0x56, 2, 13]);
+            assert_eq!(&metadata[9..22], b"route.example");
+            let size = socket.read_u16().await.unwrap();
+            let mut payload = vec![0; usize::from(size)];
+            socket.read_exact(&mut payload).await.unwrap();
+            socket.write_all(&[0, 0, 0, 4, 0, 0, 2, 1]).await.unwrap();
+            socket.write_u16(size).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+            drop(socket);
+
+            let (mut socket, _) = endpoint.accept().await.unwrap();
+            let mut header = [0; 36];
+            socket.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[1..17], id.as_bytes());
+            assert_eq!(&header[17..23], &[0, 1, 0x34, 0x56, 2, 13]);
+            assert_eq!(&header[23..], b"route.example");
+            let mut data = [0; 16];
+            socket.read_exact(&mut data).await.unwrap();
+            socket.write_all(&[0, 0]).await.unwrap();
+            socket.write_all(&data).await.unwrap();
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile.yaml");
+        std::fs::write(
+            &profile,
+            format!(
+                r#"
+proxies:
+  - {{name: local, type: vless, server: 127.0.0.1, port: {port}, uuid: {id}, udp: true}}
+proxy-groups: [{{name: group, type: select, proxies: [local]}}]
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver: ['127.0.0.1:9']
+rules: ['DOMAIN,route.example,group', 'MATCH,REJECT']
+"#
+            ),
+        )
+        .unwrap();
+        let options = tun_policy::TunPolicyConfig {
+            profile,
+            profiles: Default::default(),
+            selections: None,
+            provider_cache: None,
+            mrs: Default::default(),
+            import_dns: true,
+        };
+        let mut config = xray_config::parse_xray_json(
+            r#"{
+            "inbounds":[{"protocol":"tun","tag":"tun"}],
+            "outbounds":[{"protocol":"blackhole","tag":"default"}] }"#,
+        )
+        .unwrap()
+        .config;
+        let (live, _) = tun_policy::prepare(&options, "default", &mut config, None)
             .await
             .unwrap();
-        let answer = timeout(Duration::from_secs(4), core.tun().poll_outbound()).await;
-        core.stop().await.unwrap();
-        let answer = answer.unwrap().unwrap();
-        assert_eq!(&answer[12..20], &[127, 0, 0, 1, 198, 18, 0, 2]);
-        assert_eq!(&answer[28..], payload);
+        let mut core = Core::new(config).unwrap();
+        core.set_tun_router(Arc::new(tun_policy::TunPolicy::new(live)))
+            .unwrap();
+        core.start().await.unwrap();
+        let query = b"\x05\x0f\x01\0\0\x01\0\0\0\0\0\0\x05route\x07example\0\0\x01\0\x01";
+        let tun = core.tun();
+        tun.push_inbound(udp_packet([192, 0, 2, 53], 45081, 53, query))
+            .await
+            .unwrap();
+        let answer = timeout(Duration::from_secs(4), tun.poll_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer[28..30], &[5, 15]);
+        let fake: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+        assert_eq!(&fake[..2], &[198, 18]);
+        let mut unknown = fake;
+        unknown[2] ^= 1;
+        tun.push_inbound(udp_packet(unknown, 45083, 0x3456, b"reject"))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), tun.poll_outbound())
+                .await
+                .is_err()
+        );
+        tun.push_inbound(udp_packet(fake, 45082, 0x3456, b"packet via VLESS"))
+            .await
+            .unwrap();
+        let answer = timeout(Duration::from_secs(4), tun.poll_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer[12..16], &fake);
+        assert_eq!(&answer[28..], b"packet via VLESS");
+        tun.push_inbound(tcp_packet(fake, 100, 0, 2, &[]))
+            .await
+            .unwrap();
+        let syn_ack = timeout(Duration::from_secs(4), tun.poll_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn_ack[33] & 0x12, 0x12);
+        let seq = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+        tun.push_inbound(tcp_packet(
+            fake,
+            101,
+            seq.wrapping_add(1),
+            0x18,
+            b"stream via VLESS",
+        ))
+        .await
+        .unwrap();
+        let reply = timeout(Duration::from_secs(4), async {
+            loop {
+                let packet = tun.poll_outbound().await.unwrap();
+                if packet.ends_with(b"stream via VLESS") {
+                    break packet;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&reply[12..16], &fake);
         peer.await.unwrap();
+        core.stop().await.unwrap();
     }
 }
