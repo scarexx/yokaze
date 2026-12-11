@@ -141,6 +141,18 @@ impl RoutePolicy {
                 .map_err(|_| rule_error(index, "invalid rule value"))?;
             rules.push(rule);
         }
+        for name in &document.dns_providers {
+            if providers.contains_key(name) {
+                continue;
+            }
+            let config = document
+                .rule_providers
+                .get(name)
+                .ok_or_else(|| invalid("unknown DNS rule provider"))?;
+            let set = load_provider(config, mrs_cache.get(name).map(PathBuf::as_path), &context)
+                .map_err(invalid)?;
+            providers.insert(name.clone(), set);
+        }
         Ok(Self { rules, providers })
     }
 

@@ -4,6 +4,7 @@ The locked dependency graph is in `Cargo.lock`. Product builds use the following
 
 | Component | Role | License source |
 |---|---|---|
+| WireSock BoringTun 0.10.0 | In-process AWG packet library, no device or FFI features | [BSD-3-Clause at 93ee37d](https://github.com/Wiresock-Foundation/wiresock-boringtun/blob/93ee37da7f4a25a6813aace9d46c287b77cfce43/LICENSE.md) |
 | GPUI 0.3.0 | Native user interface | [GPUI crate](https://crates.io/crates/gpui/0.3.0) |
 | xray-rust v0.11.0 | Embedded core used by the service and laboratory | [Local patch and provenance](../vendor/xray-core-rs/UPSTREAM.md) · [Upstream MPL-2.0 metadata](https://github.com/aimalygin/xray-rust/blob/fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb/Cargo.toml) |
 | Wintun 0.14.1 AMD64 | External signed Windows DLL and adapter | [Upstream distribution and license](https://www.wintun.net/) |

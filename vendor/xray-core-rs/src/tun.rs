@@ -537,7 +537,7 @@ impl TcpUploadBufferState {
 
         let _ = self
             .pending_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
                 Some(pending.saturating_sub(bytes))
             });
         // Only wake a stack that encountered backpressure. Normal traffic
@@ -1587,7 +1587,16 @@ async fn process_tun_packet(
             }
         };
         let dns_outbound = dns_selection.as_ref().map(|(outbound, _)| outbound.clone());
-        match dns_proxy::udp_action(&context.dns_mode, &udp_packet, dns_outbound) {
+        let action = if dns_outbound.is_none()
+            && matches!(context.dns_mode, TunDnsMode::FakeIp(_))
+            && udp_packet.target.port == 53
+            && dns_proxy::real_question(context, &udp_packet.payload).is_some()
+        {
+            DnsUdpAction::Proxy(None)
+        } else {
+            dns_proxy::udp_action(&context.dns_mode, &udp_packet, dns_outbound)
+        };
+        match action {
             DnsUdpAction::Drop => {
                 return TunPacketOutcome::Continue {
                     tcp_stack_dirty: false,

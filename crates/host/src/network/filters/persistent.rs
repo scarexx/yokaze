@@ -100,6 +100,14 @@ impl PersistentGuard {
 }
 
 pub(in crate::network) fn recover() -> io::Result<usize> {
+    verified_blocks(true)
+}
+
+pub(in crate::network) fn inspect() -> io::Result<usize> {
+    verified_blocks(false)
+}
+
+fn verified_blocks(remove: bool) -> io::Result<usize> {
     let engine = open(false)?;
     transaction(engine.0, || {
         let mut provider = Allocation::<FWPM_PROVIDER0>(null_mut());
@@ -135,6 +143,9 @@ pub(in crate::network) fn recover() -> io::Result<usize> {
             return Err(ownership());
         }
         let keys = collect_block_keys(engine.0)?;
+        if !remove {
+            return Ok(keys.len());
+        }
         for key in &keys {
             status(unsafe { FwpmFilterDeleteByKey0(engine.0, key) })?;
         }

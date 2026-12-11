@@ -38,9 +38,14 @@ pub enum FlowPolicy {
 }
 
 pub struct LivePolicy {
+    pub(crate) bootstrap_resolver: Option<Arc<dyn xray_transport::DnsResolver>>,
+    pub(crate) filter: vpn_subscription::dns::Filter,
+    pub(crate) resolvers: Vec<xray_config::DnsConfig>,
+    pub(crate) bootstrap: Vec<xray_config::DnsConfig>,
     rules: RwLock<Option<(u64, RoutePolicy)>>,
     groups: ProxyGroups,
     selections: RwLock<Selections>,
+    selection_file: Option<PathBuf>,
     health: RwLock<(Health, Selections)>,
     relays: BTreeMap<String, Arc<TcpRelay>>,
     checks: Vec<(HealthCheck, Url)>,
@@ -78,8 +83,15 @@ impl LivePolicy {
         protection: Option<Arc<dyn SocketProtector>>,
         udp_disabled: BTreeSet<String>,
     ) -> io::Result<Self> {
+        let selection_file = selections.map(Path::to_owned);
         let selections = selections
-            .map(read_selections)
+            .map(|path| {
+                if path.try_exists()? {
+                    read_selections(path)
+                } else {
+                    Ok(Selections::new())
+                }
+            })
             .transpose()?
             .unwrap_or_default();
         groups.validate_selections(&selections)?;
@@ -104,8 +116,13 @@ impl LivePolicy {
         }
         Ok(Self {
             rules: RwLock::new(None),
+            filter: Default::default(),
+            bootstrap_resolver: None,
+            resolvers: vec![],
+            bootstrap: vec![],
             groups,
             selections: RwLock::new(selections),
+            selection_file,
             health: RwLock::new((Health::new(), Selections::new())),
             relays,
             checks,
@@ -124,8 +141,81 @@ impl LivePolicy {
             .into_iter()
             .collect();
         self.groups.validate_selections(&next)?;
-        selections.extend(next);
+        let mut saved = selections.clone();
+        saved.extend(next);
+        if let Some(path) = &self.selection_file {
+            let bytes = serde_json::to_vec(&saved)?;
+            if bytes.len() > 65536 {
+                return Err(io::Error::other("selection file too large"));
+            }
+            crate::providers::write_atomic(path, &bytes)?;
+        }
+        *selections = saved;
         Ok(())
+    }
+
+    pub(crate) fn real_dns(&self, domain: &str) -> bool {
+        self.rules
+            .read()
+            .expect("route lock")
+            .as_ref()
+            .is_some_and(|(_, rules)| self.filter.real(domain, rules))
+    }
+    pub(crate) fn dns_policy(&self, domain: &str) -> Option<usize> {
+        let rules = self.rules.read().ok()?;
+        self.filter.policy(domain, &rules.as_ref()?.1)
+    }
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.rules.read().ok()?.as_ref().map(|(rev, _)| *rev)
+    }
+
+    pub(crate) fn resolve_target(&self, target: &str, udp: bool) -> Option<String> {
+        let health = self.health.read().ok()?;
+        let current = self.selections.read().ok()?;
+        self.groups
+            .resolve(target, &current, &health.0, &health.1)
+            .filter(|n| self.relays.contains_key(*n) && !(udp && self.udp_disabled(n)))
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn resolve_member(&self, group: &str, member: &str) -> io::Result<String> {
+        let selections = [(group.to_owned(), member.to_owned())]
+            .into_iter()
+            .collect();
+        self.groups.validate_selections(&selections)?;
+        let health = self.health.read().expect("group health lock");
+        let current = self.selections.read().expect("selection lock");
+        self.groups
+            .resolve(member, &current, &health.0, &health.1)
+            .filter(|n| self.relays.contains_key(*n))
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("no eligible member"))
+    }
+
+    pub(crate) fn members(&self, offset: usize) -> Vec<vpn_ipc::GroupMember> {
+        let health = self.health.read().expect("group health lock");
+        let current = self.selections.read().expect("selection lock");
+        self.groups
+            .members()
+            .skip(offset)
+            .take(17)
+            .map(|(group, kind, member, first)| {
+                let resolved = self.groups.resolve(group, &current, &health.0, &health.1);
+                let node = self.groups.resolve(member, &current, &health.0, &health.1);
+                vpn_ipc::GroupMember {
+                    group: group.into(),
+                    kind: kind.into(),
+                    member: member.into(),
+                    selected: if kind == "select" {
+                        current.get(group).map_or(first, |value| value == member)
+                    } else {
+                        resolved.is_some() && node == resolved
+                    },
+                    resolved: resolved.map(str::to_owned),
+                    delay_ms: node.and_then(|n| health.0.get(group)?.get(n).copied()),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn publish(&self, rules: RoutePolicy, revision: u64) {
@@ -172,6 +262,7 @@ impl LivePolicy {
                         };
                         let (url, node) = (url.clone(), node.clone());
                         let protection = policy.protection.clone();
+                        let resolver = policy.bootstrap_resolver.clone();
                         probes.spawn(async move {
                             let _permit = budget.acquire().await.ok()?;
                             let start = Instant::now();
@@ -179,6 +270,7 @@ impl LivePolicy {
                                 &url,
                                 Some(&relay),
                                 protection.as_ref(),
+                                resolver.as_deref(),
                                 None,
                                 None,
                                 64 * 1024,

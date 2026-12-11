@@ -1,4 +1,4 @@
-//! Redacted validation of the AWG formats accepted for lab preparation.
+//! Redacted preview and single-peer runtime configuration.
 use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -72,59 +72,7 @@ fn mihomo(data: &[u8]) -> io::Result<Preview> {
 }
 
 fn native(data: &[u8]) -> io::Result<Preview> {
-    if data.len() > crate::MAX_PROFILE_BYTES {
-        return Err(invalid("AWG profile exceeds the size limit"));
-    }
-    let contents = std::str::from_utf8(data).map_err(|_| invalid("AWG profile is not UTF-8"))?;
-    let mut interface = BTreeMap::new();
-    let mut peer = BTreeMap::new();
-    let mut section = 0;
-    for line in contents
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-    {
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        match line {
-            "[Interface]" if section == 0 => {
-                section = 1;
-                continue;
-            }
-            "[Peer]" if section == 1 => {
-                section = 2;
-                continue;
-            }
-            _ => {}
-        }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| invalid("invalid AWG profile entry"))?;
-        let fields = match section {
-            1 => &mut interface,
-            2 => &mut peer,
-            _ => return Err(invalid("AWG profile must begin with [Interface]")),
-        };
-        if fields
-            .insert(key.trim().to_ascii_lowercase(), value.trim().to_owned())
-            .is_some()
-        {
-            return Err(invalid("duplicate AWG field"));
-        }
-    }
-    if section != 2
-        || peer.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "publickey" | "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive"
-            )
-        })
-    {
-        return Err(invalid(
-            "AWG diagnostic expects one peer with supported fields",
-        ));
-    }
+    let (mut interface, mut peer) = sections(data)?;
     validate_key(interface.remove("privatekey"))?;
     validate_key(peer.remove("publickey"))?;
     let pre_shared_key = validate_optional_key(peer.remove("presharedkey"))?;
@@ -294,6 +242,259 @@ fn build_preview(
     })
 }
 
+type Fields = BTreeMap<String, String>;
+fn sections(data: &[u8]) -> io::Result<(Fields, Fields)> {
+    if data.len() > crate::MAX_PROFILE_BYTES {
+        return Err(invalid("AWG profile exceeds the size limit"));
+    }
+    let contents = std::str::from_utf8(data).map_err(|_| invalid("AWG profile is not UTF-8"))?;
+    let mut interface = BTreeMap::new();
+    let mut peer = BTreeMap::new();
+    let mut section = 0;
+    for line in contents
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+    {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        match line {
+            "[Interface]" if section == 0 => {
+                section = 1;
+                continue;
+            }
+            "[Peer]" if section == 1 => {
+                section = 2;
+                continue;
+            }
+            _ => {}
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid("invalid AWG profile entry"))?;
+        let fields = match section {
+            1 => &mut interface,
+            2 => &mut peer,
+            _ => return Err(invalid("AWG profile must begin with [Interface]")),
+        };
+        if fields
+            .insert(key.trim().to_ascii_lowercase(), value.trim().to_owned())
+            .is_some()
+        {
+            return Err(invalid("duplicate AWG field"));
+        }
+    }
+    if section != 2
+        || peer.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "publickey" | "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive"
+            )
+        })
+    {
+        return Err(invalid(
+            "AWG diagnostic expects one peer with supported fields",
+        ));
+    }
+    Ok((interface, peer))
+}
+
+// Deliberately neither Debug nor Serialize.
+pub struct Standalone {
+    pub private: [u8; 32],
+    pub public: [u8; 32],
+    pub psk: Option<[u8; 32]>,
+    pub endpoint: String,
+    pub addresses: Vec<IpAddr>,
+    pub allowed: Vec<String>,
+    pub keepalive: Option<u16>,
+    pub listen_port: u16,
+    pub mtu: u16,
+    pub headers: [(u32, u32); 4],
+    pub padding: [u16; 4],
+    pub junk: [u16; 3],
+    pub dns: Vec<IpAddr>,
+}
+
+pub fn load(path: &Path) -> io::Result<Standalone> {
+    let bytes = read_file(path)?;
+    let bad = || invalid("invalid or unsupported single-peer AWG setting");
+    let (mut local, mut remote) = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
+    {
+        native(&bytes)?;
+        sections(&bytes)?
+    } else {
+        mihomo(&bytes)?;
+        let fields = parse(&bytes)?
+            .proxies
+            .into_iter()
+            .flatten()
+            .find(|p| p.kind == "wireguard" && p.config.contains_key("amnezia-wg-option"))
+            .ok_or_else(bad)?
+            .config;
+        let get = |key| fields.get(key).and_then(text);
+        let mut local: Fields = fields["amnezia-wg-option"]
+            .as_object()
+            .ok_or_else(bad)?
+            .iter()
+            .map(|(k, v)| Ok((k.to_ascii_lowercase(), text(v).ok_or_else(bad)?)))
+            .collect::<io::Result<_>>()?;
+        let mut remote = Fields::new();
+        local.insert("privatekey".into(), get("private-key").ok_or_else(bad)?);
+        local.insert(
+            "address".into(),
+            [get("ip"), get("ipv6")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        if let Some(mtu) = get("mtu") {
+            local.insert("mtu".into(), mtu);
+        }
+        let server = get("server").ok_or_else(bad)?;
+        let server = if server.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{server}]")
+        } else {
+            server
+        };
+        remote.insert(
+            "endpoint".into(),
+            format!("{}:{}", server, get("port").ok_or_else(bad)?),
+        );
+        remote.insert("publickey".into(), get("public-key").ok_or_else(bad)?);
+        if let Some(psk) = get("pre-shared-key") {
+            remote.insert("presharedkey".into(), psk);
+        }
+        if let Some(n) = get("persistent-keepalive") {
+            remote.insert("persistentkeepalive".into(), n);
+        }
+        let list = |key| -> io::Result<Option<String>> {
+            fields
+                .get(key)
+                .map(|v| {
+                    Ok(v.as_array()
+                        .ok_or_else(bad)?
+                        .iter()
+                        .map(|v| v.as_str().ok_or_else(bad))
+                        .collect::<io::Result<Vec<_>>>()?
+                        .join(","))
+                })
+                .transpose()
+        };
+        if let Some(dns) = list("dns")? {
+            local.insert("dns".into(), dns);
+        }
+        remote.insert(
+            "allowedips".into(),
+            list("allowed-ips")?.unwrap_or_else(|| "0.0.0.0/0,::/0".into()),
+        );
+        if fields.contains_key("reserved") || fields.contains_key("peers") {
+            return Err(bad());
+        }
+        (local, remote)
+    };
+    let key = |s: String| -> io::Result<[u8; 32]> {
+        let mut k = [0; 32];
+        if STANDARD.decode_slice(s, &mut k) != Ok(32) || k == [0; 32] {
+            return Err(bad());
+        }
+        Ok(k)
+    };
+    let private = key(local.remove("privatekey").ok_or_else(bad)?)?;
+    let public = key(remote.remove("publickey").ok_or_else(bad)?)?;
+    let psk = remote
+        .remove("presharedkey")
+        .filter(|s| !s.is_empty())
+        .map(key)
+        .transpose()?;
+    let addresses = local
+        .remove("address")
+        .ok_or_else(bad)?
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| bad())
+        })
+        .collect::<io::Result<_>>()?;
+    let dns = local
+        .remove("dns")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().parse().map_err(|_| bad()))
+        .collect::<io::Result<_>>()?;
+    let endpoint = remote.remove("endpoint").ok_or_else(bad)?;
+    let allowed = remote
+        .remove("allowedips")
+        .ok_or_else(bad)?
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .collect();
+    let number = |s: String| s.parse::<u16>().map_err(|_| bad());
+    let keepalive = remote
+        .remove("persistentkeepalive")
+        .map(number)
+        .transpose()?
+        .filter(|v| *v != 0);
+    let mut take = |k: &str, default| {
+        local
+            .remove(k)
+            .map(number)
+            .transpose()
+            .map(|n| n.unwrap_or(default))
+    };
+    let mtu = take("mtu", 1420)?;
+    let listen_port = take("listenport", 0)?;
+    let padding = [
+        take("s1", 0)?,
+        take("s2", 0)?,
+        take("s3", 0)?,
+        take("s4", 0)?,
+    ];
+    let junk = [take("jc", 0)?, take("jmin", 0)?, take("jmax", 0)?];
+    if take("version", 2)? > 2
+        || !(576..=9000).contains(&mtu)
+        || junk[0] > 128
+        || (junk[0] > 0 && (junk[1] == 0 || junk[1] > junk[2] || junk[2] > 1280))
+    {
+        return Err(bad());
+    }
+    let mut headers = [(0, 0); 4];
+    for (i, h) in headers.iter_mut().enumerate() {
+        let n = i + 1;
+        let v = local
+            .remove(&format!("h{n}"))
+            .unwrap_or_else(|| n.to_string());
+        let (a, b) = v.split_once('-').unwrap_or((&v, &v));
+        *h = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+    }
+    if local.values().any(|s| !s.is_empty()) {
+        return Err(invalid("unsupported AWG signature fields"));
+    }
+    Ok(Standalone {
+        private,
+        public,
+        psk,
+        endpoint,
+        addresses,
+        allowed,
+        keepalive,
+        listen_port,
+        mtu,
+        headers,
+        padding,
+        junk,
+        dns,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

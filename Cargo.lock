@@ -87,6 +87,17 @@ dependencies = [
 
 [[package]]
 name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
@@ -104,7 +115,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead 0.6.1",
- "aes",
+ "aes 0.9.4",
  "cipher 0.5.2",
  "ctr",
  "ctutils",
@@ -809,6 +820,33 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "boringtun"
+version = "0.10.0"
+source = "git+https://github.com/Wiresock-Foundation/wiresock-boringtun.git?rev=93ee37da7f4a25a6813aace9d46c287b77cfce43#93ee37da7f4a25a6813aace9d46c287b77cfce43"
+dependencies = [
+ "aes 0.8.4",
+ "base64 0.23.1",
+ "blake2 0.10.6",
+ "chacha20 0.9.1",
+ "chacha20poly1305 0.10.1",
+ "hex",
+ "hmac 0.12.1",
+ "ip_network",
+ "ip_network_table",
+ "libc",
+ "nix 0.31.4",
+ "parking_lot",
+ "portable-atomic",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "ring",
+ "subtle",
+ "tracing",
+ "untrusted",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -4356,7 +4394,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ec8290d90d67eebc9b4cbd26536f222c52a4ef99c449ee4d462057e70af2fc8"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "ashpd",
  "async-fs",
  "async-io",
@@ -6580,12 +6618,14 @@ name = "vpn-host"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "boringtun",
  "bytes",
  "clap",
  "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
+ "rand 0.9.5",
  "rustls",
  "serde",
  "serde_json",
@@ -7692,7 +7732,7 @@ dependencies = [
 name = "xray-core-rs"
 version = "0.11.0"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "aes-gcm",
  "async-trait",
  "bytes",
@@ -7808,7 +7848,7 @@ name = "xray-proxy"
 version = "0.11.0"
 source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "aws-lc-rs",
  "base64 0.23.1",
  "blake3",
@@ -7908,7 +7948,7 @@ name = "xray-transport"
 version = "0.11.0"
 source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "aes-gcm",
  "async-compression",
  "async-trait",
@@ -7970,7 +8010,7 @@ name = "xray-vless-encryption"
 version = "0.11.0"
 source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "aws-lc-rs",
  "base64 0.23.1",
  "blake3",

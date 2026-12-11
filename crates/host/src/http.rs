@@ -45,6 +45,7 @@ pub async fn fetch(
     url: &Url,
     proxy: Option<&TcpRelay>,
     protector: Option<&Arc<dyn SocketProtector>>,
+    bootstrap: Option<&dyn xray_transport::DnsResolver>,
     etag: Option<&str>,
     last_modified: Option<&str>,
     max_body: usize,
@@ -58,13 +59,14 @@ pub async fn fetch(
             headers.insert(name, value);
         }
     }
-    fetch_with_headers(url, proxy, protector, &headers, max_body).await
+    fetch_with_headers(url, proxy, protector, bootstrap, &headers, max_body).await
 }
 
 pub async fn fetch_with_headers(
     url: &Url,
     proxy: Option<&TcpRelay>,
     protector: Option<&Arc<dyn SocketProtector>>,
+    bootstrap: Option<&dyn xray_transport::DnsResolver>,
     headers: &hyper::HeaderMap,
     max_body: usize,
 ) -> io::Result<Response> {
@@ -76,7 +78,7 @@ pub async fn fetch_with_headers(
         let port = url.port_or_known_default().expect("validated HTTP port");
         let stream: vpn_vless::BoxedTransportStream = match (proxy, protector) {
             (Some(relay), Some(protector)) => relay
-                .connect_host_on(host, port, protector.clone())
+                .connect_host_on(host, port, protector.clone(), bootstrap)
                 .await
                 .map_err(io::Error::other)?,
             (Some(relay), None) => relay
@@ -84,7 +86,18 @@ pub async fn fetch_with_headers(
                 .await
                 .map_err(io::Error::other)?,
             (None, Some(protector)) => {
-                let sockets = tokio::net::lookup_host((host, port)).await?;
+                let sockets = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    vec![std::net::SocketAddr::new(ip, port)]
+                } else if let Some(bootstrap) = bootstrap {
+                    bootstrap
+                        .resolve_all(host, port)
+                        .await
+                        .map_err(|_| io::Error::other("provider bootstrap failed"))?
+                        .socket_addrs()
+                        .to_vec()
+                } else {
+                    tokio::net::lookup_host((host, port)).await?.collect()
+                };
                 let mut stream = None;
                 for socket in sockets {
                     if let Ok(connected) = connect_direct(socket, protector.as_ref()).await {

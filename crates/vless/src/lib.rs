@@ -133,13 +133,15 @@ impl TcpRelay {
         host: &str,
         port: u16,
         protector: Arc<dyn SocketProtector>,
+        bootstrap: Option<&dyn DnsResolver>,
     ) -> Result<BoxedTransportStream, Error> {
         if host.is_empty() || host.len() > 255 || !host.is_ascii() || port == 0 {
             return Err(Error::Destination);
         }
         let target = Target::new(TargetAddr::Domain(host.to_owned()), port, Network::Tcp);
         let dialer = self.dialer.clone().with_socket_protector(protector);
-        self.open(&target, &SystemDnsResolver, &dialer).await
+        self.open(&target, bootstrap.unwrap_or(&SystemDnsResolver), &dialer)
+            .await
     }
 
     async fn connect_protected(

@@ -170,6 +170,11 @@ impl PersistentAdapter {
     }
 }
 
+pub(super) enum Endpoint {
+    Core(Arc<TunEndpoint>),
+    Awg(Box<super::awg::Peer>),
+}
+
 pub struct PacketBridge {
     session: Arc<Session>,
     read: JoinHandle<io::Result<()>>,
@@ -178,7 +183,7 @@ pub struct PacketBridge {
 }
 
 impl PacketBridge {
-    pub fn start(adapter: &PersistentAdapter, endpoint: Arc<TunEndpoint>) -> io::Result<Self> {
+    pub fn start(adapter: &PersistentAdapter, endpoint: Endpoint) -> io::Result<Self> {
         let session = adapter
             .adapter
             .start_session(RING_CAPACITY)
@@ -199,17 +204,37 @@ impl PacketBridge {
                 }
             }
         });
-        let ingest_endpoint = endpoint.clone();
-        let ingest = tokio::spawn(async move {
-            while let Some(packet) = receiver.recv().await {
-                if ingest_endpoint.push_inbound(packet).await.is_err() {
-                    break;
-                }
+        let (ingest, endpoint, mut awg_rx) = match endpoint {
+            Endpoint::Core(endpoint) => {
+                let input = endpoint.clone();
+                let ingest = tokio::spawn(async move {
+                    while let Some(packet) = receiver.recv().await {
+                        if input.push_inbound(packet).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                (ingest, Some(endpoint), None)
             }
-        });
+            Endpoint::Awg(peer) => {
+                let (tx, rx) = mpsc::channel(PACKET_QUEUE);
+                (tokio::spawn(peer.run(receiver, tx)), None, Some(rx))
+            }
+        };
         let output = session.clone();
         let write = tokio::spawn(async move {
-            while let Ok(batch) = endpoint.poll_outbound_batch(32).await {
+            loop {
+                let batch = if let Some(endpoint) = &endpoint {
+                    let Ok(batch) = endpoint.poll_outbound_batch(32).await else {
+                        break;
+                    };
+                    batch
+                } else {
+                    let Some(packet) = awg_rx.as_mut().unwrap().recv().await else {
+                        break;
+                    };
+                    vec![packet]
+                };
                 for packet in batch {
                     let length = u16::try_from(packet.len()).map_err(io::Error::other)?;
                     if length == 0 {
@@ -223,7 +248,9 @@ impl PacketBridge {
                         Err(wintun_bindings::Error::Io(error))
                             if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) =>
                         {
-                            endpoint.record_tun_fd_outbound_drops(1);
+                            if let Some(endpoint) = &endpoint {
+                                endpoint.record_tun_fd_outbound_drops(1);
+                            }
                         }
                         Err(error) => return Err(error.into()),
                     }

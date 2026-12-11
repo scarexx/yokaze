@@ -2,7 +2,13 @@
 
 Windows 11 x64 workspace for a native GPUI VPN client. The service supports SCM, foreground mode and an embedded Rust network core. The network backend is selected with a local service configuration.
 
-## Development status
+## Phase 5 alpha
+
+[Windows setup, constraints and recovery](docs/PHASE5_ALPHA.md) · [IPC v2](docs/IPC.md) · [Roadmap](docs/ROADMAP.md)
+
+The CLI and service now expose active connections, payload counters, protected group changes, profile preferences, scheduled HTTPS refresh, redacted diagnostic events and SCM controls. Both loopback HTTP and TUN can run the Remnawave policy. Dual-stack split defaults, the per-user Windows proxy lease, app-scoped persistent WFP blocking and standalone AmneziaWG are experimental. A real Windows cutover and acceptance of the private panel profile remain unverified. The GPUI window is still status-only.
+
+## Earlier development evidence
 
 - The Rust network lifecycle manager integrates the official Wintun adapter, WFP User Mode filtering, and the packet interface from `xray-rust`. It checks a candidate outbound before switching and journals its own addresses, routes, and IPv4 DNS changes.
 - The System Proxy backend runs a local HTTP listener without Wintun. Its loopback tests completed 100 connect/disconnect cycles and 100 transport switches with zero lost direct TCP, UDP, or DNS probes. A separate loopback run covered forced GUI and service exits and service restart. [Continuity report](artifacts/network-continuity.json)
@@ -30,7 +36,7 @@ In the GUI, use Tab and Enter to navigate, or press `Ctrl+1` for Overview and `C
 
 Start the service with `--foreground --network-config C:\lab\network.json` and one of these backends.
 
-- `{"mode":"system_proxy"}` runs the HTTP inbound from `core_profile` on a loopback address. Use the `SYSTEM_PROXY_READY` address to configure an individual client. yokaze leaves the Windows proxy setting alone.
+- `{"mode":"system_proxy"}` runs the HTTP inbound from `core_profile` on a loopback address. Use the `SYSTEM_PROXY_READY` address to configure an individual client. Windows LAN settings change only through the explicit user-session `system-proxy` command.
 - `{"mode":"wintun","dll":"C:\\lab\\wintun.dll","uplink_index":12}` uses the official Wintun 0.14.1 AMD64 DLL and a `tun` inbound. An isolated Windows admin environment is required for adapter and route tests. The test plan describes the scoped `routes` configuration. [Wintun distribution](https://www.wintun.net/)
 
 For example, `network.json` for the HTTP listener can contain `{"backend":{"mode":"system_proxy"},"core_profile":"C:\\lab\\core.json"}`. Supply a local Xray Rust profile with exactly one matching inbound. To change the outbound while the backend is running, configure `selector`, `health_url` and a `control` file. Write `{"connected":true,"outbound":"node-a"}` to the control file, using an outbound present in the profile. Write `{"connected":false}` to disconnect. Use a health URL reachable over every eligible outbound. Store the configuration in a directory writable only by the service operator.
@@ -56,7 +62,7 @@ This opt-in listener requires a valid WFP redirect context from the experimental
 target\debug\yokaze-cli.exe explain-route C:\lab\mihomo.yaml --host example.com --mrs 'geosite-private=C:\lab\geosite-private.mrs'
 ```
 
-The command evaluates ordered rules with the metadata you provide and reports the matched rule or the first missing input. It supports inline domain and IP providers and cached Mihomo `.mrs` files. Supply an already known address with `--ip` or process details with `--process-name` and `--process-path`. The command runs offline. The live Remnawave policy is currently used by the experimental TCP redirect backend. `yokaze-cli flow-owner --local ADDRESS:PORT --remote ADDRESS:PORT` looks up a TCP owner in Windows. Omit `--remote` for a UDP owner lookup.
+The command evaluates ordered rules with the metadata you provide and reports the matched rule or the first missing input. It supports inline domain and IP providers and cached Mihomo `.mrs` files. Supply an already known address with `--ip` or process details with `--process-name` and `--process-path`. The command runs offline. The service applies the live Remnawave policy to TUN and HTTP listener traffic. `yokaze-cli flow-owner --local ADDRESS:PORT --remote ADDRESS:PORT` looks up a TCP owner in Windows. Omit `--remote` for a UDP owner lookup.
 
 ## CDN laboratory
 

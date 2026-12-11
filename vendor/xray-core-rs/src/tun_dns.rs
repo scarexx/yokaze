@@ -592,7 +592,7 @@ pub(super) enum DnsUdpAction {
     Pass,
     Drop,
     Reply(Bytes),
-    Proxy(Arc<DnsProxyPlan>),
+    Proxy(Option<Arc<DnsProxyPlan>>),
     Outbound {
         outbound: DnsOutbound,
         decision: crate::DnsOutboundDecision,
@@ -939,7 +939,7 @@ pub(super) fn udp_action(
             }
             DnsUdpAction::Pass
         }
-        TunDnsMode::RawProxy(plan) if is_anchor => DnsUdpAction::Proxy(Arc::clone(plan)),
+        TunDnsMode::RawProxy(plan) if is_anchor => DnsUdpAction::Proxy(Some(Arc::clone(plan))),
         TunDnsMode::Disabled if is_anchor => dns_error_reply_packet(packet, DNS_RCODE_SERVFAIL)
             .map(DnsUdpAction::Reply)
             .unwrap_or(DnsUdpAction::Pass),
@@ -981,8 +981,13 @@ pub(super) async fn bridge_dns_outbound_udp_query(
     let _ = context.tun.push_outbound(reply).await;
 }
 
+pub(super) fn real_question(context: &TunRuntimeContext, message: &[u8]) -> Option<DnsQuestion> {
+    let question = dns_hijack_question(message)?;
+    context.tun_router.as_ref()?.real_dns(&question.domain).then_some(question)
+}
+
 pub(super) async fn bridge_udp_query(
-    plan: Arc<DnsProxyPlan>,
+    plan: Option<Arc<DnsProxyPlan>>,
     packet: UdpTunPacket,
     context: TunRuntimeContext,
     mut shutdown: watch::Receiver<bool>,
@@ -1009,6 +1014,7 @@ pub(super) async fn bridge_udp_query(
             ) => response,
         }
     } else {
+        let Some(plan) = plan else { return };
         let response = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return,
@@ -1094,7 +1100,12 @@ pub(super) async fn bridge_fake_ip_tcp_flow(
         };
         decoder.push(&data.data);
 
-        let decoded = fake_ip_tcp_responses(&mapper, &mut decoder);
+        let decoded = tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => return,
+            () = &mut idle_sleep => return,
+            decoded = filtered_tcp_responses(&mapper, &mut decoder, Some(&context)) => decoded,
+        };
         if decoded.processed_message {
             idle_sleep
                 .as_mut()
@@ -3475,9 +3486,23 @@ impl DnsTcpFrameDecoder {
     }
 }
 
+#[cfg(test)]
 fn fake_ip_tcp_responses(
     mapper: &Arc<Mutex<FakeIpMapper>>,
     decoder: &mut DnsTcpFrameDecoder,
+) -> FakeDnsTcpDecodeResult {
+    use std::future::Future;
+    let mut task = std::pin::pin!(filtered_tcp_responses(mapper, decoder, None));
+    match task.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(result) => result,
+        _ => unreachable!(),
+    }
+}
+
+async fn filtered_tcp_responses(
+    mapper: &Arc<Mutex<FakeIpMapper>>,
+    decoder: &mut DnsTcpFrameDecoder,
+    context: Option<&TunRuntimeContext>,
 ) -> FakeDnsTcpDecodeResult {
     let mut output = BytesMut::new();
     let mut processed_message = false;
@@ -3489,11 +3514,19 @@ fn fake_ip_tcp_responses(
             Err(_) => return fake_dns_tcp_decode_result(output, processed_message, true),
         };
         let query = &frame[2..];
-        let Some(response) = mapper
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .fake_dns_response(query, true)
-            .or_else(|| dns_error_response(query, DNS_RCODE_SERVFAIL, false))
+        let response = if let Some((ctx, question)) = context
+            .and_then(|ctx| real_question(ctx, query).map(|question| (ctx, question)))
+        {
+            Some(resolve_dns_hijack_response(
+                Arc::clone(&ctx.dns_resolver), Bytes::copy_from_slice(query), question,
+                u16::MAX as usize, false,
+            ).await)
+        } else {
+            mapper.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fake_dns_response(query, true)
+        };
+        let Some(response) = response.or_else(|| dns_error_response(query, DNS_RCODE_SERVFAIL, false))
         else {
             return fake_dns_tcp_decode_result(output, processed_message, true);
         };

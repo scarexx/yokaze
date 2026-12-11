@@ -97,7 +97,7 @@ async fn download(
         value.set_sensitive(true);
         headers.insert("x-hwid", value);
     }
-    let response = http::fetch_with_headers(url, None, None, &headers, MAX_YAML)
+    let response = http::fetch_with_headers(url, None, None, None, &headers, MAX_YAML)
         .await
         .map_err(|_| io::Error::other("subscription download failed"))?;
     if response.status != StatusCode::OK {

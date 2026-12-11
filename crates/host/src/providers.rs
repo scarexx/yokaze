@@ -180,6 +180,7 @@ async fn download(
         &entry.url,
         proxy,
         policy.protection.as_ref(),
+        policy.bootstrap_resolver.as_deref(),
         validators.etag.as_deref(),
         validators.last_modified.as_deref(),
         MAX_PROVIDER,

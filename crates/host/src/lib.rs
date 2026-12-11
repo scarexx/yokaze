@@ -18,3 +18,6 @@ pub mod network;
 pub mod policy;
 #[cfg(windows)]
 pub mod providers;
+
+#[cfg(windows)]
+pub mod system_proxy;

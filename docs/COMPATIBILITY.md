@@ -18,3 +18,14 @@
 | Real Remnawave / Yandex CDN / AWG | A local Remnawave profile was inventoried without publishing its contents. Full TUN acceptance of that profile, the authorized Yandex CDN route and AWG traffic through Yokaze remain open. [Phase 4 acceptance](PHASE4_ACCEPTANCE.md) |
 
 [Xray PR #7159](https://github.com/XTLS/Xray-core/pull/7159) was open when inspected. It proposes negotiated packet-down framing and downlink keepalive for body inactivity. The deployment's delayed or missing terminal bytes still need a separate CDN run.
+
+## Phase 5 alpha · 2026-12-12
+
+The Windows x64 workspace was built with Rust 1.100.1 in debug and release. The formatting check, locked workspace test run (33 tests), and locked all-target workspace Clippy with warnings denied passed. The release Wintun DLL matched the pinned SHA-256 and Windows reported a valid WireGuard LLC signature.
+
+- The new packet tests exercised a real UDP DNS answer for a Fake-IP exclusion using a policy-specific loopback resolver. The default nameserver was deliberately unavailable.
+- The standalone AWG loopback test authenticated two instances of the same pinned WireSock BoringTun library, with non-default padding and header ranges, and compared the full inner IPv4 packet. This does not establish independent peer compatibility.
+- The lease model covered dual-stack split defaults, ownership checks and restoration. The WFP model covered transactions and recovery filter identity. The WinINet model preserved an external edit.
+- The short HTTP CONNECT smoke in tests/alpha_ipc_windows.py passed against both debug and release. It verified a VLESS request and response, group resolution, inspection, live byte counters, preferences, close and a redacted diagnostic file.
+
+No physical adapter, route, Windows DNS, WinINet, WFP or SCM mutation was exercised. The private subscription, external CDN, real AWG server and games remain unverified. Earlier reports above describe their respective builds.

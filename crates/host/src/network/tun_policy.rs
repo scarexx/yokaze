@@ -19,7 +19,7 @@ use crate::{
 const DIRECT: &str = "yokaze-direct";
 const NODE_PREFIX: &str = "yokaze-node:";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunPolicyConfig {
     pub profile: PathBuf,
@@ -31,17 +31,40 @@ pub struct TunPolicyConfig {
     pub mrs: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub import_dns: bool,
+    pub subscription_source: Option<PathBuf>,
+    pub refresh_seconds: Option<u64>,
+    #[serde(default)]
+    pub gaming_apps: Vec<PathBuf>,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
 }
 
 pub(crate) struct TunPolicy {
     policy: FlowPolicy,
+    gaming: Arc<std::sync::atomic::AtomicBool>,
+    apps: Vec<PathBuf>,
+    services: Arc<BTreeMap<String, String>>,
     owner_lookups: Arc<Semaphore>,
 }
 
 impl TunPolicy {
+    pub fn applications(
+        mut self,
+        config: &TunPolicyConfig,
+        gaming: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.gaming = gaming;
+        self.apps = config.gaming_apps.clone();
+        self.services = Arc::new(config.services.clone());
+        self
+    }
+
     pub(crate) fn new(live: Arc<LivePolicy>) -> Self {
         Self {
             policy: FlowPolicy::Live(live),
+            gaming: Arc::default(),
+            apps: vec![],
+            services: Arc::default(),
             owner_lookups: Arc::new(Semaphore::new(8)),
         }
     }
@@ -49,6 +72,21 @@ impl TunPolicy {
 
 #[async_trait::async_trait]
 impl TunFlowRouter for TunPolicy {
+    fn real_dns(&self, domain: &str) -> bool {
+        matches!(&self.policy,FlowPolicy::Live(p) if p.real_dns(domain))
+    }
+    fn dns_policy(&self, domain: &str) -> Option<usize> {
+        match &self.policy {
+            FlowPolicy::Live(p) => p.dns_policy(domain),
+            _ => None,
+        }
+    }
+    fn dns_upstreams(&self) -> &[xray_config::DnsConfig] {
+        match &self.policy {
+            FlowPolicy::Live(p) => &p.resolvers,
+            _ => &[],
+        }
+    }
     async fn route(&self, flow: TunRouteInput<'_>) -> TunRouteAction {
         let rule_network = match flow.network {
             Network::Tcp => vpn_subscription::rules::Network::Tcp,
@@ -62,24 +100,33 @@ impl TunFlowRouter for TunPolicy {
             None,
             None,
         );
-        if matches!(plan.egress, Egress::Reject("rule_needs_process")) {
+        let gaming =
+            self.gaming.load(std::sync::atomic::Ordering::Acquire) && !self.apps.is_empty();
+        if gaming
+            || !self.services.is_empty()
+            || matches!(plan.egress, Egress::Reject("rule_needs_process"))
+        {
             let Some(source) = flow.source else {
                 return TunRouteAction::Reject;
             };
             let Ok(permit) = self.owner_lookups.clone().try_acquire_owned() else {
                 return TunRouteAction::Reject;
             };
-            let destination = flow.destination;
+            let destination = flow.listener.unwrap_or(flow.destination);
             let network = flow.network;
-            let identity = tokio::task::spawn_blocking(move || {
+            let services = self.services.clone();
+            let (identity, service) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let owner = match network {
                     Network::Tcp => lookup_tcp(source, destination),
                     Network::Udp => lookup_udp(source),
                 };
                 match owner {
-                    Ok(Attribution::Known { pid }) => ProcessIdentity::from_pid(pid.into()),
-                    _ => ProcessIdentity::default(),
+                    Ok(Attribution::Known { pid }) => (
+                        ProcessIdentity::from_pid(pid.into()),
+                        service_target(pid, &services),
+                    ),
+                    _ => Default::default(),
                 }
             })
             .await
@@ -92,6 +139,31 @@ impl TunFlowRouter for TunPolicy {
                 identity.name(),
                 identity.image.as_deref(),
             );
+            // An explicit rejection always wins, including over a gaming exception.
+            if !matches!(plan.egress, Egress::Reject(_)) {
+                if let Some(target) = service {
+                    if target == "DIRECT" {
+                        return TunRouteAction::Outbound(DIRECT.into());
+                    }
+                    if let FlowPolicy::Live(live) = &self.policy
+                        && let Some(node) =
+                            live.resolve_target(&target, flow.network == Network::Udp)
+                    {
+                        return TunRouteAction::Outbound(node_tag(&node));
+                    }
+                    return TunRouteAction::Reject;
+                }
+                if gaming
+                    && identity.image.as_ref().is_some_and(|image| {
+                        self.apps.iter().any(|app| {
+                            app.to_str()
+                                .is_some_and(|path| path.eq_ignore_ascii_case(image))
+                        })
+                    })
+                {
+                    return TunRouteAction::Outbound(DIRECT.into());
+                }
+            }
         }
         match plan.egress {
             Egress::Direct => TunRouteAction::Outbound(DIRECT.into()),
@@ -128,7 +200,7 @@ pub(crate) async fn prepare(
 
 pub(super) async fn prepare_source(
     options: &TunPolicyConfig,
-    source: RoutingSource,
+    mut source: RoutingSource,
     core: &mut CoreConfig,
     protection: Option<Arc<dyn SocketProtector>>,
 ) -> io::Result<(Arc<LivePolicy>, Option<ProviderManager>)> {
@@ -171,13 +243,51 @@ pub(super) async fn prepare_source(
     if options.import_dns {
         core.dns = parsed.config.dns;
     }
-    let live = Arc::new(LivePolicy::from_nodes(
+    let mut live = LivePolicy::from_nodes(
         outbounds,
         options.selections.as_deref(),
         false,
         protection,
         source.udp_disabled_nodes(),
-    )?);
+    )?;
+    if options.import_dns {
+        live.filter = source.import_dns()?;
+        let dns = source.dns().unwrap();
+        let stage = |servers: &Value| -> io::Result<xray_config::DnsConfig> {
+            let invalid = || io::Error::other("invalid DNS resolver stage");
+            if servers
+                .as_array()
+                .is_none_or(|v| v.is_empty() || v.iter().any(|s| !s.is_string()))
+            {
+                return Err(invalid());
+            }
+            let raw = json!({"dns":{"servers":servers,"queryStrategy":if dns.get("ipv6")==Some(&Value::Bool(false)){"UseIPv4"}else{"UseIP"}},"outbounds":[{"protocol":"freedom"}]});
+            let parsed = xray_config::parse_xray_json(&raw.to_string()).map_err(|_| invalid())?;
+            if !parsed.diagnostics.is_empty() {
+                return Err(invalid());
+            }
+            Ok(parsed.config.dns)
+        };
+        for key in ["default-nameserver", "proxy-server-nameserver"] {
+            if let Some(servers) = dns.get(key) {
+                live.bootstrap.push(stage(servers)?);
+            }
+        }
+        if live.filter.policies.len() > 128 {
+            return Err(io::Error::other("too many DNS policies"));
+        }
+        for (_, addresses) in &live.filter.policies {
+            live.resolvers.push(stage(&json!(addresses))?);
+        }
+    }
+    if !live.bootstrap.is_empty() {
+        live.bootstrap_resolver = Some(xray_core_rs::Core::protected_bootstrap(
+            core,
+            live.protection.clone(),
+            &live.bootstrap,
+        ));
+    }
+    let live = Arc::new(live);
     let providers = match &options.provider_cache {
         Some(cache) => {
             Some(ProviderManager::prepare(source, live.clone(), &options.mrs, cache).await?)
@@ -213,6 +323,10 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
                 | "fake-ip-ttl"
                 | "nameserver"
                 | "nameserver-policy"
+                | "fake-ip-filter"
+                | "fake-ip-filter-mode"
+                | "default-nameserver"
+                | "proxy-server-nameserver"
         )
     }) {
         return Err(invalid());
@@ -241,33 +355,6 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
         None | Some("redir-host") => {}
         _ => return Err(invalid()),
     }
-    let mut servers = Vec::new();
-    if let Some(policy) = dns.get("nameserver-policy") {
-        for (domain, addresses) in policy.as_object().ok_or_else(invalid)? {
-            let (kind, domain) = domain
-                .strip_prefix("+.")
-                .map_or(("full", domain.as_str()), |name| ("domain", name));
-            if domain.is_empty()
-                || !domain
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
-            {
-                return Err(invalid());
-            }
-            let addresses = if let Some(addresses) = addresses.as_array() {
-                addresses.clone()
-            } else {
-                vec![addresses.clone()]
-            };
-            if addresses.is_empty() || addresses.iter().any(|value| !value.is_string()) {
-                return Err(invalid());
-            }
-            for address in addresses {
-                servers.push(json!({"address": address, "domains": [format!("{kind}:{domain}")], "skipFallback": true}));
-            }
-        }
-        config["disableFallbackIfMatch"] = json!(true);
-    }
     let default = dns
         .get("nameserver")
         .and_then(Value::as_array)
@@ -275,7 +362,29 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
     if default.is_empty() || default.iter().any(|value| !value.is_string()) {
         return Err(invalid());
     }
-    servers.extend(default.iter().cloned());
-    config["servers"] = json!(servers);
+    config["servers"] = json!(default);
     Ok(config)
+}
+
+// SCM reports shared hosts as SHARE_PROCESS. Never infer one service from a shared PID.
+fn service_target(pid: u32, services: &BTreeMap<String, String>) -> Option<String> {
+    use windows_service::{
+        service::{ServiceAccess, ServiceState, ServiceType},
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+    if services.is_empty() || pid == 0 {
+        return None;
+    }
+    let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    services.iter().find_map(|(name, target)| {
+        let status = scm
+            .open_service(name, ServiceAccess::QUERY_STATUS)
+            .ok()?
+            .query_status()
+            .ok()?;
+        (status.process_id == Some(pid)
+            && status.current_state == ServiceState::Running
+            && status.service_type.contains(ServiceType::OWN_PROCESS))
+        .then(|| target.clone())
+    })
 }

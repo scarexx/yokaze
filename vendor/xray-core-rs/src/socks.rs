@@ -704,16 +704,9 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
     };
-    let selected = match outbound_router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            dns_resolvers.destination.as_ref(),
-        )
-        .await
-    {
+    let selected = match crate::tun_route::select_listener(
+        &outbound_router, &route, &route_target, &mut dial_target, &dns_resolvers,
+    ).await {
         Ok(outbound) => outbound,
         Err(error) => {
             if let Some(source) = source.as_deref() {

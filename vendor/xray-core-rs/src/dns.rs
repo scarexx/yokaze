@@ -55,6 +55,7 @@ const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
 /// upstream or proxy server needed to open it.
 #[derive(Clone)]
 pub(crate) struct RuntimeDnsResolvers {
+    pub(crate) listener_policy: Option<Arc<dyn crate::TunFlowRouter>>,
     pub(crate) destination: Arc<dyn DnsResolver>,
     pub(crate) bootstrap: Arc<dyn DnsResolver>,
     pub(crate) outbound: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,

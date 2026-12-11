@@ -662,6 +662,33 @@ impl Core {
         )
     }
 
+    /// Chain protected bootstrap resolvers without consulting Windows DNS under Full TUN.
+    pub fn with_bootstrap_servers(
+        config: CoreConfig,
+        dialer: Arc<TransportDialer>,
+        stages: &[xray_config::DnsConfig],
+    ) -> Result<Self, CoreError> {
+        let resolver = Self::protected_bootstrap(&config, dialer.socket_protector_arc(), stages);
+        Self::with_managed_dns_dependencies(config, resolver, dialer, Default::default())
+    }
+
+    pub fn protected_bootstrap(
+        config: &CoreConfig,
+        protector: Option<Arc<dyn SocketProtector>>,
+        stages: &[xray_config::DnsConfig],
+    ) -> Arc<dyn DnsResolver> {
+        let mut resolver: Arc<dyn DnsResolver> = Arc::new(FailClosedDnsResolver);
+        for stage in stages {
+            let mut bootstrap = config.clone();
+            bootstrap.dns = stage.clone();
+            let rules = DnsRules::from_config(&mut bootstrap);
+            resolver = configured_dns_resolver_for_config_with_socket_protector(
+                &bootstrap, resolver, rules, protector.clone(),
+            );
+        }
+        resolver
+    }
+
     fn with_managed_dns_dependencies(
         mut config: CoreConfig,
         platform_dns_resolver: Arc<dyn DnsResolver>,
@@ -1084,6 +1111,10 @@ impl Core {
         self.outbound_router.routing_policy_snapshot()
     }
 
+    pub fn connection_page(&self, after: u64, limit: usize) -> ConnectionSnapshot {
+        self.connection_registry.page(after, limit)
+    }
+
     pub fn connection_snapshot(&self) -> ConnectionSnapshot {
         self.connection_registry.snapshot()
     }
@@ -1370,6 +1401,22 @@ impl Core {
         } else {
             Arc::clone(&self.dns_resolver)
         };
+        let destination: Arc<dyn DnsResolver> = match &self.tun_router {
+            Some(router) if !router.dns_upstreams().is_empty() => {
+                let resolvers = router.dns_upstreams().iter().map(|settings| {
+                    let mut policy = config.as_ref().clone();
+                    policy.dns = settings.clone();
+                    let rules = DnsRules::from_config(&mut policy);
+                    let resolver = configured_dns_resolver_from_config_with_transport(
+                        &policy, Arc::clone(&bootstrap), None, rules, query_transport.clone(),
+                        transport_dns_query_strategy(policy.dns.query_strategy),
+                    );
+                    destination_dns_cache_for_config(&policy, resolver, self.dns_rules.route_probe.as_ref())
+                }).collect();
+                Arc::new(PolicyDns { router: Arc::clone(router), default: destination, resolvers })
+            }
+            _ => destination,
+        };
         let outbound = Arc::new(
             dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
                 Arc::clone(&destination),
@@ -1380,6 +1427,7 @@ impl Core {
             ),
         );
         dns::RuntimeDnsResolvers {
+            listener_policy: self.tun_router.clone(),
             destination,
             bootstrap,
             outbound,
@@ -3198,5 +3246,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core.transport_dialer.socket_options(), Some(&own));
+    }
+}
+
+// Keep each server set's cache separate. Re-evaluate the live provider on every lookup.
+struct PolicyDns {
+    router: Arc<dyn TunFlowRouter>,
+    default: Arc<dyn DnsResolver>,
+    resolvers: Vec<Arc<dyn DnsResolver>>,
+}
+
+impl PolicyDns {
+    fn select(&self, domain: &str) -> &dyn DnsResolver {
+        self.router.dns_policy(domain).and_then(|i| self.resolvers.get(i))
+            .unwrap_or(&self.default).as_ref()
+    }
+}
+
+#[async_trait::async_trait]
+impl DnsResolver for PolicyDns {
+    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        self.select(domain).resolve(domain, port).await
+    }
+    async fn resolve_all(&self, domain: &str, port: u16) -> Result<xray_transport::DnsLookup, TransportError> {
+        self.select(domain).resolve_all(domain, port).await
+    }
+    async fn resolve_all_with_strategy(&self, domain: &str, port: u16, strategy: TransportDnsQueryStrategy)
+        -> Result<xray_transport::DnsLookup, TransportError> {
+        self.select(domain).resolve_all_with_strategy(domain, port, strategy).await
     }
 }

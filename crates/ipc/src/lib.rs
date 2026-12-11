@@ -92,10 +92,95 @@ pub enum Control {
     Profiles,
     UseProfile { profile: String },
     Diagnostics,
+    Connections { after: u64 },
+    CloseConnection { session: u64, id: u64 },
+    Groups { offset: usize },
+    SelectGroup { group: String, member: String },
+    RefreshSubscription,
+    Preferences { gaming: bool, auto_connect: bool },
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Metrics {
+    pub sent: u64,
+    pub received: u64,
+    pub opened: u64,
+    pub completed: u64,
+    pub connects: u64,
+    pub disconnects: u64,
+    pub switches: u64,
+    pub rule_revision: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Connection {
+    pub id: u64,
+    pub active: bool,
+    pub tcp: bool,
+    pub destination: String,
+    pub port: u16,
+    pub outbound: Option<String>,
+    pub started_unix_ms: u64,
+    pub sent: u64,
+    pub received: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub group: String,
+    pub kind: String,
+    pub member: String,
+    pub selected: bool,
+    pub resolved: Option<String>,
+    pub delay_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Connect,
+    Disconnect,
+    Switch,
+    Preferences,
+    UseProfile,
+    Refresh,
+    CloseConnection,
+    AutoConnect,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiagnosticEvent {
+    pub unix_seconds: u64,
+    pub operation: Operation,
+    pub success: bool,
+    pub network: NetworkState,
+    pub rollback_pending: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Details {
+    #[serde(default)]
+    pub events: Vec<DiagnosticEvent>,
+    pub session: u64,
+    pub backend: String,
+    pub full_tun: bool,
+    pub gaming: bool,
+    pub gaming_path: String,
+    pub auto_connect: bool,
+    pub persistent_settings: bool,
+    pub subscription: String,
+    pub last_refresh_unix: Option<u64>,
+    pub refresh_pending_reconnect: bool,
+    pub metrics: Metrics,
+    pub connections: Vec<Connection>,
+    pub members: Vec<GroupMember>,
+    pub more: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ControlStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Details>>,
     pub network: NetworkState,
     pub profile: String,
     pub profiles: Vec<String>,
@@ -111,8 +196,10 @@ pub struct ControlStatus {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtectionState {
+    Unknown,
     Inactive,
     Dynamic,
+    Persistent,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

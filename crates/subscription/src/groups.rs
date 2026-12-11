@@ -60,6 +60,13 @@ impl RoutingSource {
             .collect()
     }
 
+    pub fn import_dns(&mut self) -> io::Result<crate::dns::Filter> {
+        let filter =
+            crate::dns::Filter::compile(self.dns().ok_or_else(|| invalid("missing DNS profile"))?)?;
+        self.0.dns_providers = filter.providers().map(str::to_owned).collect();
+        Ok(filter)
+    }
+
     pub fn dns(&self) -> Option<&serde_json::Map<String, Value>> {
         self.0.dns.as_ref()
     }
@@ -112,6 +119,7 @@ impl RoutingSource {
             .iter()
             .filter_map(|line| crate::rules::shape(line).map(|(_, providers)| providers))
             .flatten()
+            .chain(self.0.dns_providers.iter().map(String::as_str))
             .collect();
         names
             .into_iter()
@@ -243,6 +251,21 @@ impl ProxyGroups {
         stack.remove(name);
         checked.insert(name);
         Ok(())
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = (&str, &str, &str, bool)> {
+        self.0.iter().flat_map(|(name, group)| {
+            let kind = match group.kind {
+                Kind::Select => "select",
+                Kind::Fallback => "fallback",
+                Kind::UrlTest => "url-test",
+            };
+            group
+                .members
+                .iter()
+                .enumerate()
+                .map(move |(i, member)| (name.as_str(), kind, member.as_str(), i == 0))
+        })
     }
 
     pub fn contains(&self, name: &str) -> bool {

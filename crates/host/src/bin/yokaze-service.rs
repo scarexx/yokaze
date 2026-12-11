@@ -228,6 +228,7 @@ fn runtime(workers: u32) -> io::Result<tokio::runtime::Runtime> {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder
             .worker_threads(workers as usize)
+            .thread_stack_size(8 * 1024 * 1024)
             .thread_name("yokaze-io");
         builder
     };
@@ -425,6 +426,12 @@ impl Controller {
             | Control::Select { .. }
             | Control::Profiles
             | Control::UseProfile { .. }
+            | Control::Connections { .. }
+            | Control::CloseConnection { .. }
+            | Control::Groups { .. }
+            | Control::SelectGroup { .. }
+            | Control::Preferences { .. }
+            | Control::RefreshSubscription
             | Control::Diagnostics => sid == self.sid,
         }
     }

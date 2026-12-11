@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub mod awg;
+pub mod dns;
 pub mod groups;
 pub mod rules;
 mod vless;
@@ -31,6 +32,8 @@ struct Document {
     #[serde(default)]
     rules: Vec<String>,
     dns: Option<Map<String, Value>>,
+    #[serde(skip)]
+    dns_providers: BTreeSet<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -103,6 +106,7 @@ pub fn preview(bytes: &[u8]) -> io::Result<Preview> {
         proxy_providers,
         rules,
         dns,
+        ..
     } = parse(bytes)?;
     let proxies = proxies.unwrap_or_default();
     if proxies.is_empty()
@@ -189,7 +193,11 @@ fn target_names<'a>(
         .map(|proxy| proxy.name.as_str())
         .chain(groups.iter().map(|group| group.name.as_str()))
     {
-        if name.trim().is_empty() || !names.insert(name) {
+        if name.trim().is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || !names.insert(name)
+        {
             return Err(invalid("empty, duplicate or reserved node/group name"));
         }
     }

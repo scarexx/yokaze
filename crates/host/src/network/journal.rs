@@ -36,10 +36,15 @@ const JOURNAL_LIMIT: usize = 64 * 1024;
 pub struct Configuration {
     pub journal: PathBuf,
     pub addresses: Vec<String>,
+    #[serde(default)]
     pub routes: Vec<String>,
+    #[serde(default)]
+    pub full_tun: bool,
     #[serde(default)]
     pub dns_ipv4: Vec<Ipv4Addr>,
 }
+
+const FULL_ROUTES: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
 impl Configuration {
     pub fn validate(&self) -> io::Result<()> {
@@ -47,11 +52,13 @@ impl Configuration {
     }
 
     pub(super) fn captures(&self, ip: IpAddr) -> bool {
-        self.addresses
-            .iter()
-            .chain(&self.routes)
-            .filter_map(|prefix| prefix.parse::<IpNet>().ok())
-            .any(|prefix| prefix.contains(&ip))
+        self.full_tun
+            || self
+                .addresses
+                .iter()
+                .chain(&self.routes)
+                .filter_map(|prefix| prefix.parse::<IpNet>().ok())
+                .any(|prefix| prefix.contains(&ip))
     }
 
     fn operations(&self) -> io::Result<Vec<Operation>> {
@@ -105,6 +112,36 @@ impl Configuration {
                 .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
         {
             return Err(io::Error::other("invalid Wintun IPv4 DNS servers"));
+        }
+        if self.full_tun {
+            // Generated split defaults leave Windows default rows intact. Require
+            // both source families and a DNS endpoint before any mutation.
+            if !self.routes.is_empty()
+                || self.dns_ipv4.is_empty()
+                || [true, false].into_iter().any(|v4| {
+                    !self
+                        .addresses
+                        .iter()
+                        .filter_map(|s| s.parse::<IpNet>().ok())
+                        .any(|n| {
+                            n.addr().is_ipv4() == v4
+                                && !n.addr().is_unspecified()
+                                && !n.addr().is_loopback()
+                                && !n.addr().is_multicast()
+                                && n.prefix_len() >= if v4 { 8 } else { 32 }
+                        })
+                })
+            {
+                return Err(io::Error::other(
+                    "full_tun requires dual-stack addresses, DNS and no explicit routes",
+                ));
+            }
+            operations.extend(FULL_ROUTES.map(|network| Operation {
+                kind: Kind::Route,
+                network: network.into(),
+                applied: false,
+                address_stamp: None,
+            }));
         }
         Ok(operations)
     }
@@ -687,10 +724,41 @@ mod tests {
     }
 
     #[test]
+    fn full_tun_owns_only_generated_split_defaults_and_restores_both_families() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut config = Configuration {
+            full_tun: true,
+            journal: folder.path().join("lease.json"),
+            addresses: vec!["198.18.11.2/30".into()],
+            routes: vec![],
+            dns_ipv4: vec!["198.18.11.1".parse().unwrap()],
+        };
+        assert!(config.validate().is_err());
+        config.addresses.push("fd32::2/126".into());
+        let model = Model::default();
+        let mut lease = RouteLease::new(&config, 17).unwrap();
+        lease.install_with(&config, &model, |_, _| Ok(())).unwrap();
+        for row in FULL_ROUTES {
+            assert!(model.rows.borrow().contains_key(row));
+        }
+        let state = super::super::read_json(&config.journal, 65536).unwrap();
+        validate_recovery(&config, &state, Some(17)).unwrap();
+        config.full_tun = false;
+        assert!(validate_recovery(&config, &state, Some(17)).is_err());
+        lease.restore_with(&model, |_, _| Ok(())).unwrap();
+        assert!(
+            model.rows.borrow().is_empty()
+                && model.dns.borrow().is_empty()
+                && !config.journal.exists()
+        );
+    }
+
+    #[test]
     fn combined_default_routes_are_rejected_before_any_write() {
         let folder = tempfile::tempdir().unwrap();
         for routes in [["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]] {
             let config = Configuration {
+                full_tun: false,
                 journal: folder.path().join("network.json"),
                 addresses: vec!["198.18.11.2/30".into()],
                 routes: routes.map(str::to_owned).to_vec(),
@@ -713,6 +781,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         for (address, route) in [("127.1.2.3/1", "128.0.0.0/1"), ("fd00::2/1", "::/1")] {
             let config = Configuration {
+                full_tun: false,
                 journal: folder.path().join("network.json"),
                 addresses: vec![address.into()],
                 routes: vec![route.into()],
@@ -727,6 +796,7 @@ mod tests {
     fn recovery_rejects_journal_entries_outside_the_original_lease() {
         let home = tempfile::tempdir().unwrap();
         let config = Configuration {
+            full_tun: false,
             journal: home.path().join("network.json"),
             addresses: vec!["198.18.11.2/30".into()],
             routes: vec!["192.0.2.0/24".into()],
@@ -763,6 +833,7 @@ mod tests {
                 ] {
                     let temp = tempfile::tempdir().unwrap();
                     let config = Configuration {
+                        full_tun: false,
                         journal: temp.path().join("network.json"),
                         addresses: vec!["198.18.11.2/30".into()],
                         routes: vec!["198.19.3.0/24".into()],

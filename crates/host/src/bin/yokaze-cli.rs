@@ -47,6 +47,43 @@ enum Action {
         profile: String,
     },
     Diagnostics,
+    /// Lease the current user's LAN proxy while the verified service remains connected.
+    SystemProxy {
+        journal: PathBuf,
+    },
+    RecoverProxy {
+        journal: PathBuf,
+    },
+    Service {
+        #[command(subcommand)]
+        command: Scm,
+    },
+    ExportDiagnostics {
+        file: PathBuf,
+    },
+    Connections {
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    CloseConnection {
+        session: u64,
+        id: u64,
+    },
+    Groups {
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    SelectGroup {
+        group: String,
+        member: String,
+    },
+    RefreshSubscription,
+    Preferences {
+        #[arg(long,action=clap::ArgAction::Set)]
+        gaming: bool,
+        #[arg(long,action=clap::ArgAction::Set)]
+        auto_connect: bool,
+    },
     /// Summarize an existing network journal without editing network settings.
     JournalStatus {
         file: PathBuf,
@@ -183,6 +220,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server_pid,
     } = Args::parse();
     match action {
+        Action::Service { command } => manage_service(command)?,
+        Action::RecoverProxy { journal } => vpn_host::system_proxy::recover(&journal)?,
         Action::Status => {
             let mut client = Client::connect(&pipe).await?;
             println!(
@@ -255,7 +294,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         network => {
+            let mut lease = None;
+            let mut export = None;
             let command = match network {
+                Action::SystemProxy { journal } => {
+                    lease = Some(journal);
+                    Control::Diagnostics
+                }
+                Action::ExportDiagnostics { file } => {
+                    export = Some(file);
+                    Control::Diagnostics
+                }
+                Action::Connections { after } => Control::Connections { after },
+                Action::CloseConnection { session, id } => Control::CloseConnection { session, id },
+                Action::Groups { offset } => Control::Groups { offset },
+                Action::SelectGroup { group, member } => Control::SelectGroup { group, member },
+                Action::RefreshSubscription => Control::RefreshSubscription,
+                Action::Preferences {
+                    gaming,
+                    auto_connect,
+                } => Control::Preferences {
+                    gaming,
+                    auto_connect,
+                },
                 Action::Connect { outbound } => Control::Connect { outbound },
                 Action::Disconnect => Control::Disconnect,
                 Action::Select { outbound } => Control::Select { outbound },
@@ -274,11 +335,190 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let mut client = Client::connect_verified(&pipe, pid).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&client.control(command).await?)?
-            );
+            let status = client.control(command).await?;
+            if let Some(journal) = lease {
+                let endpoint = status
+                    .proxy_address
+                    .filter(|_| status.network == vpn_ipc::NetworkState::Connected)
+                    .ok_or("connect a local System Proxy profile first")?;
+                let session = status.details.as_ref().ok_or("upgrade service")?.session;
+                vpn_host::system_proxy::activate(&journal, endpoint)?;
+                loop {
+                    tokio::select! {
+                        _=tokio::signal::ctrl_c()=>break,
+                        _=tokio::time::sleep(std::time::Duration::from_secs(2))=>{}
+                    }
+                    let Ok(mut monitor) = Client::connect_verified(&pipe, pid).await else {
+                        break;
+                    };
+                    let Ok(next) = monitor.control(Control::Diagnostics).await else {
+                        break;
+                    };
+                    if next.network != vpn_ipc::NetworkState::Connected
+                        || next.proxy_address != Some(endpoint)
+                        || !next.details.is_some_and(|d| d.session == session)
+                    {
+                        break;
+                    }
+                }
+                vpn_host::system_proxy::recover(&journal)?;
+            } else if let Some(path) = export {
+                let file = std::fs::File::create_new(path)?;
+                serde_json::to_writer_pretty(&file, &diagnostic_report(&status))?;
+                file.sync_all()?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
         }
     }
     Ok(())
+}
+
+fn diagnostic_report(status: &vpn_ipc::ControlStatus) -> serde_json::Value {
+    let data = status.details.as_deref();
+    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"network":status.network,
+        "protection":status.protection,"rollback_pending":status.rollback_pending,
+        "full_tun":data.map(|d|d.full_tun),"gaming":data.map(|d|d.gaming),
+        "last_refresh_unix":data.and_then(|d|d.last_refresh_unix),"events":data.map(|d|&d.events),"metrics":data.map(|d|&d.metrics)})
+}
+
+#[derive(Subcommand)]
+enum Scm {
+    Install {
+        config: PathBuf,
+        control_sid: String,
+        #[arg(long)]
+        auto: bool,
+    },
+    Start,
+    Stop,
+    Status,
+    Autostart {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    Uninstall,
+}
+
+fn manage_service(command: Scm) -> Result<(), Box<dyn std::error::Error>> {
+    use std::ptr::{null, null_mut};
+    use windows_service::service::{
+        ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
+    };
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+    };
+    let mut access = ServiceManagerAccess::CONNECT;
+    if matches!(command, Scm::Install { .. }) {
+        access |= ServiceManagerAccess::CREATE_SERVICE;
+    }
+    let scm = ServiceManager::local_computer(None::<&str>, access)?;
+    let rights = match command {
+        Scm::Install {
+            config,
+            control_sid,
+            auto,
+        } => {
+            if !config.is_absolute()
+                || !control_sid.strip_prefix("S-1-").is_some_and(|tail| {
+                    tail.split('-')
+                        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+                })
+                || control_sid.len() > 184
+            {
+                return Err("expected absolute local config and canonical control SID".into());
+            }
+            vpn_host::network::NetworkLifecycle::from_file(&config)?;
+            let executable_path = std::env::current_exe()?.with_file_name("yokaze-service.exe");
+            if !executable_path.is_file() {
+                return Err("service executable missing".into());
+            }
+            let info = ServiceInfo {
+                name: "Yokaze".into(),
+                display_name: "Yokaze".into(),
+                service_type: ServiceType::OWN_PROCESS,
+                start_type: if auto {
+                    ServiceStartType::AutoStart
+                } else {
+                    ServiceStartType::OnDemand
+                },
+                error_control: ServiceErrorControl::Normal,
+                executable_path,
+                launch_arguments: vec![
+                    "--network-config".into(),
+                    config.into_os_string(),
+                    "--control-sid".into(),
+                    control_sid.into(),
+                ],
+                dependencies: vec![],
+                account_name: None,
+                account_password: None,
+            };
+            scm.create_service(&info, ServiceAccess::QUERY_STATUS)?;
+            return Ok(());
+        }
+        Scm::Start => ServiceAccess::START,
+        Scm::Stop => ServiceAccess::STOP,
+        Scm::Status => ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+        Scm::Autostart { .. } => ServiceAccess::CHANGE_CONFIG,
+        Scm::Uninstall => ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
+    };
+    let service = scm.open_service("Yokaze", rights)?;
+    match command {
+        Scm::Start => service.start::<&str>(&[])?,
+        Scm::Stop => {
+            service.stop()?;
+        }
+        Scm::Status => println!(
+            "{}",
+            serde_json::json!({"state":format!("{:?}",service.query_status()?.current_state),"autostart":service.query_config()?.start_type==ServiceStartType::AutoStart})
+        ),
+        Scm::Autostart { enabled } => {
+            let mode = if enabled {
+                SERVICE_AUTO_START
+            } else {
+                SERVICE_DEMAND_START
+            };
+            // SAFETY: the SCM handle is borrowed, all unchanged pointer arguments are null.
+            if unsafe {
+                ChangeServiceConfigW(
+                    service.raw_handle().cast(),
+                    SERVICE_NO_CHANGE,
+                    mode,
+                    SERVICE_NO_CHANGE,
+                    null(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        Scm::Uninstall => {
+            if service.query_status()?.current_state != ServiceState::Stopped {
+                return Err("stop Yokaze before unregistering it".into());
+            }
+            service.delete()?;
+        }
+        Scm::Install { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn report_does_not_export_user_supplied_labels() {
+        let status: vpn_ipc::ControlStatus=serde_json::from_value(serde_json::json!({
+            "network":"connected","profile":"secret","profiles":["secret"],"outbound":"secret",
+            "rollback_pending":false,"uplink_index":null,"proxy_address":"127.0.0.1:8080","protection":"inactive"
+        })).unwrap();
+        let report = super::diagnostic_report(&status).to_string();
+        assert!(!report.contains("secret") && !report.contains("127.0.0.1"));
+    }
 }
