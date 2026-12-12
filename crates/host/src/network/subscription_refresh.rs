@@ -3,14 +3,29 @@ use std::{fs::OpenOptions, io, os::windows::fs::OpenOptionsExt, path::Path};
 use hyper::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use url::Url;
-use vpn_subscription::{Preview, groups::RoutingSource};
+use vpn_subscription::{Preview, groups::RoutingSource, secrets};
 use xray_config::CoreConfig;
 use xray_core_rs::Core;
 
-use super::{read_json, tun_policy};
+use super::tun_policy;
 use crate::{http, providers::write_atomic};
 
 const MAX_YAML: usize = 1024 * 1024;
+
+/// Flatten external node lists before validating or publishing the new profile.
+/// A provider never receives the subscription credentials or device headers.
+pub async fn normalize_profile(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut import = vpn_subscription::import::Import::parse(bytes)?;
+    for (name, address) in import.requests() {
+        let url = http::parse_url(&address)?;
+        if url.scheme() != "https" {
+            return Err(io::Error::other("proxy providers require HTTPS"));
+        }
+        let payload = download(&url, None, None).await?;
+        import.supply(&name, &payload)?;
+    }
+    import.finish()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +55,9 @@ pub(super) async fn refresh(
             "subscription source and destination must differ",
         ));
     }
-    let source: Source = read_json(&source_path, 8192)?;
+    let (source_data, scope) = secrets::read(&source_path, 8192)?;
+    let source: Source = serde_json::from_slice(&source_data)
+        .map_err(|_| io::Error::other("invalid subscription source"))?;
     let url = http::parse_url(&source.url)?;
     if url.scheme() != "https" {
         return Err(io::Error::other("subscription downloads require HTTPS"));
@@ -64,13 +81,15 @@ pub(super) async fn refresh(
         .open(lock_path)
         .map_err(|_| io::Error::other("subscription refresh lock unavailable"))?;
     let bytes = download(&url, source.user_agent.as_deref(), source.hwid.as_deref()).await?;
-    validate_and_publish(options, core, &bytes).await
+    let bytes = normalize_profile(&bytes).await?;
+    validate_and_publish(options, core, &bytes, scope).await
 }
 
 async fn validate_and_publish(
     options: &tun_policy::TunPolicyConfig,
     mut core: CoreConfig,
     bytes: &[u8],
+    scope: Option<bool>,
 ) -> io::Result<Preview> {
     let preview = vpn_subscription::preview(bytes)?;
     let candidate = RoutingSource::from_bytes(bytes)?;
@@ -78,8 +97,34 @@ async fn validate_and_publish(
     tun_policy::prepare_source(options, candidate, &mut core, None).await?;
     Core::new(core)
         .map_err(|_| io::Error::other("could not initialize the candidate Rust profile"))?;
-    write_atomic(&options.profile, bytes)?;
+    publish(&options.profile, bytes, scope)?;
     Ok(preview)
+}
+
+fn publish(profile: &Path, bytes: &[u8], scope: Option<bool>) -> io::Result<()> {
+    // Keep an encrypted destination protected even when the legacy source is plain.
+    // Encrypt before creating the temporary file used for atomic replacement.
+    let previous = match secrets::read(profile, MAX_YAML) {
+        Ok((_, previous)) => previous,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if scope.is_some() && previous.is_some() && scope != previous {
+        return Err(io::Error::other("conflicting DPAPI scopes"));
+    }
+    if let Some(machine) = scope.or(previous) {
+        write_atomic(profile, &secrets::protect(bytes, machine)?)
+    } else {
+        write_atomic(profile, bytes)
+    }
+}
+
+pub async fn standalone_vless(address: &str) -> io::Result<Vec<u8>> {
+    let url = http::parse_url(address.trim())?;
+    if url.scheme() != "https" || url.as_str().len() > 8192 {
+        return Err(io::Error::other("subscription downloads require HTTPS"));
+    }
+    vpn_subscription::import::vless_only(&download(&url, None, None).await?)
 }
 
 async fn download(
@@ -101,9 +146,22 @@ async fn download(
         .await
         .map_err(|_| io::Error::other("subscription download failed"))?;
     if response.status != StatusCode::OK {
-        return Err(io::Error::other(
-            "subscription endpoint did not return HTTP 200",
-        ));
+        return Err(io::Error::other(format!(
+            "subscription HTTP {}",
+            response.status.as_u16()
+        )));
+    }
+    if response.body.is_empty() {
+        return Err(io::Error::other("empty subscription"));
+    }
+    if response
+        .body
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+        == Some(b'<')
+    {
+        return Err(io::Error::other("subscription returned markup"));
     }
     Ok(response.body)
 }
@@ -155,7 +213,13 @@ mod tests {
 
         let (url, request) =
             serve("HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n").await;
-        assert!(download(&url, Some("fixture-client"), None).await.is_err());
+        assert_eq!(
+            download(&url, Some("fixture-client"), None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "subscription HTTP 302"
+        );
         let request = request.await.unwrap();
         assert!(request.contains("user-agent: fixture-client\r\n"));
         assert!(!request.contains("x-hwid"));
@@ -175,18 +239,40 @@ mod tests {
         .unwrap()
         .config;
         let prior = b"rules: ['MATCH,DIRECT']\n";
-        validate_and_publish(&options, core.clone(), prior)
+        validate_and_publish(&options, core.clone(), prior, None)
             .await
             .unwrap();
         assert!(
             validate_and_publish(
                 &options,
                 core,
-                b"rules: ['DOMAIN,example.test,REJECT', 'UNHANDLED,example.test,DIRECT']\n"
+                b"rules: ['DOMAIN,example.test,REJECT', 'UNHANDLED,example.test,DIRECT']\n",
+                None
             )
             .await
             .is_err()
         );
         assert_eq!(std::fs::read(&options.profile).unwrap(), prior);
+    }
+
+    #[test]
+    fn refresh_preserves_dpapi_context_and_rejects_scope_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("profile.yaml");
+        let prior = b"rules: ['MATCH,DIRECT']\n";
+        let next = b"rules: ['MATCH,REJECT']\n";
+        for machine in [false, true] {
+            publish(&file, prior, Some(machine)).unwrap();
+            vpn_subscription::preview_file(&file).unwrap();
+            assert_ne!(std::fs::read(&file).unwrap(), prior);
+            assert!(secrets::read(&file, prior.len() - 1).is_err());
+            publish(&file, next, None).unwrap();
+            assert!(publish(&file, prior, Some(!machine)).is_err());
+            assert_eq!(
+                secrets::read(&file, MAX_YAML).unwrap(),
+                (next.to_vec(), Some(machine))
+            );
+            std::fs::remove_file(&file).unwrap();
+        }
     }
 }

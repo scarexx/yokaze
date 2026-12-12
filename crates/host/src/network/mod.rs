@@ -20,11 +20,13 @@ use xray_config::{CoreConfig, InboundProtocol};
 use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 
 mod awg;
+pub use awg::awg_routes;
 mod control;
 mod filters;
 pub mod journal;
 pub mod owners;
 mod subscription_refresh;
+pub use subscription_refresh::{normalize_profile, standalone_vless};
 mod tun_policy;
 mod uplink;
 mod wintun;
@@ -109,6 +111,7 @@ pub struct NetworkLifecycle {
     selected: Option<String>,
     selected_profile: String,
     session: u64,
+    connected_since: Option<std::time::Instant>,
     gaming: Arc<std::sync::atomic::AtomicBool>,
     auto_connect: bool,
     refresh: JoinSet<bool>,
@@ -223,6 +226,11 @@ impl NetworkLifecycle {
             }
             if let Some(routes) = routes {
                 routes.validate()?;
+                if routes.full_ipv4 && config.awg_profile.is_none() {
+                    return Err(io::Error::other(
+                        "IPv4-only default routing requires standalone AWG",
+                    ));
+                }
                 if uplink_index.is_none() {
                     return Err(io::Error::other(
                         "routing traffic into Wintun requires an explicit physical uplink",
@@ -282,6 +290,7 @@ impl NetworkLifecycle {
             auto_connect: settings.auto_connect,
             gaming: Arc::new(settings.gaming.into()),
             session: 0,
+            connected_since: None,
             config,
             profile,
             awg: None,
@@ -326,7 +335,7 @@ impl NetworkLifecycle {
         };
         Ok(WintunPreflight {
             dll_verified: true,
-            scoped_routes: routes.as_ref().is_some_and(|r| !r.full_tun),
+            scoped_routes: routes.as_ref().is_some_and(|r| !r.full_tun && !r.full_ipv4),
             full_tun: routes.as_ref().is_some_and(|r| r.full_tun),
             physical_binding_configured: uplink_index.is_some(),
             approved_uplink_up,
@@ -424,6 +433,7 @@ impl NetworkLifecycle {
         } else {
             None
         };
+        let mut awg_mtu = None;
         let (live, providers, endpoint) = if let Some(path) = &self.config.awg_profile {
             if candidate.is_some() {
                 return Err(io::Error::other("standalone AWG has no selector"));
@@ -445,6 +455,7 @@ impl NetworkLifecycle {
             )
             .await
             .map_err(|_| io::Error::other("AWG handshake deadline"))??;
+            awg_mtu = Some(peer.mtu);
             self.awg = Some(peer.traffic.clone());
             (None, None, wintun::Endpoint::Awg(Box::new(peer)))
         } else {
@@ -537,6 +548,9 @@ impl NetworkLifecycle {
                         let lease = self
                             .routes
                             .insert(journal::RouteLease::new(config, adapter.luid())?);
+                        if let Some(mtu) = awg_mtu {
+                            lease.install_mtu(config, mtu)?;
+                        }
                         lease.install(config)?;
                     }
                 }
@@ -565,6 +579,7 @@ impl NetworkLifecycle {
         self.live = live;
         self.selected = candidate.map(str::to_owned);
         self.session = rand::random();
+        self.connected_since = Some(std::time::Instant::now());
         self.refresh_pending = false;
         self.counts.connects += 1;
         Ok(())
@@ -649,6 +664,7 @@ impl NetworkLifecycle {
             }
             self.persistent_guard = None;
         }
+        self.connected_since = None;
         self.maintenance.shutdown().await;
         self.live = None;
         let bridge_result = if let Some(bridge) = self.bridge.take() {

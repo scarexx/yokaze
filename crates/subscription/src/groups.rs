@@ -74,6 +74,10 @@ impl RoutingSource {
         Self::from_bytes(&read_file(path)?)
     }
 
+    pub fn rule_lines(&self) -> &[String] {
+        &self.0.rules
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         Ok(Self(parse(bytes)?))
     }

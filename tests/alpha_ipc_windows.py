@@ -19,7 +19,7 @@ def exact(conn, n):
     return data
 
 
-def main(binaries):
+def main(binaries, capture=None):
     sid = next(csv.reader([subprocess.check_output(
         ["whoami.exe", "/user", "/fo", "csv", "/nh"], text=True
     )]))[1]
@@ -35,7 +35,7 @@ def main(binaries):
             path.write_text(json.dumps(value), encoding="utf-8")
             return str(path)
 
-        secret = "private-" + uuid4().hex
+        secret = "Loopback" if capture else "private-" + uuid4().hex
         node_id = uuid4()
         profile = save("profile.yaml", {
             "proxies": [{"name": secret, "type": "vless", "server": "127.0.0.1",
@@ -64,11 +64,14 @@ def main(binaries):
                          str(service.pid), *args], timeout=10)
                     return json.loads(raw) if raw else None
 
-                assert control("diagnostics")["network"] == "disconnected"
+                before = control("diagnostics")
+                assert before["network"] == "disconnected"
+                assert "connected_seconds" not in before["details"]
                 prefs = control("preferences", "--gaming", "true", "--auto-connect", "false")
                 assert prefs["details"]["gaming"] and json.loads((folder / "settings.json").read_text())["gaming"]
                 connected = control("connect")
                 assert connected["network"] == "connected" and connected["protection"] == "inactive"
+                assert connected["details"]["connected_seconds"] >= 0
                 assert control("groups")["details"]["members"][0]["resolved"] == secret
                 port = int(connected["proxy_address"].split(":")[-1])
                 with socket.create_connection(("127.0.0.1", port), timeout=4) as client:
@@ -90,6 +93,23 @@ def main(binaries):
                         flow, = page["connections"]
                         assert flow["destination"] == "fixture.invalid" and flow["active"]
                         assert flow["sent"] >= 5 and flow["received"] >= 8
+                        if capture:
+                            from smoke_windows import screenshot
+                            import os
+                            capture.mkdir(exist_ok=True, parents=True)
+                            previous = os.environ.get("LOCALAPPDATA")
+                            os.environ["LOCALAPPDATA"] = root
+                            try:
+                                for n in [1, 2, 5, 7]:
+                                    screenshot(binaries / "yokaze.exe", [
+                                        "--pipe", pipe, "--observe-pid", str(service.pid),
+                                        "--lang", "en", "--page", str(n)
+                                    ], capture / f"loopback-{n}.png")
+                            finally:
+                                if previous:
+                                    os.environ["LOCALAPPDATA"] = previous
+                                else:
+                                    del os.environ["LOCALAPPDATA"]
                         report = folder / "export.json"
                         control("export-diagnostics", report)
                         exported = report.read_text()
@@ -102,11 +122,15 @@ def main(binaries):
                             time.sleep(.05)
                         else:
                             raise AssertionError("connection not closed")
-                assert control("disconnect")["network"] == "disconnected"
+                time.sleep(1.05)
+                assert control("diagnostics")["details"]["connected_seconds"] >= 1
+                after = control("disconnect")
+                assert after["network"] == "disconnected"
+                assert "connected_seconds" not in after["details"]
             finally:
                 service.terminate()
     print("PASS loopback HTTP CONNECT, Remnawave, VLESS, IPC, preferences, accounting, export, close")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1] if len(sys.argv) > 1 else "target/release").resolve())
+    main(Path(sys.argv[1] if len(sys.argv) > 1 else "target/release").resolve(), Path(sys.argv[2]) if len(sys.argv)>2 else None)

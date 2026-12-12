@@ -155,6 +155,10 @@ fn restore(api: &impl Proxy, path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+pub fn matches_endpoint(endpoint: SocketAddr) -> io::Result<bool> {
+    Ok(WinInet.get()? == desired(endpoint)?)
+}
+
 pub fn activate(journal: &Path, endpoint: SocketAddr) -> io::Result<()> {
     apply(&WinInet, journal, endpoint)
 }

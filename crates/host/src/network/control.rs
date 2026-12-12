@@ -166,6 +166,7 @@ impl NetworkLifecycle {
         Box::new(Details {
             events: self.events.iter().cloned().collect(),
             session: self.session,
+            connected_seconds: self.connected_since.map(|start| start.elapsed().as_secs()),
             backend: if self.config.awg_profile.is_some() {
                 "awg"
             } else if self.uses_wintun() {
@@ -176,6 +177,13 @@ impl NetworkLifecycle {
             .into(),
             full_tun: matches!(&self.config.backend,Backend::Wintun{routes:Some(lease),..} if lease.full_tun),
             gaming: self.gaming.load(Ordering::Acquire),
+            supports_gaming: !self.uses_wintun()
+                || self
+                    .config
+                    .remnawave
+                    .as_ref()
+                    .is_some_and(|p| !p.gaming_apps.is_empty()),
+            has_selector: self.config.selector.is_some(),
             gaming_path: if self.uses_wintun() {
                 "direct_inside_tun"
             } else {

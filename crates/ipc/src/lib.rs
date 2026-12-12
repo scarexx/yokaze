@@ -162,10 +162,17 @@ pub struct Details {
     #[serde(default)]
     pub events: Vec<DiagnosticEvent>,
     pub session: u64,
+    /// Elapsed time in the confirmed session, including time with the GUI closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_seconds: Option<u64>,
     pub backend: String,
     pub full_tun: bool,
     pub gaming: bool,
     pub gaming_path: String,
+    #[serde(default)]
+    pub supports_gaming: bool,
+    #[serde(default)]
+    pub has_selector: bool,
     pub auto_connect: bool,
     pub persistent_settings: bool,
     pub subscription: String,

@@ -215,8 +215,10 @@ fn build_preview(
     }
     let mut signature_fields = 0;
     for name in ["i1", "i2", "i3", "i4", "i5"] {
-        signature_fields +=
-            usize::from(options.remove(name).is_some_and(|value| !value.is_empty()));
+        if let Some(value) = options.remove(name).filter(|s| !s.is_empty()) {
+            signature(&value)?;
+            signature_fields += 1;
+        }
     }
     if !options.is_empty() {
         return Err(invalid("unsupported AWG option"));
@@ -300,6 +302,83 @@ fn sections(data: &[u8]) -> io::Result<(Fields, Fields)> {
     Ok((interface, peer))
 }
 
+// I1-I5 describe independent pre-handshake packets. Input to the
+// optional data tags is empty, as in amneziawg-go/device/send.go.
+pub enum Field {
+    Literal(Vec<u8>),
+    Timestamp,
+    Bytes(usize),
+    Letters(usize),
+    Digits(usize),
+}
+
+fn signature(spec: &str) -> io::Result<Vec<Field>> {
+    let bad = || invalid("invalid or oversized AWG signature");
+    let mut fields = Vec::new();
+    let mut total = 0usize;
+    let mut input = spec.trim();
+    while !input.is_empty() {
+        let (tag, rest) = input
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+            .ok_or_else(bad)?;
+        input = rest.trim_start();
+        let mut parts = tag.split_ascii_whitespace();
+        let name = parts.next().ok_or_else(bad)?;
+        let arg = parts.next();
+        if parts.next().is_some() {
+            return Err(bad());
+        }
+        let field = match (name, arg) {
+            ("t", None) => Field::Timestamp,
+            ("d" | "ds", None) => continue,
+            ("b", Some(value)) => {
+                let hex = value.strip_prefix("0x").unwrap_or(value);
+                if hex.is_empty()
+                    || hex.len() > 4096
+                    || !hex.len().is_multiple_of(2)
+                    || !hex.is_ascii()
+                {
+                    return Err(bad());
+                }
+                Field::Literal(
+                    (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| bad()))
+                        .collect::<io::Result<_>>()?,
+                )
+            }
+            (op, Some(value)) => {
+                let n = value.parse::<u16>().map_err(|_| bad())? as usize;
+                if n > 2048 {
+                    return Err(bad());
+                }
+                match op {
+                    "r" => Field::Bytes(n),
+                    "rc" => Field::Letters(n),
+                    "rd" => Field::Digits(n),
+                    "dz" => Field::Literal(vec![0; n]),
+                    _ => return Err(bad()),
+                }
+            }
+            _ => return Err(bad()),
+        };
+        total += match &field {
+            Field::Timestamp => 4,
+            Field::Literal(b) => b.len(),
+            Field::Bytes(n) | Field::Letters(n) | Field::Digits(n) => *n,
+        };
+        if total > 2048 || fields.len() >= 256 {
+            return Err(bad());
+        }
+        fields.push(field);
+    }
+    if total == 0 {
+        return Err(bad());
+    }
+    Ok(fields)
+}
+
 // Deliberately neither Debug nor Serialize.
 pub struct Standalone {
     pub private: [u8; 32],
@@ -315,20 +394,29 @@ pub struct Standalone {
     pub padding: [u16; 4],
     pub junk: [u16; 3],
     pub dns: Vec<IpAddr>,
+    pub signatures: Vec<Vec<Field>>,
 }
 
 pub fn load(path: &Path) -> io::Result<Standalone> {
-    let bytes = read_file(path)?;
+    from_bytes(&read_file(path)?)
+}
+
+/// Accepts native single-peer .conf and Mihomo regardless of storage suffix.
+pub fn from_bytes(bytes: &[u8]) -> io::Result<Standalone> {
     let bad = || invalid("invalid or unsupported single-peer AWG setting");
-    let (mut local, mut remote) = if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
+    let (mut local, mut remote) = if std::str::from_utf8(bytes)
+        .map_err(|_| bad())?
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with(['#', ';']))
+        == Some("[Interface]")
     {
-        native(&bytes)?;
-        sections(&bytes)?
+        native(bytes)?;
+        sections(bytes)?
     } else {
-        mihomo(&bytes)?;
-        let fields = parse(&bytes)?
+        mihomo(bytes)?;
+        let fields = parse(bytes)?
             .proxies
             .into_iter()
             .flatten()
@@ -476,6 +564,11 @@ pub fn load(path: &Path) -> io::Result<Standalone> {
         let (a, b) = v.split_once('-').unwrap_or((&v, &v));
         *h = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
     }
+    let signatures = (1..=5)
+        .filter_map(|n| local.remove(&format!("i{n}")))
+        .filter(|s| !s.is_empty())
+        .map(|s| signature(&s))
+        .collect::<io::Result<_>>()?;
     if local.values().any(|s| !s.is_empty()) {
         return Err(invalid("unsupported AWG signature fields"));
     }
@@ -492,12 +585,37 @@ pub fn load(path: &Path) -> io::Result<Standalone> {
         headers,
         padding,
         junk,
+        signatures,
         dns,
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signatures_are_bounded_and_parsed_in_slot_order() {
+        let key = STANDARD.encode([1; 32]);
+        let raw = format!(
+            "[Interface]\nAddress=192.0.2.1\nPrivateKey={key}\nI5=<t>\nI2=<r 32>\nI1=<b 0x0102><rd 4><rc 4>\nI4=<dz 2>\nI3=<r 1>\n[Peer]\nPublicKey={key}\nEndpoint=fixture.test:51820\nAllowedIPs=0.0.0.0/0"
+        );
+        let p = from_bytes(raw.as_bytes()).unwrap();
+        assert_eq!(p.signatures.len(), 5);
+        assert!(
+            matches!(p.signatures[0].as_slice(),[Field::Literal(v),Field::Digits(4),Field::Letters(4)] if v==&[1,2])
+        );
+        assert!(matches!(p.signatures[4].as_slice(), [Field::Timestamp]));
+        for invalid in [
+            "<r 2048><t>",
+            "<rd -1>",
+            "<b 0x00ffX>",
+            "<unknown>",
+            "<r 2",
+            "<dz 65535>",
+        ] {
+            assert!(signature(invalid).is_err());
+        }
+    }
 
     #[test]
     fn validates_native_and_mihomo_without_returning_peer_details() {

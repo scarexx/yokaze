@@ -354,7 +354,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Ok(next) = monitor.control(Control::Diagnostics).await else {
                         break;
                     };
-                    if next.network != vpn_ipc::NetworkState::Connected
+                    if !journal.exists()
+                        || !vpn_host::system_proxy::matches_endpoint(endpoint).unwrap_or(false)
+                        || next.network != vpn_ipc::NetworkState::Connected
                         || next.proxy_address != Some(endpoint)
                         || !next.details.is_some_and(|d| d.session == session)
                     {

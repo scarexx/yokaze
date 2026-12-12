@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, Read},
+    io,
     path::Path,
 };
 
@@ -11,7 +10,9 @@ use serde_json::{Map, Value};
 pub mod awg;
 pub mod dns;
 pub mod groups;
+pub mod import;
 pub mod rules;
+pub mod secrets;
 mod vless;
 
 pub use vless::{browser_vless_candidates, vless_tcp_outbound_file};
@@ -81,11 +82,7 @@ pub fn preview_file(path: &Path) -> io::Result<Preview> {
 }
 
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_PROFILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+    secrets::read(path, MAX_PROFILE_BYTES).map(|(bytes, _)| bytes)
 }
 
 fn parse(bytes: &[u8]) -> io::Result<Document> {

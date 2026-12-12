@@ -6,7 +6,13 @@ Windows 11 x64 workspace for a native GPUI VPN client. The service supports SCM,
 
 [Windows setup, constraints and recovery](docs/PHASE5_ALPHA.md) · [IPC v2](docs/IPC.md) · [Roadmap](docs/ROADMAP.md)
 
-The CLI and service now expose active connections, payload counters, protected group changes, profile preferences, scheduled HTTPS refresh, redacted diagnostic events and SCM controls. Both loopback HTTP and TUN can run the Remnawave policy. Dual-stack split defaults, the per-user Windows proxy lease, app-scoped persistent WFP blocking and standalone AmneziaWG are experimental. A real Windows cutover and acceptance of the private panel profile remain unverified. The GPUI window is still status-only.
+The CLI and service now expose active connections, payload counters, protected group changes, profile preferences, scheduled HTTPS refresh, redacted diagnostic events and SCM controls. Both loopback HTTP and TUN can run the Remnawave policy. Dual-stack split defaults, the per-user Windows proxy lease, app-scoped persistent WFP blocking and standalone AmneziaWG are experimental. A real Windows cutover and acceptance of the private panel profile remain unverified. The [GPUI client](docs/DESIGN.md) imports local profiles and subscriptions, edits an installation draft and controls the verified Windows service. Service state, network state, WFP protection and Windows proxy confirmation are displayed separately.
+
+## Native Windows test build
+
+Place the official Wintun 0.14.1 AMD64 DLL and its license in `target/release` as `wintun.dll` and `WINTUN-LICENSE.txt`. Run `py -3 tests/build_windows_bundle.py` from the workspace. It checks Wintun without creating an adapter, binds the GUI installer to the compiled service SHA-256 and produces `target/release/yokaze-windows-x64.zip`. A standalone Cargo build without `YOKAZE_SERVICE_SHA256` cannot install the service.
+
+Extract the whole archive and open `yokaze.exe`. Select a mode and add a profile. Choose the server group, then review the installation settings. Installation and service administration require Windows elevation. Keep network-changing tests on an isolated Windows host. For UI checks, `py -3 tests/phase6_ui.py target/screens target/release` uses temporary preferences and a separate observer pipe.
 
 ## Earlier development evidence
 

@@ -14,9 +14,10 @@ use windows_sys::{
                 ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
                 DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER,
                 DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry, FreeInterfaceDnsSettings,
-                GetInterfaceDnsSettings, GetIpForwardEntry2, GetUnicastIpAddressEntry,
-                InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-                MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
+                GetInterfaceDnsSettings, GetIpForwardEntry2, GetIpInterfaceEntry,
+                GetUnicastIpAddressEntry, InitializeIpForwardEntry,
+                InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+                MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
@@ -41,18 +42,35 @@ pub struct Configuration {
     #[serde(default)]
     pub full_tun: bool,
     #[serde(default)]
+    pub full_ipv4: bool,
+    #[serde(default)]
     pub dns_ipv4: Vec<Ipv4Addr>,
 }
 
 const FULL_ROUTES: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 
+impl MtuChange {
+    fn valid(&self) -> bool {
+        let min = if self.ipv4 { 576 } else { 1280 };
+        (min..=65535).contains(&self.previous)
+            && (min..=9000).contains(&self.requested)
+            && self.previous != self.requested
+    }
+}
 impl Configuration {
+    fn has_family(&self, ipv4: bool) -> bool {
+        self.addresses
+            .iter()
+            .filter_map(|s| s.parse::<IpNet>().ok())
+            .any(|n| n.addr().is_ipv4() == ipv4)
+    }
     pub fn validate(&self) -> io::Result<()> {
         self.operations().map(drop)
     }
 
     pub(super) fn captures(&self, ip: IpAddr) -> bool {
         self.full_tun
+            || (self.full_ipv4 && ip.is_ipv4())
             || self
                 .addresses
                 .iter()
@@ -113,35 +131,44 @@ impl Configuration {
         {
             return Err(io::Error::other("invalid Wintun IPv4 DNS servers"));
         }
-        if self.full_tun {
+        if self.full_tun || self.full_ipv4 {
             // Generated split defaults leave Windows default rows intact. Require
             // both source families and a DNS endpoint before any mutation.
-            if !self.routes.is_empty()
+            if (self.full_ipv4 && (self.full_tun || prefixes.iter().any(|p| p.addr().is_ipv6())))
+                || !self.routes.is_empty()
                 || self.dns_ipv4.is_empty()
-                || [true, false].into_iter().any(|v4| {
-                    !self
-                        .addresses
-                        .iter()
-                        .filter_map(|s| s.parse::<IpNet>().ok())
-                        .any(|n| {
-                            n.addr().is_ipv4() == v4
-                                && !n.addr().is_unspecified()
-                                && !n.addr().is_loopback()
-                                && !n.addr().is_multicast()
-                                && n.prefix_len() >= if v4 { 8 } else { 32 }
-                        })
-                })
+                || [true, false]
+                    .into_iter()
+                    .filter(|v4| *v4 || self.full_tun)
+                    .any(|v4| {
+                        !self
+                            .addresses
+                            .iter()
+                            .filter_map(|s| s.parse::<IpNet>().ok())
+                            .any(|n| {
+                                n.addr().is_ipv4() == v4
+                                    && !n.addr().is_unspecified()
+                                    && !n.addr().is_loopback()
+                                    && !n.addr().is_multicast()
+                                    && n.prefix_len() >= if v4 { 8 } else { 32 }
+                            })
+                    })
             {
                 return Err(io::Error::other(
-                    "full_tun requires dual-stack addresses, DNS and no explicit routes",
+                    "full routing requires matching address families, DNS and no explicit routes",
                 ));
             }
-            operations.extend(FULL_ROUTES.map(|network| Operation {
-                kind: Kind::Route,
-                network: network.into(),
-                applied: false,
-                address_stamp: None,
-            }));
+            operations.extend(
+                FULL_ROUTES
+                    .into_iter()
+                    .take(if self.full_tun { 4 } else { 2 })
+                    .map(|network| Operation {
+                        kind: Kind::Route,
+                        network: network.into(),
+                        applied: false,
+                        address_stamp: None,
+                    }),
+            );
         }
         Ok(operations)
     }
@@ -170,6 +197,16 @@ struct State {
     changes: Vec<Operation>,
     #[serde(default)]
     dns: Option<DnsChange>,
+    #[serde(default)]
+    mtu: Vec<MtuChange>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MtuChange {
+    ipv4: bool,
+    previous: u32,
+    requested: u32,
+    applied: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,6 +227,7 @@ pub struct JournalStatus {
     confirmed_rows: usize,
     uncertain_rows: usize,
     dns_confirmed: Option<bool>,
+    mtu_changes: usize,
 }
 
 pub fn inspect(path: &std::path::Path) -> io::Result<JournalStatus> {
@@ -200,6 +238,7 @@ pub fn inspect(path: &std::path::Path) -> io::Result<JournalStatus> {
         adapter_luid: state.luid,
         confirmed_rows,
         uncertain_rows: state.changes.len() - confirmed_rows,
+        mtu_changes: state.mtu.len(),
         dns_confirmed: state.dns.map(|dns| dns.applied),
     })
 }
@@ -209,6 +248,7 @@ enum Resource {
     Address,
     Route,
     Dns,
+    Mtu,
 }
 
 impl From<Kind> for Resource {
@@ -229,6 +269,8 @@ enum Stage {
 }
 
 trait NetworkRows {
+    fn mtu(&self, ipv4: bool) -> io::Result<u32>;
+    fn replace_mtu(&self, ipv4: bool, expected: u32, requested: u32) -> io::Result<()>;
     fn exists(&self, op: &Operation) -> io::Result<bool>;
     fn create(&self, op: &Operation) -> io::Result<Option<i64>>;
     fn remove(&self, op: &Operation) -> io::Result<()>;
@@ -238,7 +280,38 @@ trait NetworkRows {
 
 struct WindowsRows(u64);
 
+impl WindowsRows {
+    fn interface(&self, ipv4: bool) -> io::Result<MIB_IPINTERFACE_ROW> {
+        let mut row = MIB_IPINTERFACE_ROW {
+            Family: if ipv4 { AF_INET } else { AF_INET6 },
+            InterfaceLuid: NET_LUID_LH { Value: self.0 },
+            ..Default::default()
+        };
+        // Query by the already verified Wintun LUID, never by a recycled index.
+        result(unsafe { GetIpInterfaceEntry(&mut row) })?;
+        Ok(row)
+    }
+}
 impl NetworkRows for WindowsRows {
+    fn mtu(&self, ipv4: bool) -> io::Result<u32> {
+        Ok(self.interface(ipv4)?.NlMtu)
+    }
+    fn replace_mtu(&self, ipv4: bool, expected: u32, requested: u32) -> io::Result<()> {
+        let mut row = self.interface(ipv4)?;
+        if row.NlMtu != expected {
+            return Err(io::Error::other("Wintun MTU changed externally"));
+        }
+        // SetIpInterfaceEntry requires SitePrefixLength=0 for IPv4.
+        if ipv4 {
+            row.SitePrefixLength = 0;
+        }
+        row.NlMtu = requested;
+        result(unsafe { SetIpInterfaceEntry(&mut row) })?;
+        if self.mtu(ipv4)? != requested {
+            return Err(io::Error::other("Wintun MTU not confirmed"));
+        }
+        Ok(())
+    }
     fn exists(&self, op: &Operation) -> io::Result<bool> {
         WindowsRow::new(self.0, op)?.exists()
     }
@@ -272,8 +345,53 @@ impl RouteLease {
                 luid,
                 changes: Vec::new(),
                 dns: None,
+                mtu: vec![],
             },
         })
+    }
+
+    pub(super) fn install_mtu(&mut self, config: &Configuration, mtu: u16) -> io::Result<()> {
+        self.install_mtu_with(config, mtu.into(), &WindowsRows(self.state.luid), |_, _| {
+            Ok(())
+        })
+    }
+
+    fn install_mtu_with(
+        &mut self,
+        config: &Configuration,
+        requested: u32,
+        rows: &impl NetworkRows,
+        mut at: impl FnMut(Resource, Stage) -> io::Result<()>,
+    ) -> io::Result<()> {
+        config.validate()?;
+        for ipv4 in [true, false] {
+            if !config.has_family(ipv4) {
+                continue;
+            }
+            let previous = rows.mtu(ipv4)?;
+            if previous == requested {
+                continue;
+            }
+            let change = MtuChange {
+                ipv4,
+                previous,
+                requested,
+                applied: false,
+            };
+            if !change.valid() {
+                return Err(io::Error::other("invalid Wintun MTU"));
+            }
+            at(Resource::Mtu, Stage::BeforeIntent)?;
+            self.state.mtu.push(change);
+            self.write()?;
+            at(Resource::Mtu, Stage::AfterIntent)?;
+            rows.replace_mtu(ipv4, previous, requested)?;
+            at(Resource::Mtu, Stage::AfterMutation)?;
+            self.state.mtu.last_mut().expect("pending MTU").applied = true;
+            self.write()?;
+            at(Resource::Mtu, Stage::AfterConfirmation)?;
+        }
+        Ok(())
     }
 
     pub fn install(&mut self, config: &Configuration) -> io::Result<()> {
@@ -418,6 +536,23 @@ impl RouteLease {
             self.write()?;
             at(resource, Stage::AfterConfirmation)?;
         }
+        for index in (0..self.state.mtu.len()).rev() {
+            let change = &self.state.mtu[index];
+            at(Resource::Mtu, Stage::BeforeIntent)?;
+            at(Resource::Mtu, Stage::AfterIntent)?;
+            let current = rows.mtu(change.ipv4)?;
+            if current != change.previous {
+                if !change.applied || current != change.requested {
+                    uncertain = true;
+                    continue;
+                }
+                rows.replace_mtu(change.ipv4, current, change.previous)?;
+                at(Resource::Mtu, Stage::AfterMutation)?;
+            }
+            self.state.mtu.remove(index);
+            self.write()?;
+            at(Resource::Mtu, Stage::AfterConfirmation)?;
+        }
         if uncertain {
             return Err(io::Error::other(
                 "network journal still contains changes of uncertain ownership",
@@ -518,6 +653,15 @@ fn validate_recovery(config: &Configuration, state: &State, luid: Option<u64>) -
         ));
     }
     let mut expected = config.operations()?;
+    if state.mtu.len() > 2
+        || state.mtu.windows(2).any(|p| p[0].ipv4 == p[1].ipv4)
+        || state
+            .mtu
+            .iter()
+            .any(|m| !m.valid() || !config.has_family(m.ipv4))
+    {
+        return Err(io::Error::other("journal MTU outside configured lease"));
+    }
     for row in &state.changes {
         let Some(index) = expected
             .iter()
@@ -690,11 +834,20 @@ mod tests {
 
     #[derive(Default)]
     struct Model {
+        mtu: RefCell<[u32; 2]>,
         rows: RefCell<BTreeMap<String, i64>>,
         dns: RefCell<Vec<Ipv4Addr>>,
     }
 
     impl NetworkRows for Model {
+        fn mtu(&self, ipv4: bool) -> io::Result<u32> {
+            Ok(self.mtu.borrow()[ipv4 as usize])
+        }
+        fn replace_mtu(&self, ipv4: bool, expected: u32, requested: u32) -> io::Result<()> {
+            assert_eq!(self.mtu(ipv4)?, expected);
+            self.mtu.borrow_mut()[ipv4 as usize] = requested;
+            Ok(())
+        }
         fn exists(&self, op: &Operation) -> io::Result<bool> {
             Ok(self.rows.borrow().contains_key(&op.network))
         }
@@ -728,6 +881,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut config = Configuration {
             full_tun: true,
+            full_ipv4: false,
             journal: folder.path().join("lease.json"),
             addresses: vec!["198.18.11.2/30".into()],
             routes: vec![],
@@ -759,6 +913,7 @@ mod tests {
         for routes in [["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]] {
             let config = Configuration {
                 full_tun: false,
+                full_ipv4: false,
                 journal: folder.path().join("network.json"),
                 addresses: vec!["198.18.11.2/30".into()],
                 routes: routes.map(str::to_owned).to_vec(),
@@ -777,11 +932,62 @@ mod tests {
     }
 
     #[test]
+    fn mtu_rollback_is_family_specific_and_preserves_uncertain_or_external_values() {
+        for stage in [
+            Stage::BeforeIntent,
+            Stage::AfterIntent,
+            Stage::AfterMutation,
+            Stage::AfterConfirmation,
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let config = Configuration {
+                journal: folder.path().join("mtu.json"),
+                full_ipv4: true,
+                full_tun: false,
+                addresses: vec!["198.18.11.2/32".into()],
+                dns_ipv4: vec![Ipv4Addr::new(192, 0, 2, 53)],
+                routes: vec![],
+            };
+            let mut lease = RouteLease::new(&config, 17).unwrap();
+            let rows = Model::default();
+            *rows.mtu.borrow_mut() = [1500, 1600];
+            assert!(
+                lease
+                    .install_mtu_with(&config, 1400, &rows, |_, s| if s == stage {
+                        Err(io::Error::other("interrupted"))
+                    } else {
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            if config.journal.exists() {
+                let state = super::super::read_json(&config.journal, 65536).unwrap();
+                validate_recovery(&config, &state, Some(17)).unwrap();
+                lease.state = state;
+            }
+            if stage == Stage::AfterConfirmation {
+                rows.mtu.borrow_mut()[1] = 1450;
+                assert!(lease.restore_with(&rows, |_, _| Ok(())).is_err());
+                assert_eq!(rows.mtu(true).unwrap(), 1450);
+                rows.mtu.borrow_mut()[1] = 1400;
+            }
+            let uncertain = stage == Stage::AfterMutation;
+            assert_eq!(lease.restore_with(&rows, |_, _| Ok(())).is_err(), uncertain);
+            assert_eq!(config.journal.exists(), uncertain);
+            assert_eq!(
+                *rows.mtu.borrow(),
+                [1500, if uncertain { 1400 } else { 1600 }]
+            );
+        }
+    }
+
+    #[test]
     fn connected_prefixes_are_included_in_full_tun_gate() {
         let folder = tempfile::tempdir().unwrap();
         for (address, route) in [("127.1.2.3/1", "128.0.0.0/1"), ("fd00::2/1", "::/1")] {
             let config = Configuration {
                 full_tun: false,
+                full_ipv4: false,
                 journal: folder.path().join("network.json"),
                 addresses: vec![address.into()],
                 routes: vec![route.into()],
@@ -797,6 +1003,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let config = Configuration {
             full_tun: false,
+            full_ipv4: false,
             journal: home.path().join("network.json"),
             addresses: vec!["198.18.11.2/30".into()],
             routes: vec!["192.0.2.0/24".into()],
@@ -807,6 +1014,7 @@ mod tests {
             luid: 17,
             changes: config.operations().unwrap(),
             dns: None,
+            mtu: vec![],
         };
         assert!(validate_recovery(&config, &state, Some(17)).is_ok());
         assert!(validate_recovery(&config, &state, None).is_err());
@@ -834,6 +1042,7 @@ mod tests {
                     let temp = tempfile::tempdir().unwrap();
                     let config = Configuration {
                         full_tun: false,
+                        full_ipv4: false,
                         journal: temp.path().join("network.json"),
                         addresses: vec!["198.18.11.2/30".into()],
                         routes: vec!["198.19.3.0/24".into()],

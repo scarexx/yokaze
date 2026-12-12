@@ -10,6 +10,7 @@ experimental-wfp-redirect = ["dep:vpn-driver-contract"]
 experimental-persistent-guard = []
 
 [dependencies]
+blake2 = "0.10"
 boringtun = { git = "https://github.com/Wiresock-Foundation/wiresock-boringtun.git", rev = "93ee37da7f4a25a6813aace9d46c287b77cfce43", default-features = false }
 rand = "0.9"
 clap.workspace = true
