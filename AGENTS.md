@@ -28,3 +28,7 @@ Before editing, run `git status -sb` and `git worktree list`. Work in the checko
 Use one area per commit and stage explicit paths. For parallel tasks in the same area use separate topic branches such as `codex/ui-server-picker`. See [the workflow](docs/BRANCHES.md).
 
 Read the relevant [decision](docs/decisions/README.md) for a cross-component change. Record a new decision when changing a contract. Keep superseded reasoning linked.
+
+## Independent tasks
+
+For a fresh implementation task in a shared lane or integration checkout, use `rtk proxy python tools/flow.py new LANE SLUG` and work in the printed worktree. Attach it to the conversation when supported. Reuse an existing task checkout when continuing its task. Respect explicit checkout instructions. Avoid creating worktrees for read-only answers. For a completed branch use [the review workflow](docs/WORKFLOW.md) with a different reviewer before local integration. Never invent approvals or publish a branch automatically.
