@@ -242,9 +242,10 @@ fn completion(job: &Job) -> Notice {
             "Служба приняла выбор сервера",
             "Service accepted server selection",
         ),
-        Job::Control(Control::ProbeGroups) => {
-            ("Проверка задержки завершена", "Latency check completed")
-        }
+        Job::Control(Control::ProbeGroups) => (
+            "Запрос на HTTP-проверку узлов отправлен",
+            "Node HTTP check requested",
+        ),
         Job::Control(Control::Connect { .. }) => ("Туннель подключён", "Tunnel connected"),
         Job::Control(Control::Disconnect) => {
             ("Запрос на отключение принят", "Disconnect request accepted")
@@ -295,8 +296,8 @@ fn explain(job: &Job) -> Notice {
             "Could not apply app rules. Check service state.",
         ),
         Job::Control(Control::ProbeGroups) => (
-            "Не удалось измерить задержку узлов. Проверьте подключение.",
-            "Latency probe failed. Check your connection.",
+            "Не удалось запросить проверку узлов. Проверьте связь со службой.",
+            "Could not request a node check. Check the service connection.",
         ),
         Job::Export(_) => (
             "Выберите новое имя файла и проверьте доступ.",

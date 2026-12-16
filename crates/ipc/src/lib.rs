@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod pipe;
+pub mod probe;
 
 pub const VERSION: u16 = 1;
 pub const CONTROL_VERSION: u16 = 2;

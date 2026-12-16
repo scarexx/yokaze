@@ -95,7 +95,7 @@ impl Ui {
             Operation::SetRouteMode => self.t("Режим маршрутов", "Set route mode"),
             Operation::SetDomainRules => self.t("Правила сервисов", "Service rules"),
             Operation::SetAppRules => self.t("Правила приложений", "App rules"),
-            Operation::Probe => self.t("Проверка пинга", "Latency probe"),
+            Operation::Probe => self.t("Запрос HTTP-проверки узлов", "Node HTTP check request"),
         }
     }
 
@@ -266,7 +266,7 @@ impl Ui {
                             r.child(button(
                                 cx,
                                 "proxies-ping",
-                                self.t("Пинг", "Ping"),
+                                self.t("Проверить узлы", "Check nodes"),
                                 false,
                                 |ui, _| ui.send(Job::Control(Control::ProbeGroups)),
                             ))
