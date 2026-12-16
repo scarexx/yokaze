@@ -1265,12 +1265,16 @@ impl ExternalOutbound for AwgNetstackOutbound {
 }
 
 #[cfg(test)]
+#[path = "awg_rebind_lab.rs"]
+mod rebind_lab;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use boringtun::x25519::{PublicKey, StaticSecret};
     use tokio::time::timeout;
 
-    fn config(key: u8, peer: u8, ip: &str) -> Standalone {
+    pub(super) fn config(key: u8, peer: u8, ip: &str) -> Standalone {
         Standalone {
             private: [key; 32],
             public: PublicKey::from(&StaticSecret::from([peer; 32])).to_bytes(),
@@ -1290,7 +1294,7 @@ mod tests {
         }
     }
 
-    async fn pair(mut c: Standalone, socket: UdpSocket, endpoint: SocketAddr) -> Peer {
+    pub(super) async fn pair(mut c: Standalone, socket: UdpSocket, endpoint: SocketAddr) -> Peer {
         socket.connect(endpoint).await.unwrap();
         Peer {
             socket,
