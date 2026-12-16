@@ -26,3 +26,5 @@ Before editing, run `git status -sb` and `git worktree list`. Work in the checko
 - `codex/integration` — combine reviewed changes or coordinate a genuinely coupled change. Keep main for releases.
 
 Use one area per commit and stage explicit paths. For parallel tasks in the same area use separate topic branches such as `codex/ui-server-picker`. See [the workflow](docs/BRANCHES.md).
+
+Read the relevant [decision](docs/decisions/README.md) for a cross-component change. Record a new decision when changing a contract. Keep superseded reasoning linked.

@@ -1,6 +1,6 @@
 # IPC
 
-The service uses the local pipe `\\.\pipe\yokaze-vpn`. SCM also publishes the v1-compatible `\\.\pipe\nexus-vpn-v1`. Each frame is a little-endian `u32` length followed by a UTF-8 JSON object, with a 64 KiB frame limit. The GUI uses the existing protocol v1 status and subscription.
+The service uses the local pipe `\\.\pipe\yokaze-vpn`. SCM also publishes the v1-compatible `\\.\pipe\nexus-vpn-v1`. Each frame is a little-endian `u32` length followed by a UTF-8 JSON object, with a 1 MiB frame limit (MAX_FRAME in crates/ipc/src/lib.rs). The GUI uses the existing protocol v1 status and subscription.
 
 ```json
 {"type":"hello","version":1}

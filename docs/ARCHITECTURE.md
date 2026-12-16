@@ -1,5 +1,7 @@
 # Архитектура yokaze
 
+[Решения, причины и проверки](decisions/README.md)
+
 Основной сетевой backend Windows 11 x64 использует официальный подписанный Wintun и WFP User Mode. Wintun выдаёт IP-пакеты. Служба передаёт их в публичный `TunEndpoint` закреплённого `xray-rust`. WFP добавляет правила фильтрации на ALE через Base Filtering Engine. [Wintun](https://www.wintun.net/) · [Архитектура WFP](https://learn.microsoft.com/en-us/windows/win32/fwp/windows-filtering-platform-architecture-overview)
 
 | Компонент | Ответственность |

@@ -89,6 +89,9 @@ def brief(topic, state):
     stamp = hashlib.sha256(json.dumps(state["files"], sort_keys=True).encode()).hexdigest()[:12]
     print(ROOT, state["branch"], state["head"][:10], "source fingerprint", stamp)
     print("Pre-existing git entries:", len(git("status", "--short").splitlines()))
+    decision = {"ipc": "001-state", "rollback": "002-recovery", "policy": "003-routing",
+                "stream": "003-routing", "install": "005-package"}.get(topic, "004-preview")
+    print("Decision:", f"docs/decisions/{decision}.md")
     if topic in UI:
         symbols = ["gui/" + pair for pair in UI[topic].split()]
         main = (ROOT / "crates/gui/src/main.rs").read_text(encoding="utf-8")
