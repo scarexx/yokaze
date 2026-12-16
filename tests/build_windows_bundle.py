@@ -25,13 +25,20 @@ def build():
         command.insert(0, "rtk")
     service = OUT / "yokaze-service.exe"
     initial = os.environ.copy()
+    initial["YOKAZE_EMBED_WINTUN"] = str(dll)
     if service.is_file():
         initial["YOKAZE_SERVICE_SHA256"] = digest(service)
     subprocess.run(command, cwd=ROOT, env=initial, check=True)
     subprocess.run([service, "--verify-wintun", dll], cwd=ROOT, check=True)
     pin = digest(service)
-    subprocess.run(command, cwd=ROOT, env=dict(os.environ, YOKAZE_SERVICE_SHA256=pin), check=True)
+    subprocess.run(
+        command,
+        cwd=ROOT,
+        env=dict(os.environ, YOKAZE_SERVICE_SHA256=pin, YOKAZE_EMBED_WINTUN=str(dll)),
+        check=True,
+    )
     client = OUT / "yokaze.exe"
+    subprocess.run([client, "--service", "--verify-wintun", dll], cwd=ROOT, check=True)
     if digest(service) != pin or pin.encode() not in client.read_bytes():
         raise SystemExit("Service mismatch, no archive created")
     bundle = OUT / "yokaze-windows-x64.zip"

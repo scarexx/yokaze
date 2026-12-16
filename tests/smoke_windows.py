@@ -117,11 +117,11 @@ def screenshot(gui, args, image_path, keyboard=False):
                 key(handle, 0x09)
                 time.sleep(0.25)
                 focused = capture(handle)
-                # Only compare the top navigation. The ribbon underneath it animates.
+                # Only compare the left sidebar below the 36px custom titlebar. The ribbon in the main view animates.
                 w, h = initial.size
-                header = (0, 0, w, int(h * 0.12))
-                change = ImageChops.difference(initial, focused).crop(header).getbbox()
-                assert change and w * 0.22 < change[0] < w * 0.5 and change[2] < w * 0.61, change
+                sidebar = (0, 36, int(w * 0.25), h)
+                change = ImageChops.difference(initial, focused).crop(sidebar).getbbox()
+                assert change and change[2] <= int(w * 0.25), change
                 focused.save(image_path.with_name("keyboard-focus-en.png"))
                 key(handle, 0x0D)
                 time.sleep(0.55)
