@@ -13,6 +13,13 @@ pub trait ExternalUdpSession: Send + Sync + 'static {
     fn max_payload(&self) -> usize;
     async fn send(&self, payload: &[u8]) -> io::Result<()>;
     async fn recv(&self) -> io::Result<Bytes>;
+
+    /// Move a payload returned by this session into the datagram relay.
+    /// The default compacts arbitrary shared or sliced backing storage.
+    /// Override only when the receive path yields its own tightly sized buffer.
+    fn datagram_payload(&self, payload: Bytes) -> Vec<u8> {
+        payload.to_vec()
+    }
 }
 
 #[async_trait]

@@ -911,6 +911,16 @@ impl ExternalUdpSession for AwgUdpSession {
     async fn recv(&self) -> io::Result<Bytes> {
         self.0.recv().await.map_err(io::Error::other)
     }
+
+    fn datagram_payload(&self, payload: Bytes) -> Vec<u8> {
+        // Netstack delivers a fresh Bytes::copy_from_slice of the accepted
+        // UDP payload. Take ownership instead of copying it a second time.
+        if payload.is_empty() {
+            Vec::new()
+        } else {
+            payload.into()
+        }
+    }
 }
 
 struct AwgSession {
@@ -1468,15 +1478,42 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        session.send(b"awg-loopback-ping").await.unwrap();
-        let echoed = timeout(Duration::from_secs(5), session.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed[..], b"awg-loopback-ping");
+        let max_payload = session.max_payload();
+        assert_eq!(max_payload, 1400 - 20 - 8);
+        for size in [0, 1, 64, 128, 512, 1200, max_payload] {
+            let payload = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            session.send(&payload).await.unwrap();
+            let echoed = timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let backing = echoed.as_ptr();
+            let echoed = session.datagram_payload(echoed);
+            assert_eq!(echoed, payload);
+            if size != 0 {
+                assert_eq!(
+                    echoed.as_ptr(),
+                    backing,
+                    "second heap buffer for {size} bytes"
+                );
+            }
+        }
+        let oversized = session.send(&vec![0; max_payload + 1]).await.unwrap_err();
+        assert!(matches!(
+            oversized
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<xray_wireguard::Error>()),
+            Some(xray_wireguard::Error::PacketTooLarge)
+        ));
         assert_eq!(session.peer_addr().port(), 5353);
 
         outbound.close();
+        assert!(
+            timeout(Duration::from_secs(2), session.recv())
+                .await
+                .unwrap()
+                .is_err()
+        );
         echo_task.abort();
         responder.abort();
     }

@@ -293,13 +293,14 @@ impl Session {
             }
             Self::External { session, .. } => {
                 let peer = session.peer_addr();
+                let received = session.recv().await?;
                 Ok(Datagram {
                     source: Target::new(
                         RoutingTargetAddr::Ip(peer.ip()),
                         peer.port(),
                         RoutingNetwork::Udp,
                     ),
-                    payload: session.recv().await?.to_vec(),
+                    payload: session.datagram_payload(received),
                 })
             }
         }
