@@ -6,6 +6,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod pipe;
 pub mod probe;
 
+#[cfg(test)]
+mod route_dry_run;
+
 pub const VERSION: u16 = 1;
 pub const CONTROL_VERSION: u16 = 2;
 pub const MAX_FRAME: usize = 1024 * 1024;
