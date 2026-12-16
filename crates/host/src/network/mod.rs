@@ -264,8 +264,55 @@ pub struct WintunPreflight {
     remnawave_configured: bool,
 }
 
+const RECOVERY_REQUIRED: &str = "wintun_lease_recovery_required";
+const RECOVERY_ADAPTER_MISSING: &str = "wintun_lease_adapter_missing";
+
+fn recovery_read_only(command: &Control) -> bool {
+    matches!(
+        command,
+        Control::Profiles | Control::Diagnostics | Control::Connections { .. } | Control::Groups { .. }
+    )
+}
+
+fn configured_wintun_lease(backend: &Backend) -> Option<&journal::Configuration> {
+    match backend {
+        Backend::Wintun { routes: Some(routes), .. } => Some(routes),
+        _ => None,
+    }
+}
+
+/// A dormant TUN profile can own the last lease even if the saved mode is proxy.
+fn active_wintun_lease<'a>(
+    backends: impl IntoIterator<Item = &'a Backend>,
+) -> io::Result<Option<&'a journal::Configuration>> {
+    let mut found = None;
+    for routes in backends.into_iter().filter_map(configured_wintun_lease) {
+        if !routes.journal.try_exists()? {
+            continue;
+        }
+        if found.is_some_and(|previous| previous != routes) {
+            return Err(io::Error::other("multiple or conflicting Wintun lease configurations"));
+        }
+        found = Some(routes);
+    }
+    Ok(found)
+}
+
+fn restore_startup_lease(routes: &journal::Configuration) -> io::Result<bool> {
+    let _lock = wintun::acquire_management_lock()?;
+    let Some(luid) = journal::validated_recovery_luid(routes)? else {
+        return Ok(true);
+    };
+    if wintun::exact_recovery_luid(&routes.journal, luid)?.is_none() {
+        return Ok(false);
+    }
+    journal::recover(routes, Some(luid))?;
+    Ok(true)
+}
+
 pub struct NetworkLifecycle {
     config: NetworkConfig,
+    original_backend: Backend,
     profile: Option<CoreConfig>,
     proxy_profile: Option<CoreConfig>,
     tun_profile: Option<CoreConfig>,
@@ -301,6 +348,7 @@ pub struct NetworkLifecycle {
     refresh_pending: bool,
     last_refresh: Option<u64>,
     last_error: Option<&'static str>,
+    startup_recovery_error: Option<&'static str>,
     events: std::collections::VecDeque<vpn_ipc::DiagnosticEvent>,
     rollback_pending: bool,
     pub counts: TransitionCounts,
@@ -424,6 +472,7 @@ impl NetworkLifecycle {
             }
         }
 
+        let original_backend = config.backend.clone();
         let settings: control::Settings = match config.settings.as_ref() {
             Some(path) if !path.is_absolute() => {
                 return Err(io::Error::other("settings must be an absolute path"));
@@ -509,6 +558,7 @@ impl NetworkLifecycle {
             refresh_pending: false,
             last_refresh: None,
             last_error: None,
+            startup_recovery_error: None,
             events: Default::default(),
             refresh: JoinSet::new(),
             auto_connect: settings.auto_connect,
@@ -519,6 +569,7 @@ impl NetworkLifecycle {
             session: 0,
             connected_since: None,
             config,
+            original_backend,
             profile,
             proxy_profile,
             tun_profile,
@@ -585,7 +636,8 @@ impl NetworkLifecycle {
     }
 
     pub fn can_switch_mode(&self) -> bool {
-        self.config.awg_profile.is_none()
+        self.startup_recovery_error.is_none()
+            && self.config.awg_profile.is_none()
             && self.proxy_profile.is_some()
             && self.tun_profile.is_some()
             && self.tun_backend.is_some()
@@ -926,6 +978,9 @@ impl NetworkLifecycle {
     }
 
     async fn connect_inner(&mut self, candidate: Option<&str>) -> io::Result<()> {
+        if let Some(reason) = self.startup_recovery_error {
+            return Err(io::Error::other(reason));
+        }
         if self.rollback_pending {
             set_connect_stage(ConnectStage::RollbackCleanup);
             self.disconnect().await?;
@@ -1459,25 +1514,83 @@ impl NetworkLifecycle {
             .inbound_addr(self.profile.as_ref()?.inbounds[0].tag.as_deref())
     }
 
+    pub(crate) fn allows_preshutdown(&self) -> bool {
+        let backends = [&self.original_backend, &self.config.backend];
+        backends.into_iter().chain(self.tun_backend.as_ref()).any(|b| matches!(b, Backend::Wintun { .. }))
+            && backends
+                .into_iter()
+                .chain(self.tun_backend.as_ref())
+                .all(|backend| match backend {
+                    Backend::Wintun { guard_apps, persistent_guard_lab, routes, .. } => {
+                        guard_apps.is_empty()
+                            && !*persistent_guard_lab
+                            && routes.as_ref().is_none_or(|lease| !lease.full_tun && !lease.full_ipv4)
+                    }
+                    Backend::SystemProxy => true,
+                })
+    }
+
+    async fn run_recovery_only(
+        &mut self,
+        code: &'static str,
+        mut stop: watch::Receiver<bool>,
+        mut controller: Option<mpsc::Receiver<ControlRequest>>,
+        mut status: impl FnMut(NetworkState),
+    ) -> io::Result<()> {
+        // This path acquires no tunnel or protection handle; shutdown must
+        // not call Disconnect or disarm protection from a previous instance.
+        self.startup_recovery_error = Some(code);
+        status(NetworkState::Disconnected);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|requested| *requested) => return Ok(()),
+                request = receive_control(&mut controller) => {
+                    match request {
+                        Some(request) if !request.reply.is_closed() => {
+                            let answer = Box::pin(self.apply_control(request.command, &mut status)).await;
+                            let _ = request.reply.send(answer);
+                        }
+                        Some(_) => {},
+                        None => controller = None,
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn run(
         mut self,
         mut stop: watch::Receiver<bool>,
         mut controller: Option<mpsc::Receiver<ControlRequest>>,
         mut status: impl FnMut(NetworkState),
     ) -> io::Result<()> {
+        if *stop.borrow() {
+            status(NetworkState::Disconnected);
+            return Ok(());
+        }
         let manual = controller.is_some();
         if manual && self.config.control.is_some() {
             return Err(io::Error::other("select a single network control source"));
         }
-        if let Backend::Wintun {
-            routes: Some(routes),
-            ..
-        } = &self.config.backend
-            && routes.journal.try_exists()?
-        {
-            // Recover on service startup even when the last intent was to stay disconnected.
-            let _lock = wintun::acquire_management_lock()?;
-            journal::recover(routes, wintun::existing_luid(Some(&routes.journal))?)?;
+        let recovery = active_wintun_lease(
+            [&self.original_backend, &self.config.backend]
+                .into_iter()
+                .chain(self.tun_backend.as_ref()),
+        )
+        .and_then(|lease| lease.map_or(Ok(true), restore_startup_lease));
+        let recovery_code = match recovery {
+            Ok(true) => None,
+            Ok(false) => Some(RECOVERY_ADAPTER_MISSING),
+            Err(_) => Some(RECOVERY_REQUIRED),
+        };
+        if let Some(code) = recovery_code {
+            write_service_log("startup_recovery", code);
+            return self.run_recovery_only(code, stop, controller, status).await;
+        }
+        if *stop.borrow() {
+            status(NetworkState::Disconnected);
+            return Ok(());
         }
         if manual && self.auto_connect {
             status(NetworkState::Connecting);
@@ -1560,6 +1673,9 @@ impl NetworkLifecycle {
                     }
                 }
                 _ = ticks.tick() => {}
+            }
+            if *stop.borrow() {
+                break;
             }
             let power_gen = crate::service_app::power_resume_generation();
             let power_resumed = if power_gen != last_power_gen {
@@ -1741,6 +1857,11 @@ impl NetworkLifecycle {
         command: Control,
         status: &mut impl FnMut(NetworkState),
     ) -> Result<ControlStatus, &'static str> {
+        if let Some(code) = self.startup_recovery_error
+            && !recovery_read_only(&command)
+        {
+            return Err(code);
+        }
         let mut after = None;
         let mut offset = None;
         let mut route_explanation = None;
@@ -2065,9 +2186,13 @@ impl NetworkLifecycle {
             profile: self.selected_profile.clone(),
             profiles,
             outbound: self.selected.clone(),
-            rollback_pending: self.rollback_pending,
+            rollback_pending: self.rollback_pending || self.startup_recovery_error.is_some(),
             proxy_address: self.proxy_address(),
-            protection: self.protection_state(),
+            protection: if self.startup_recovery_error.is_some() {
+                ProtectionState::Unknown
+            } else {
+                self.protection_state()
+            },
             persistent_guard_lab: {
                 #[cfg(feature = "experimental-persistent-guard")]
                 {
@@ -2290,20 +2415,28 @@ pub fn verify_wintun(path: &Path) -> io::Result<()> {
     wintun::verify(path)
 }
 
+/// Validate package bytes against the official AMD64 digest without loading a DLL.
+pub fn is_official_wintun_package(bytes: &[u8]) -> bool {
+    wintun::is_official_package(bytes)
+}
+
 /// Recover this backend's journal while no Yokaze process manages the adapter.
 pub fn recover_network(config: &Path) -> io::Result<()> {
     let config: NetworkConfig = read_json(config, 64 * 1024)?;
-    let Backend::Wintun {
-        routes: Some(routes),
-        ..
-    } = config.backend
-    else {
+    let backends = [Some(&config.backend), config.tun_backend.as_ref()];
+    if !backends.into_iter().flatten().any(|backend| configured_wintun_lease(backend).is_some()) {
         return Err(io::Error::other(
             "network recovery requires the original Wintun lease config",
         ));
+    }
+    let Some(routes) = active_wintun_lease(backends.into_iter().flatten())? else {
+        return Ok(());
     };
-    let _lock = wintun::acquire_management_lock()?;
-    journal::recover(&routes, wintun::existing_luid(Some(&routes.journal))?)
+    if restore_startup_lease(routes)? {
+        Ok(())
+    } else {
+        Err(io::Error::other(RECOVERY_ADAPTER_MISSING))
+    }
 }
 
 #[cfg(feature = "experimental-persistent-guard")]
@@ -2343,6 +2476,126 @@ mod tests {
         net::{TcpListener, UdpSocket},
         time::timeout,
     };
+
+    #[tokio::test]
+    async fn startup_stop_is_honored_before_recovery_or_auto_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("lease.json");
+        std::fs::write(&lease, b"not a valid lease").unwrap();
+        let config: NetworkConfig = serde_json::from_value(serde_json::json!({
+            "backend": {
+                "mode": "wintun",
+                "dll": dir.path().join("not-executed.dll"),
+                "uplink_index": 1,
+                "routes": {"journal": lease, "addresses": ["192.0.2.1/32"]},
+            },
+            "awg_profile": dir.path().join("not-opened.conf"),
+        }))
+        .unwrap();
+        let mut lifecycle = NetworkLifecycle::new(config).unwrap();
+        lifecycle.auto_connect = true;
+        assert!(lifecycle.allows_preshutdown());
+        let Backend::Wintun { routes: Some(routes), .. } = &mut lifecycle.config.backend else {
+            unreachable!();
+        };
+        routes.full_tun = true;
+        assert!(!lifecycle.allows_preshutdown());
+        let (_hold, stop) = watch::channel(true);
+        let (_send, receive) = mpsc::channel(8);
+        let mut reported = Vec::new();
+        lifecycle.run(stop, Some(receive), |network| reported.push(network)).await.unwrap();
+        assert_eq!(reported, [NetworkState::Disconnected]);
+        assert_eq!(std::fs::read(&lease).unwrap(), b"not a valid lease");
+    }
+
+    #[test]
+    fn startup_considers_dormant_wintun_and_rejects_conflicting_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("lease.json");
+        let routes_for = |journal: PathBuf, address: &str| {
+            serde_json::from_value::<Backend>(serde_json::json!({
+                "mode": "wintun",
+                "dll": dir.path().join("not-executed.dll"),
+                "uplink_index": 1,
+                "routes": {"journal": journal, "addresses": [address]},
+            })).unwrap()
+        };
+        let proxy = Backend::SystemProxy;
+        let tun = routes_for(lease.clone(), "192.0.2.1/32");
+        assert!(active_wintun_lease([&proxy, &tun]).unwrap().is_none());
+        std::fs::write(&lease, b"preserve").unwrap();
+        assert_eq!(
+            active_wintun_lease([&proxy, &tun, &tun]).unwrap().unwrap().journal,
+            lease,
+        );
+        let conflict = routes_for(lease.clone(), "192.0.2.2/32");
+        assert!(active_wintun_lease([&tun, &conflict]).is_err());
+        let other_path = dir.path().join("other-lease.json");
+        std::fs::write(&other_path, b"also preserve").unwrap();
+        let other = routes_for(other_path, "192.0.2.1/32");
+        assert!(active_wintun_lease([&tun, &other]).is_err());
+        assert_eq!(std::fs::read(&lease).unwrap(), b"preserve");
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_preserves_read_only_control_and_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("lease.json");
+        std::fs::write(&lease, b"preserve").unwrap();
+        let config: NetworkConfig = serde_json::from_value(serde_json::json!({
+            "backend": {
+                "mode": "wintun",
+                "dll": dir.path().join("not-executed.dll"),
+                "uplink_index": 1,
+                "routes": {"journal": lease, "addresses": ["192.0.2.1/32"]},
+            },
+            "awg_profile": dir.path().join("not-opened.conf"),
+        }))
+        .unwrap();
+        let mut lifecycle = NetworkLifecycle::new(config).unwrap();
+        lifecycle.auto_connect = true;
+        let (stop, stop_rx) = watch::channel(false);
+        let (send, receive) = mpsc::channel(8);
+        let (state, state_rx) = watch::channel(NetworkState::Unavailable);
+        let run = lifecycle.run_recovery_only(
+            RECOVERY_ADAPTER_MISSING,
+            stop_rx,
+            Some(receive),
+            move |network| {
+                assert_eq!(network, NetworkState::Disconnected);
+                state.send_replace(network);
+            },
+        );
+        async fn control(
+            send: &mpsc::Sender<ControlRequest>,
+            command: Control,
+        ) -> Result<ControlStatus, &'static str> {
+            let (reply, result) = oneshot::channel();
+            assert!(send.send(ControlRequest { command, reply }).await.is_ok());
+            result.await.unwrap()
+        }
+        let drive = async {
+            let status = control(&send, Control::Diagnostics).await.unwrap();
+            assert_eq!(*state_rx.borrow(), NetworkState::Disconnected);
+            assert!(status.rollback_pending);
+            assert!(matches!(status.protection, ProtectionState::Unknown));
+            assert_eq!(status.details.unwrap().last_error.as_deref(), Some(RECOVERY_ADAPTER_MISSING));
+            for command in [
+                Control::Connect { outbound: None },
+                Control::Disconnect,
+                Control::RefreshSubscription,
+                Control::SetMode { mode: vpn_ipc::BackendMode::SystemProxy },
+            ] {
+                assert_eq!(control(&send, command).await.err(), Some(RECOVERY_ADAPTER_MISSING));
+            }
+            stop.send_replace(true);
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(run, drive) })
+            .await
+            .unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read(&lease).unwrap(), b"preserve");
+    }
 
     #[tokio::test]
     async fn fake_ip_filter_uses_policy_upstream_instead_of_default() {

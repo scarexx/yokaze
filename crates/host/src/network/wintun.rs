@@ -14,8 +14,11 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, task::JoinHandle};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, GetLastError},
-    NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, GetLastError},
+    NetworkManagement::{
+        IpHelper::{FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2},
+        Ndis::NET_LUID_LH,
+    },
     Storage::FileSystem::FILE_SHARE_READ,
     System::Threading::CreateMutexW,
 };
@@ -235,6 +238,9 @@ fn enumerate_interface_rows() -> io::Result<Vec<AdapterRow>> {
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
+    if table.is_null() {
+        return Err(io::Error::other("Windows returned no interface table"));
+    }
     let table = Table(table);
     // GetIfTable2 owns a variable length array and guarantees NumEntries rows.
     let rows: &[MIB_IF_ROW2] = unsafe {
@@ -329,6 +335,66 @@ pub fn existing_luid(journal: Option<&Path>) -> io::Result<Option<u64>> {
     Ok(existing_adapter(&owned_guids)?.map(|found| found.luid))
 }
 
+fn select_lease_adapter(rows: &[AdapterRow], owned_guids: &[u128], luid: u64) -> io::Result<Option<u64>> {
+    let mut exact = None;
+    let mut another_owned = false;
+    for row in rows {
+        let owned = owned_guids.contains(&row.guid);
+        if is_reserved_alias(&row.alias) && !owned {
+            return Err(io::Error::other("ambiguous Yokaze Wintun adapter identity"));
+        }
+        if row.luid == luid {
+            if !owned || exact.is_some() || row.oper_status == IF_OPER_STATUS_NOT_PRESENT {
+                return Err(io::Error::other("cannot confirm the exact Wintun lease adapter"));
+            }
+            exact = Some(row.luid);
+        } else if owned {
+            another_owned = true;
+        }
+    }
+    if exact.is_none() && another_owned {
+        return Err(io::Error::other("a different Yokaze adapter owns the current interface"));
+    }
+    Ok(exact)
+}
+
+/// Lease cleanup is tied to the journal LUID, not to the adapter preferred
+/// for opening a new tunnel. This only inspects Windows and protected metadata.
+pub(super) fn exact_recovery_luid(journal: &Path, luid: u64) -> io::Result<Option<u64>> {
+    let mut guids = vec![ADAPTER_GUID];
+    let path = adapter_guid_state_path(Some(journal))
+        .ok_or_else(|| io::Error::other("Wintun lease path must be absolute"))?;
+    match super::read_text(&path, 64) {
+        Ok(text) => {
+            let guid = u128::from_str_radix(text.trim(), 16).map_err(io::Error::other)?;
+            if guid == 0 {
+                return Err(io::Error::other("invalid stored Wintun adapter identity"));
+            }
+            if guid != ADAPTER_GUID {
+                guids.push(guid);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(exact) = select_lease_adapter(&enumerate_interface_rows()?, &guids, luid)? {
+        return Ok(Some(exact));
+    }
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: NET_LUID_LH { Value: luid },
+        ..Default::default()
+    };
+    match unsafe { GetIfEntry2(&mut row) } {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        0 => Err(io::Error::other("Wintun lease interface is still live")),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+pub(super) fn is_official_package(bytes: &[u8]) -> bool {
+    bytes.len() <= 4 * 1024 * 1024 && format!("{:x}", Sha256::digest(bytes)) == DLL_SHA256
+}
+
 fn load(path: &Path) -> io::Result<Wintun> {
     if !path.is_absolute() {
         return Err(io::Error::other("Wintun requires an absolute package path"));
@@ -341,7 +407,7 @@ fn load(path: &Path) -> io::Result<Wintun> {
         .open(&path)?;
     let mut data = Vec::new();
     (&mut file).take(4 * 1024 * 1024).read_to_end(&mut data)?;
-    if format!("{:x}", Sha256::digest(&data)) != DLL_SHA256 {
+    if !is_official_package(&data) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected the official Wintun 0.14.1 AMD64 DLL",
@@ -768,6 +834,21 @@ impl Drop for PacketBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_selects_exact_identity_instead_of_preferred_live_adapter() {
+        let original = row("Yokaze Wintun", ADAPTER_GUID, 11, 2);
+        let newer = row("Nexus Wintun", 123, 22, IF_OPER_STATUS_UP);
+        assert_eq!(select_lease_adapter(&[original, newer], &[ADAPTER_GUID, 123], 11).unwrap(), Some(11));
+        let newer = row("Yokaze Wintun", 123, 22, IF_OPER_STATUS_UP);
+        assert!(select_lease_adapter(&[newer], &[ADAPTER_GUID, 123], 11).is_err());
+        let reused = row("Ethernet", 123, 11, IF_OPER_STATUS_UP);
+        assert!(select_lease_adapter(&[reused], &[ADAPTER_GUID], 11).is_err());
+        let ghost = row("Yokaze Wintun", ADAPTER_GUID, 11, IF_OPER_STATUS_NOT_PRESENT);
+        assert!(select_lease_adapter(&[ghost], &[ADAPTER_GUID], 11).is_err());
+        let unrelated = row("Ethernet", 123, 19, IF_OPER_STATUS_UP);
+        assert_eq!(select_lease_adapter(&[unrelated], &[ADAPTER_GUID], 11).unwrap(), None);
+    }
 
     fn row(alias: &str, guid: u128, luid: u64, oper_status: i32) -> AdapterRow {
         AdapterRow {

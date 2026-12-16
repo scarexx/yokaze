@@ -810,6 +810,13 @@ impl Ui {
         self.status.as_ref()?.details.as_deref()
     }
 
+    fn startup_recovery_blocked(&self) -> bool {
+        matches!(
+            self.details().and_then(|details| details.last_error.as_deref()),
+            Some("wintun_lease_adapter_missing" | "wintun_lease_recovery_required")
+        )
+    }
+
     fn online(&self) -> bool {
         self.status
             .as_ref()
@@ -1115,6 +1122,10 @@ impl Ui {
 
     pub(crate) fn connect_with_route_mode(&mut self, route_mode: RouteMode) {
         if self.busy {
+            return;
+        }
+        if self.startup_recovery_blocked() {
+            self.go(7);
             return;
         }
         let full_mode = route_mode == RouteMode::Global;
@@ -1516,6 +1527,10 @@ impl Ui {
         if self.busy {
             return;
         }
+        if self.startup_recovery_blocked() {
+            self.go(7);
+            return;
+        }
         if self.online() || self.status.as_ref().is_some_and(|s| s.rollback_pending) {
             if !self.can_toggle() {
                 self.go(7);
@@ -1629,6 +1644,11 @@ impl Ui {
                     self.connect_pulse = None;
                 }
                 self.was_online = now_online;
+                if self.pending_reconnect
+                    && self.status.as_ref().is_some_and(|st| st.rollback_pending)
+                {
+                    self.pending_reconnect = false;
+                }
                 if self.pending_reconnect {
                     match self.status.as_ref().map(|st| &st.network) {
                         Some(NetworkState::Disconnected) => {

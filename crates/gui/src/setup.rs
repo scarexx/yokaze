@@ -1530,21 +1530,45 @@ pub fn record_admin_error(ctx: &AdminContext, raw: &str) {
     let _ = fs::write(admin_error_file_in(&base), code);
 }
 
-fn wintun_bytes(gui: &Path) -> io::Result<Vec<u8>> {
-    if let Ok(bytes) = bounded(&gui.with_file_name("wintun.dll"), 4 << 20) {
+fn choose_wintun_bytes(
+    external: Option<Vec<u8>>,
+    embedded: Option<&[u8]>,
+    verified: impl Fn(&[u8]) -> bool,
+) -> io::Result<Vec<u8>> {
+    if let Some(bytes) = external.filter(|bytes| verified(bytes)) {
         return Ok(bytes);
     }
+    if let Some(bytes) = embedded.filter(|bytes| verified(bytes)) {
+        return Ok(bytes.to_vec());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "official AMD64 wintun.dll not found or failed package verification",
+    ))
+}
+
+fn wintun_bytes(gui: &Path) -> io::Result<Vec<u8>> {
     #[cfg(yokaze_embedded_wintun)]
-    {
-        Ok(include_bytes!(concat!(env!("OUT_DIR"), "/wintun.dll")).to_vec())
-    }
+    let embedded: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/wintun.dll")));
     #[cfg(not(yokaze_embedded_wintun))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "wintun.dll not found",
-        ))
-    }
+    let embedded = None;
+    choose_wintun_bytes(
+        bounded(&gui.with_file_name("wintun.dll"), 4 << 20).ok(),
+        embedded,
+        vpn_host::network::is_official_wintun_package,
+    )
+}
+
+#[test]
+fn wintun_package_selection_checks_sidecar_and_embedded_bytes() {
+    let verified = |bytes: &[u8]| bytes.starts_with(b"amd64");
+    let pick = |external: &[u8], embedded: &[u8]| {
+        choose_wintun_bytes(Some(external.to_vec()), Some(embedded), verified)
+    };
+    assert_eq!(pick(b"amd64 sidecar", b"amd64 embedded").unwrap(), b"amd64 sidecar");
+    assert_eq!(pick(b"arm64 sidecar", b"amd64 embedded").unwrap(), b"amd64 embedded");
+    assert!(pick(b"arm64 sidecar", b"unverified").is_err());
+    assert!(choose_wintun_bytes(None, None, verified).is_err());
 }
 
 fn installed_service_stamp_file() -> Option<PathBuf> {

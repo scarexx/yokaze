@@ -557,7 +557,7 @@ fn is_power_resume_event(param: &PowerEventParam) -> bool {
 fn run_as_service(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown, stop) = watch::channel(false);
     let state = service_control_handler::register(name, move |event| match event {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
+        ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             shutdown.send_replace(true);
             ServiceControlHandlerResult::NoError
         }
@@ -602,19 +602,25 @@ fn run_as_service(name: &str) -> Result<(), Box<dyn std::error::Error>> {
                     Some(options) => ServiceNetwork::prepare(options).await?,
                     None => ServiceNetwork::Idle,
                 };
+                let mut accepted = ServiceControlAccept::STOP
+                    | ServiceControlAccept::SHUTDOWN
+                    | ServiceControlAccept::POWER_EVENT;
+                if matches!(&network, ServiceNetwork::Managed(manager) if manager.allows_preshutdown()) {
+                    // Use the default OS budget to run the existing rollback
+                    // while the network stack is still available.
+                    accepted |= ServiceControlAccept::PRESHUTDOWN;
+                }
                 state
-                    .set_service_status(status(
-                        ServiceState::Running,
-                        ServiceControlAccept::STOP
-                            | ServiceControlAccept::SHUTDOWN
-                            | ServiceControlAccept::POWER_EVENT,
-                        0,
-                    ))
+                    .set_service_status(status(ServiceState::Running, accepted, 0))
                     .map_err(io::Error::other)?;
                 let control_sid = SCM_OPTIONS
                     .get()
                     .and_then(|options| options.control_sid.clone());
-                run(
+                if *stop.borrow() {
+                    return Ok(());
+                }
+                let mut stopping = stop.clone();
+                let lifetime = run(
                     DEFAULT_PIPE.into(),
                     listener,
                     ServiceMode::WindowsService,
@@ -622,8 +628,23 @@ fn run_as_service(name: &str) -> Result<(), Box<dyn std::error::Error>> {
                     network,
                     control_sid,
                     Some(legacy),
-                )
-                .await
+                );
+                tokio::pin!(lifetime);
+                tokio::select! {
+                    biased;
+                    request = stopping.wait_for(|requested| *requested) => {
+                        if request.is_ok() {
+                            let mut pending = status(ServiceState::StopPending, ServiceControlAccept::empty(), 0);
+                            pending.checkpoint = 1;
+                            pending.wait_hint = Duration::from_secs(8);
+                            if state.set_service_status(pending).is_err() {
+                                eprintln!("could not publish service stop pending");
+                            }
+                        }
+                        lifetime.await
+                    }
+                    result = &mut lifetime => result,
+                }
             })
         });
     let result = match worker_handle {
@@ -682,7 +703,7 @@ async fn run(
     } else {
         (None, None)
     };
-    let (shutdown, backend_stop) = watch::channel(false);
+    let (shutdown, backend_stop) = watch::channel(*stop.borrow());
     let shutdown_from_parent = shutdown.clone();
     let parent = tokio::spawn(async move {
         let _ = stop.wait_for(|requested| *requested).await;

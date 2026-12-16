@@ -14,7 +14,9 @@ impl Ui {
     }
 
     pub(super) fn action_label(&self) -> &'static str {
-        if self.status.as_ref().is_some_and(|s| s.rollback_pending) {
+        if self.startup_recovery_blocked() {
+            self.t("Диагностика", "Diagnostics")
+        } else if self.status.as_ref().is_some_and(|s| s.rollback_pending) {
             self.t("Повторить откат", "Retry rollback")
         } else if self.online() {
             self.t("Отключить", "Disconnect")
@@ -624,6 +626,14 @@ impl Ui {
             "Часть сетевых настроек VPN осталась активной. Доступ в интернет может быть ограничен.",
             "Some VPN settings are still active. Internet access may be limited.",
         );
+        let recovery_hint = if self.startup_recovery_blocked() {
+            self.t(
+                "Осталась запись о предыдущем VPN-подключении. Подключение приостановлено до проверки.",
+                "A previous VPN connection left a recovery record. Connecting is paused until it is checked.",
+            )
+        } else {
+            recovery_hint
+        };
         let (dot_col, headline, subtitle_el): (u32, &'static str, AnyElement) = if rollback {
             (
                 CORAL,

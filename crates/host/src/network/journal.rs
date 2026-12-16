@@ -35,7 +35,7 @@ const LEGACY_METRIC: u32 = 31337;
 const INTERFACE_METRIC: u32 = 1;
 const JOURNAL_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub journal: PathBuf,
@@ -1022,6 +1022,20 @@ fn set_dns_servers_v6(guid: GUID, servers: &[Ipv6Addr]) -> io::Result<()> {
         ..Default::default()
     };
     result(unsafe { SetInterfaceDnsSettings(guid, &settings) })
+}
+
+/// Validate the saved lease before using its identity to query Windows.
+pub(super) fn validated_recovery_luid(config: &Configuration) -> io::Result<Option<u64>> {
+    let state: State = match super::read_json(&config.journal, JOURNAL_LIMIT as u64) {
+        Ok(state) => state,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if state.luid == 0 {
+        return Err(io::Error::other("missing Wintun lease identity"));
+    }
+    validate_recovery(config, &state, Some(state.luid))?;
+    Ok(Some(state.luid))
 }
 
 pub fn recover(config: &Configuration, luid: Option<u64>) -> io::Result<()> {
