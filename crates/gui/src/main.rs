@@ -812,7 +812,8 @@ impl Ui {
 
     fn startup_recovery_blocked(&self) -> bool {
         matches!(
-            self.details().and_then(|details| details.last_error.as_deref()),
+            self.details()
+                .and_then(|details| details.last_error.as_deref()),
             Some("wintun_lease_adapter_missing" | "wintun_lease_recovery_required")
         )
     }

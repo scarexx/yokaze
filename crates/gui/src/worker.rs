@@ -242,6 +242,8 @@ fn completion(job: &Job) -> Notice {
             "Служба приняла выбор сервера",
             "Service accepted server selection",
         ),
+        Job::Control(Control::CheckPrimary) => ("Проверка запущена", "Check started"),
+        Job::Control(Control::CancelCheck) => ("Проверка отменена", "Check cancelled"),
         Job::Control(Control::ProbeGroups) => (
             "Запрос на HTTP-проверку узлов отправлен",
             "Node HTTP check requested",
@@ -294,6 +296,10 @@ fn explain(job: &Job) -> Notice {
         Job::Control(Control::SetAppRules { .. }) => (
             "Не удалось применить правила приложений. Проверьте состояние службы.",
             "Could not apply app rules. Check service state.",
+        ),
+        Job::Control(Control::CheckPrimary) => (
+            "Нужны активный узел и адрес проверки. Проверьте версию службы.",
+            "Check the selected node, health URL and service version.",
         ),
         Job::Control(Control::ProbeGroups) => (
             "Не удалось запросить проверку узлов. Проверьте связь со службой.",

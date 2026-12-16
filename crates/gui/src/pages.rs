@@ -2993,7 +2993,113 @@ impl Ui {
                     }),
             );
         }
-        out = out.child(panel.child(wininet).child(protection).child(diag_copy));
+        let result = self
+            .details()
+            .and_then(|d| d.metrics.primary_check.as_ref());
+        let running = matches!(result, Some(vpn_ipc::PrimaryCheck::Running));
+        let summary = match result {
+            Some(vpn_ipc::PrimaryCheck::Running) => self
+                .t("Проверяем основной узел…", "Checking primary node…")
+                .to_string(),
+            Some(vpn_ipc::PrimaryCheck::Complete {
+                elapsed_ms,
+                unix_seconds,
+            }) => {
+                let samples = elapsed_ms.iter().flatten().copied().collect::<Vec<_>>();
+                let age = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .saturating_sub(*unix_seconds);
+                if let (Some(lo), Some(hi)) = (samples.iter().min(), samples.iter().max()) {
+                    format!(
+                        "{}/3 HTTP · {}–{} {} · {} {}",
+                        samples.len(),
+                        lo,
+                        hi,
+                        self.t("мс", "ms"),
+                        age,
+                        self.t("с назад", "s ago")
+                    )
+                } else {
+                    self.t(
+                        "0/3 HTTP · Проверьте узел и адрес проверки",
+                        "0/3 HTTP · Check node and test URL",
+                    )
+                    .to_string()
+                }
+            }
+            Some(vpn_ipc::PrimaryCheck::Interrupted) => {
+                self.t("Проверка прервана", "Check interrupted").to_string()
+            }
+            None if !self.online() => self
+                .t("Подключитесь для проверки", "Connect to run a check")
+                .to_string(),
+            None => self
+                .t(
+                    "3 HTTP-запроса по адресу проверки профиля",
+                    "3 HTTP requests to the profile check URL",
+                )
+                .to_string(),
+        };
+        let check = item()
+            .child(label(
+                "diag-http-label",
+                self.t("Основной узел", "Primary node"),
+                summary,
+            ))
+            .when(self.online() && !self.readonly, |s| {
+                s.child(button(
+                    cx,
+                    "diag-http",
+                    if running {
+                        self.t("Отменить", "Cancel")
+                    } else {
+                        self.t("Проверить соединение", "Check connection")
+                    },
+                    false,
+                    move |ui, _| {
+                        ui.send(Job::Control(if running {
+                            Control::CancelCheck
+                        } else {
+                            Control::CheckPrimary
+                        }))
+                    },
+                ))
+            });
+        let updates = item()
+            .border_b_0()
+            .child(label(
+                "diag-version",
+                format!("yokaze {}", env!("CARGO_PKG_VERSION")),
+                self.t(
+                    "Для скачивания войдите в GitHub",
+                    "Sign in to GitHub to download",
+                ),
+            ))
+            .child(button(
+                cx,
+                "diag-releases",
+                self.t("Обновления", "Updates"),
+                false,
+                |ui, _| {
+                    if !ui.readonly {
+                        let _ = setup::open_https_url("https://github.com/scarexx/yokaze/releases");
+                    }
+                },
+            ));
+        out = out.child(
+            panel
+                .child(wininet)
+                .child(protection)
+                .child(check)
+                .child(diag_copy)
+                .child(updates),
+        );
+        out = out.child(caption(self.t(
+            "Проверка HTTP не измеряет потери UDP, DNS или IPv6.",
+            "HTTP checks do not test UDP loss, DNS or IPv6.",
+        )));
 
         // Dedicated read-only preview. Never inject sample values into IPC or reports.
         let sample =
@@ -3004,6 +3110,8 @@ impl Ui {
                         tx_full: 0,
                     }),
                     tun_drops: Some(vpn_ipc::TunDrops {
+                        inbound: Some(0),
+                        udp_budget: Some(0),
                         udp_channel_dropped_packets: 3,
                         udp_oversize_datagrams: 1,
                         outbound_dropped_packets: 0,
@@ -3033,6 +3141,21 @@ impl Ui {
                         tun.udp_oversize_datagrams,
                         self.t("На выходе TUN", "TUN output"),
                         tun.outbound_dropped_packets,
+                    ),
+                )));
+            }
+            if let Some(tun) = &metrics.tun_drops
+                && let (Some(input), Some(budget)) = (tun.inbound, tun.udp_budget)
+            {
+                rows = rows.child(item().child(label(
+                    "diag-tun-extra",
+                    self.t("Вход TUN и лимит UDP", "TUN input and UDP budget"),
+                    format!(
+                        "{} {}   ·   {} {}",
+                        self.t("На входе", "Input"),
+                        input,
+                        self.t("Превышен лимит UDP", "UDP over budget"),
+                        budget
                     ),
                 )));
             }

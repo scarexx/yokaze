@@ -1565,8 +1565,14 @@ fn wintun_package_selection_checks_sidecar_and_embedded_bytes() {
     let pick = |external: &[u8], embedded: &[u8]| {
         choose_wintun_bytes(Some(external.to_vec()), Some(embedded), verified)
     };
-    assert_eq!(pick(b"amd64 sidecar", b"amd64 embedded").unwrap(), b"amd64 sidecar");
-    assert_eq!(pick(b"arm64 sidecar", b"amd64 embedded").unwrap(), b"amd64 embedded");
+    assert_eq!(
+        pick(b"amd64 sidecar", b"amd64 embedded").unwrap(),
+        b"amd64 sidecar"
+    );
+    assert_eq!(
+        pick(b"arm64 sidecar", b"amd64 embedded").unwrap(),
+        b"amd64 embedded"
+    );
     assert!(pick(b"arm64 sidecar", b"unverified").is_err());
     assert!(choose_wintun_bytes(None, None, verified).is_err());
 }
@@ -2699,6 +2705,11 @@ fn inspect_lease_summary(lease_path: &Path) -> String {
 fn packet_drop_report(metrics: &vpn_ipc::Metrics) -> String {
     let mut report = String::new();
     if let Some(tun) = &metrics.tun_drops {
+        if let (Some(input), Some(budget)) = (tun.inbound, tun.udp_budget) {
+            report.push_str(&format!(
+                "current_tun: inbound_drops={input} udp_budget={budget}\n"
+            ));
+        }
         report.push_str(&format!(
             "current_tun: udp_queue_drops={} udp_oversize={} outbound_drops={}\n",
             tun.udp_channel_dropped_packets,
@@ -3279,6 +3290,8 @@ mod tests {
         assert!(report.contains("udp_rx_full=0 udp_tx_full=7"));
         assert!(!report.contains("current_tun"));
         metrics.tun_drops = Some(vpn_ipc::TunDrops {
+            inbound: Some(0),
+            udp_budget: Some(2),
             udp_channel_dropped_packets: 4,
             udp_oversize_datagrams: 5,
             outbound_dropped_packets: 6,
