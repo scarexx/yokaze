@@ -36,6 +36,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--net01"]:
 
     raise SystemExit(net01_main(sys.argv[2:]))
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--net01-socket-ab"]:
+    from net01_fair_socket_ab import main as net01_ab_main
+
+    raise SystemExit(net01_ab_main(sys.argv[2:]))
+
 import psutil
 
 
