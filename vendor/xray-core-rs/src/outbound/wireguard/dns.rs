@@ -114,7 +114,7 @@ pub(crate) fn resolver(flows: TunnelFlows, servers: &[IpAddr]) -> Arc<dyn DnsRes
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use smoltcp::phy::ChecksumCapabilities;

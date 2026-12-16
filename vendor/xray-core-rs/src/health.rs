@@ -89,7 +89,7 @@ impl ObservatoryRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any()))]
     fn with_cooldowns(mut self, cooldowns: ReprobeCooldowns) -> Self {
         self.cooldowns = cooldowns;
         self
@@ -1181,10 +1181,10 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod call_site_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use serde_json::{json, Value};

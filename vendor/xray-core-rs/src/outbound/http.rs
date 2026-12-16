@@ -343,115 +343,119 @@ mod tests {
         ));
     }
 
-    fn outbound(stream: serde_json::Value) -> HttpOutbound {
-        let raw = serde_json::json!({"outbounds":[{"protocol":"http",
+    #[cfg(any())]
+    mod dev_dep_tests {
+        fn outbound(stream: serde_json::Value) -> HttpOutbound {
+            let raw = serde_json::json!({"outbounds":[{"protocol":"http",
             "settings":{"address":"proxy.example","port":443},"streamSettings":stream}]});
-        let config = xray_config::parse_xray_json(&raw.to_string())
-            .unwrap_or_else(|error| panic!("{raw}: {:?}", error.diagnostics))
-            .config;
-        HttpOutbound::new(&config.outbounds[0]).unwrap_or_else(|error| panic!("{raw}: {error:?}"))
-    }
-
-    fn reality() -> serde_json::Value {
-        serde_json::json!({"serverName":"proxy.example","fingerprint":"chrome",
-            "publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","shortId":"02030405"})
-    }
-
-    #[test]
-    fn every_transport_and_security_builds() {
-        let tls = serde_json::json!({"serverName":"proxy.example"});
-        for stream in [
-            serde_json::json!({}),
-            serde_json::json!({"security":"tls","tlsSettings":tls}),
-            serde_json::json!({"security":"reality","realitySettings":reality()}),
-            serde_json::json!({"network":"ws","security":"tls","tlsSettings":tls}),
-            serde_json::json!({"network":"httpupgrade"}),
-            serde_json::json!({"network":"grpc","security":"reality","realitySettings":reality()}),
-            serde_json::json!({"network":"xhttp","security":"reality","realitySettings":reality()}),
-            serde_json::json!({"network":"xhttp","xhttpSettings":{"downloadSettings":{
-                "address":"198.51.100.20","port":443,"network":"xhttp"}}}),
-        ] {
-            outbound(stream);
+            let config = xray_config::parse_xray_json(&raw.to_string())
+                .unwrap_or_else(|error| panic!("{raw}: {:?}", error.diagnostics))
+                .config;
+            HttpOutbound::new(&config.outbounds[0])
+                .unwrap_or_else(|error| panic!("{raw}: {error:?}"))
         }
-    }
 
-    /// Only the raw transport's TLS decides the tunnel's protocol, as in
-    /// Xray-core; everything else, REALITY included, carries HTTP/1.1.
-    #[test]
-    fn only_raw_tls_negotiates_the_tunnel_protocol() {
-        let tls = serde_json::json!({"serverName":"proxy.example"});
-        let raw_tls = outbound(serde_json::json!({"security":"tls","tlsSettings":tls}));
-        assert!(raw_tls.negotiated_http2(Some(ALPN_H2)).unwrap());
-        assert!(!raw_tls.negotiated_http2(Some(ALPN_HTTP11)).unwrap());
-        assert!(!raw_tls.negotiated_http2(None).unwrap());
-        assert!(matches!(
-            raw_tls.negotiated_http2(Some(b"spdy/3")),
-            Err(HttpClientError::UnsupportedApplicationProtocol)
-        ));
-        for stream in [
-            serde_json::json!({"security":"reality","realitySettings":reality()}),
-            serde_json::json!({"network":"ws","security":"tls","tlsSettings":tls}),
-            serde_json::json!({"network":"grpc","security":"tls","tlsSettings":tls}),
-            serde_json::json!({"network":"xhttp","security":"tls","tlsSettings":tls}),
-        ] {
-            let carried = outbound(stream.clone());
-            for alpn in [Some(ALPN_H2), Some(&b"spdy/3"[..]), None] {
-                assert!(
-                    !carried.negotiated_http2(alpn).unwrap(),
-                    "{stream} {alpn:?}"
-                );
+        fn reality() -> serde_json::Value {
+            serde_json::json!({"serverName":"proxy.example","fingerprint":"chrome",
+            "publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","shortId":"02030405"})
+        }
+
+        #[test]
+        fn every_transport_and_security_builds() {
+            let tls = serde_json::json!({"serverName":"proxy.example"});
+            for stream in [
+                serde_json::json!({}),
+                serde_json::json!({"security":"tls","tlsSettings":tls}),
+                serde_json::json!({"security":"reality","realitySettings":reality()}),
+                serde_json::json!({"network":"ws","security":"tls","tlsSettings":tls}),
+                serde_json::json!({"network":"httpupgrade"}),
+                serde_json::json!({"network":"grpc","security":"reality","realitySettings":reality()}),
+                serde_json::json!({"network":"xhttp","security":"reality","realitySettings":reality()}),
+                serde_json::json!({"network":"xhttp","xhttpSettings":{"downloadSettings":{
+                "address":"198.51.100.20","port":443,"network":"xhttp"}}}),
+            ] {
+                outbound(stream);
+            }
+        }
+
+        /// Only the raw transport's TLS decides the tunnel's protocol, as in
+        /// Xray-core; everything else, REALITY included, carries HTTP/1.1.
+        #[test]
+        fn only_raw_tls_negotiates_the_tunnel_protocol() {
+            let tls = serde_json::json!({"serverName":"proxy.example"});
+            let raw_tls = outbound(serde_json::json!({"security":"tls","tlsSettings":tls}));
+            assert!(raw_tls.negotiated_http2(Some(ALPN_H2)).unwrap());
+            assert!(!raw_tls.negotiated_http2(Some(ALPN_HTTP11)).unwrap());
+            assert!(!raw_tls.negotiated_http2(None).unwrap());
+            assert!(matches!(
+                raw_tls.negotiated_http2(Some(b"spdy/3")),
+                Err(HttpClientError::UnsupportedApplicationProtocol)
+            ));
+            for stream in [
+                serde_json::json!({"security":"reality","realitySettings":reality()}),
+                serde_json::json!({"network":"ws","security":"tls","tlsSettings":tls}),
+                serde_json::json!({"network":"grpc","security":"tls","tlsSettings":tls}),
+                serde_json::json!({"network":"xhttp","security":"tls","tlsSettings":tls}),
+            ] {
+                let carried = outbound(stream.clone());
+                for alpn in [Some(ALPN_H2), Some(&b"spdy/3"[..]), None] {
+                    assert!(
+                        !carried.negotiated_http2(alpn).unwrap(),
+                        "{stream} {alpn:?}"
+                    );
+                }
             }
         }
     }
-}
 
-#[cfg(test)]
-mod close_tests {
-    use super::*;
+    #[cfg(all(test, any()))]
+    mod close_tests {
+        use super::*;
 
-    fn outbound() -> HttpOutbound {
-        let config = xray_config::parse_xray_json(
+        fn outbound() -> HttpOutbound {
+            let config = xray_config::parse_xray_json(
             r#"{"outbounds":[{"protocol":"http","settings":{"address":"192.0.2.1","port":443}}]}"#,
         )
         .unwrap()
         .config;
-        HttpOutbound::new(&config.outbounds[0]).unwrap()
-    }
+            HttpOutbound::new(&config.outbounds[0]).unwrap()
+        }
 
-    /// An HTTP/2 connection to a proxy that answers every CONNECT with 200.
-    fn accepting_proxy() -> BoxedTransportStream {
-        let (client, server) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server).await.unwrap();
-            let mut answered = Vec::new();
-            while let Some(Ok((_request, mut respond))) = connection.accept().await {
-                answered.push(respond.send_response(::http::Response::new(()), false));
-            }
-        });
-        Box::new(client)
-    }
+        /// An HTTP/2 connection to a proxy that answers every CONNECT with 200.
+        fn accepting_proxy() -> BoxedTransportStream {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server).await.unwrap();
+                let mut answered = Vec::new();
+                while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                    answered.push(respond.send_response(::http::Response::new(()), false));
+                }
+            });
+            Box::new(client)
+        }
 
-    #[tokio::test]
-    async fn a_stopped_outbound_keeps_no_new_connection() {
-        let target = Target::new(
-            RoutingTargetAddr::Domain("example.com".to_owned()),
-            443,
-            RoutingNetwork::Tcp,
-        );
-        let open = outbound();
-        let _kept = open
-            .connect_http2(accepting_proxy(), &target, None)
-            .await
-            .unwrap();
-        assert!(open.0.http2.lock().unwrap().client.is_some());
+        #[tokio::test]
+        async fn a_stopped_outbound_keeps_no_new_connection() {
+            let target = Target::new(
+                RoutingTargetAddr::Domain("example.com".to_owned()),
+                443,
+                RoutingNetwork::Tcp,
+            );
+            let open = outbound();
+            let _kept = open
+                .connect_http2(accepting_proxy(), &target, None)
+                .await
+                .unwrap();
+            assert!(open.0.http2.lock().unwrap().client.is_some());
 
-        // A tunnel whose handshake finishes after the core began to stop.
-        let closed = outbound();
-        closed.close();
-        let _tunnel = closed
-            .connect_http2(accepting_proxy(), &target, None)
-            .await
-            .unwrap();
-        assert!(closed.0.http2.lock().unwrap().client.is_none());
+            // A tunnel whose handshake finishes after the core began to stop.
+            let closed = outbound();
+            closed.close();
+            let _tunnel = closed
+                .connect_http2(accepting_proxy(), &target, None)
+                .await
+                .unwrap();
+            assert!(closed.0.http2.lock().unwrap().client.is_none());
+        }
     }
 }

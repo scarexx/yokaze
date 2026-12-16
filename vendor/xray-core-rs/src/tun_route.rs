@@ -27,9 +27,31 @@ pub enum TunRouteAction {
 #[async_trait]
 pub trait TunFlowRouter: Send + Sync + 'static {
     /// Apply the host's live Fake-IP exclusions before allocating a synthetic A record.
-    fn real_dns(&self, _domain: &str) -> bool { false }
-    fn dns_policy(&self, _domain: &str) -> Option<usize> { None }
-    fn dns_upstreams(&self) -> &[xray_config::DnsConfig] { &[] }
+    fn real_dns(&self, _domain: &str) -> bool {
+        false
+    }
+    fn dns_policy(&self, _domain: &str) -> Option<usize> {
+        None
+    }
+    fn dns_upstreams(&self) -> &[xray_config::DnsConfig] {
+        &[]
+    }
+    /// Return a synthetic DNS RCODE (e.g. `0` for `rcode://success`, `3` for NXDOMAIN) when a DNS policy short-circuits the query.
+    fn dns_rcode(&self, _domain: &str) -> Option<u8> {
+        None
+    }
+    /// Resolve a managed DNS client tag (e.g. `yokaze-dns:<group>`) to a live outbound tag.
+    fn dns_outbound_tag(&self, _dns_tag: &str) -> Option<String> {
+        None
+    }
+    /// Optional IPv6 Fake-IP pool `(network, prefix)` (`prefix <= 96`) for dual-stack AAAA synthesis.
+    fn fake_ip_ipv6_pool(&self) -> Option<(std::net::Ipv6Addr, u8)> {
+        None
+    }
+    /// When true, synthesize immediate RFC 4074 NOERROR empty responses for AAAA queries.
+    fn disable_ipv6_dns(&self) -> bool {
+        false
+    }
 
     async fn route(&self, input: TunRouteInput<'_>) -> TunRouteAction;
 }
@@ -40,11 +62,26 @@ pub(crate) async fn select(
     destination: SocketAddr,
     target: &Target,
     dial: &mut Target,
+    real_ip: Option<IpAddr>,
     resolver: &dyn DnsResolver,
 ) -> Option<String> {
-    select_flow(router, source, None, destination, target, dial, resolver).await
+    select_flow(
+        router,
+        source,
+        None,
+        destination,
+        target,
+        dial,
+        real_ip,
+        resolver,
+    )
+    .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flow routing preserves source, listener, original destination, and sniffed targets"
+)]
 async fn select_flow(
     router: &dyn TunFlowRouter,
     source: Option<SocketAddr>,
@@ -52,6 +89,7 @@ async fn select_flow(
     destination: SocketAddr,
     target: &Target,
     dial: &mut Target,
+    real_ip: Option<IpAddr>,
     resolver: &dyn DnsResolver,
 ) -> Option<String> {
     let domain = match &target.addr {
@@ -60,7 +98,7 @@ async fn select_flow(
     };
     let ip = match dial.addr {
         TargetAddr::Ip(ip) => Some(ip),
-        TargetAddr::Domain(_) => None,
+        TargetAddr::Domain(_) => real_ip,
     };
     let mut input = TunRouteInput {
         network: target.network,
@@ -96,26 +134,92 @@ async fn select_flow(
     .flatten()
 }
 
+fn listener_destination_addr(
+    target: &Target,
+    dial: &Target,
+    real_ip: Option<IpAddr>,
+) -> SocketAddr {
+    let address = real_ip
+        .or_else(|| match dial.addr {
+            TargetAddr::Ip(ip) => Some(ip),
+            TargetAddr::Domain(_) => None,
+        })
+        .or_else(|| match target.addr {
+            TargetAddr::Ip(ip) => Some(ip),
+            TargetAddr::Domain(_) => None,
+        })
+        .unwrap_or_else(|| std::net::Ipv4Addr::UNSPECIFIED.into());
+    SocketAddr::new(address, target.port)
+}
+
 /// Match the TCP owner by the loopback socket pair while evaluating policy on the requested target.
 pub(crate) async fn select_listener(
     router: &crate::OutboundRouter,
     route: &xray_config::RouteContext<'_>,
     target: &Target,
     dial: &mut Target,
+    real_ip: Option<IpAddr>,
     dns: &crate::dns::RuntimeDnsResolvers,
 ) -> Result<crate::outbound::SelectedTcpSessionOutbound, crate::CoreError> {
     let Some(policy) = &dns.listener_policy else {
-        return router.select_tcp_session_outbound_with_tag_and_resolver(
-            route, target, dial, true, dns.destination.as_ref(),
-        ).await;
+        return router
+            .select_tcp_session_outbound_with_tag_and_resolver(
+                route,
+                target,
+                dial,
+                true,
+                dns.destination.as_ref(),
+            )
+            .await;
     };
-    let address = match target.addr {
-        TargetAddr::Ip(ip) => ip,
-        TargetAddr::Domain(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
-    };
+    let destination = listener_destination_addr(target, dial, real_ip);
     let tag = select_flow(
-        policy.as_ref(), route.source, route.local, SocketAddr::new(address, target.port),
-        target, dial, dns.destination.as_ref(),
-    ).await.ok_or(crate::CoreError::UnsupportedOutboundNetwork)?;
+        policy.as_ref(),
+        route.source,
+        route.local,
+        destination,
+        target,
+        dial,
+        real_ip,
+        dns.destination.as_ref(),
+    )
+    .await
+    .ok_or(crate::CoreError::UnsupportedOutboundNetwork)?;
     router.tun_tcp_outbound(&tag)
+}
+
+/// Evaluate listener policy for UDP sessions (such as SOCKS5 UDP ASSOCIATE) when attached.
+pub(crate) async fn select_udp_listener(
+    router: &crate::OutboundRouter,
+    route: &xray_config::RouteContext<'_>,
+    target: &Target,
+    dial: &mut Target,
+    real_ip: Option<IpAddr>,
+    dns: &crate::dns::RuntimeDnsResolvers,
+) -> Result<crate::outbound::SelectedUdpSessionOutbound, crate::CoreError> {
+    let Some(policy) = &dns.listener_policy else {
+        return router
+            .select_udp_session_outbound_with_tag_and_resolver(
+                route,
+                target,
+                dial,
+                true,
+                dns.destination.as_ref(),
+            )
+            .await;
+    };
+    let destination = listener_destination_addr(target, dial, real_ip);
+    let tag = select_flow(
+        policy.as_ref(),
+        route.source,
+        route.local,
+        destination,
+        target,
+        dial,
+        real_ip,
+        dns.destination.as_ref(),
+    )
+    .await
+    .ok_or(crate::CoreError::UnsupportedOutboundNetwork)?;
+    router.tun_udp_outbound(&tag)
 }

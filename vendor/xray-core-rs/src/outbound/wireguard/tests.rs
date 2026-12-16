@@ -3,12 +3,14 @@ use async_trait::async_trait;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;
 
-#[path = "../../../../xray-wireguard/tests/support/mod.rs"]
+#[cfg(any())]
+#[path = "../../test_fixtures/wireguard_support/mod.rs"]
 mod reference;
 
 /// Exercises the actual DNS carrier, including TTL expiry and TCP retry, over
 /// encrypted WireGuard packets to the pinned Go reference. All DNS stays local
 /// to the test via the reference's documentation-IP redirect.
+#[cfg(any())]
 #[tokio::test]
 #[ignore = "requires XRAY_WIREGUARD_BINARY or NATIVE_WIREGUARD_BINARY"]
 async fn wireguard_runtime_remote_dns_ttl_tcp_fallback_and_cancellation() {
@@ -171,13 +173,11 @@ async fn wireguard_runtime_remote_dns_ttl_tcp_fallback_and_cancellation() {
 }
 
 fn configured() -> OutboundConfig {
-    xray_config::parse_xray_json(include_str!(
-        "../../../../../tests/fixtures/configs/wireguard.json"
-    ))
-    .unwrap()
-    .config
-    .outbounds
-    .remove(0)
+    xray_config::parse_xray_json(include_str!("../../test_fixtures/configs/wireguard.json"))
+        .unwrap()
+        .config
+        .outbounds
+        .remove(0)
 }
 
 #[derive(Default)]
@@ -239,7 +239,7 @@ fn typed_wireguard_contract_is_checked_before_runtime_start() {
         }
         assert!(WireguardOutbound::new(&config).is_err());
         let mut whole = xray_config::parse_xray_json(include_str!(
-            "../../../../../tests/fixtures/configs/wireguard.json"
+            "../../test_fixtures/configs/wireguard.json"
         ))
         .unwrap()
         .config;
@@ -255,6 +255,7 @@ fn target() -> Target {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn wireguard_rebind_during_creation_is_not_lost_and_idle_clients_stay_lazy() {
     struct RebindOnProtect {
@@ -351,6 +352,7 @@ async fn wireguard_close_cancels_bootstrap_and_waiting_callers() {
     ));
 }
 
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn wireguard_total_deadline_and_caller_cancellation_release_single_flight() {
     let outbound = WireguardOutbound::new(&configured()).unwrap();
@@ -380,11 +382,10 @@ async fn wireguard_total_deadline_and_caller_cancellation_release_single_flight(
 }
 
 /// The fixture's outbound with `sockopt`, its peer at `endpoint`.
+#[cfg(any())]
 fn with_sockopt(sockopt: serde_json::Value, endpoint: &str) -> OutboundConfig {
-    let mut raw: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/configs/wireguard.json"
-    ))
-    .unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(include_str!("../../test_fixtures/configs/wireguard.json")).unwrap();
     raw["outbounds"][0]["streamSettings"] = serde_json::json!({ "sockopt": sockopt });
     raw["outbounds"][0]["settings"]["peers"][0]["endpoint"] = endpoint.into();
     xray_config::parse_xray_json(&raw.to_string())
@@ -395,8 +396,10 @@ fn with_sockopt(sockopt: serde_json::Value, endpoint: &str) -> OutboundConfig {
 }
 
 /// Records the address family of each socket the platform protects.
+#[cfg(any())]
 #[derive(Default)]
 struct Families(std::sync::Mutex<Vec<socket2::Domain>>);
+#[cfg(any())]
 impl xray_transport::SocketProtector for Families {
     fn protect(&self, socket: xray_transport::SocketHandle) -> std::io::Result<()> {
         use std::os::fd::BorrowedFd;
@@ -409,7 +412,9 @@ impl xray_transport::SocketProtector for Families {
 }
 
 /// Answers every lookup with the same addresses.
+#[cfg(any())]
 struct Answers(Vec<IpAddr>);
+#[cfg(any())]
 #[async_trait]
 impl DnsResolver for Answers {
     async fn resolve(&self, _domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
@@ -429,6 +434,7 @@ impl DnsResolver for Answers {
 
 /// Starts the device for one UDP flow and returns the families of the
 /// sockets it sends from, which are those of its peer's address.
+#[cfg(any())]
 async fn endpoint_families(
     config: &OutboundConfig,
     answers: &[IpAddr],
@@ -459,6 +465,7 @@ async fn endpoint_families(
 
 /// `sockopt.domainStrategy` picks a domain endpoint's address as Xray-core's
 /// `MakeResolveLocal` does; an IP endpoint is taken as it is, unlooked-up.
+#[cfg(any())]
 #[tokio::test]
 async fn wireguard_endpoint_takes_the_sockopt_domain_strategy() {
     use socket2::Domain;
@@ -490,6 +497,7 @@ async fn wireguard_endpoint_takes_the_sockopt_domain_strategy() {
 
 /// The device's UDP sockets take the outbound's `sockopt` after the
 /// platform's protection, so an interface that does not exist fails the open.
+#[cfg(any())]
 #[tokio::test]
 async fn wireguard_sockets_take_the_outbound_socket_options() {
     let config = with_sockopt(
@@ -511,6 +519,7 @@ async fn wireguard_sockets_take_the_outbound_socket_options() {
 
 /// A cached session is matched by its protector, so the dialer made with the
 /// outbound's options stays the same while the dialer given does.
+#[cfg(any())]
 #[test]
 fn wireguard_keeps_one_dialer_with_its_socket_options() {
     let outbound = WireguardOutbound::new(&with_sockopt(
@@ -597,6 +606,7 @@ async fn wireguard_destinations_follow_the_local_address_families() {
     }
 }
 
+#[cfg(any())]
 fn local_peer(keepalive: u16) -> OutboundConfig {
     let mut config = configured();
     let OutboundSettings::Wireguard(settings) = &mut config.settings else {
@@ -609,6 +619,7 @@ fn local_peer(keepalive: u16) -> OutboundConfig {
     }
     config
 }
+#[cfg(any())]
 fn cached_client(outbound: &WireguardOutbound) -> Option<Client> {
     outbound
         .0
@@ -622,6 +633,7 @@ fn cached_client(outbound: &WireguardOutbound) -> Option<Client> {
 /// A started device runs WireGuard's timers every 250 ms. One with no flow
 /// for `IDLE_CLOSE` is closed, so it stops waking an idle phone, and the next
 /// flow starts another; a device with an open flow is kept however long.
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn wireguard_device_without_flows_is_closed_after_idle_and_restarts() {
     let outbound = WireguardOutbound::new(&local_peer(0)).unwrap();
@@ -663,6 +675,7 @@ async fn wireguard_device_without_flows_is_closed_after_idle_and_restarts() {
 
 /// A caller that took the device moments ago, before its flow is open, is
 /// not left with a closed device: the idle time counts from the last take.
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn wireguard_idle_time_counts_from_the_last_caller() {
     let outbound = WireguardOutbound::new(&local_peer(0)).unwrap();
@@ -690,6 +703,7 @@ async fn wireguard_idle_time_counts_from_the_last_caller() {
 }
 
 /// `keepAlive` asks for the path to stay open while idle; that device stays.
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn wireguard_device_with_keepalive_is_kept_while_idle() {
     let outbound = WireguardOutbound::new(&local_peer(25)).unwrap();

@@ -76,9 +76,22 @@ pub(crate) async fn forward_plain_request(
         protocol: Some(protocol),
         attributes: Some(&attributes),
     };
+    let real_ip = (restored.provenance
+        == crate::dns_outbound_runtime::FakeIpTargetProvenance::Outside)
+        .then(|| match &request.destination.addr {
+            xray_routing::TargetAddr::Ip(ip) => Some(*ip),
+            xray_routing::TargetAddr::Domain(_) => None,
+        })
+        .flatten();
     let selected = crate::tun_route::select_listener(
-        context.router, &route, &route_target, &mut dial_target, context.dns,
-    ).await;
+        context.router,
+        &route,
+        &route_target,
+        &mut dial_target,
+        real_ip,
+        context.dns,
+    )
+    .await;
     let source = context.logger.is_enabled().then(|| {
         inbound
             .peer_addr()

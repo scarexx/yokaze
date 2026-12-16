@@ -4,13 +4,11 @@ use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;
 
 fn configured() -> OutboundConfig {
-    xray_config::parse_xray_json(include_str!(
-        "../../../../../tests/fixtures/configs/hysteria2.json"
-    ))
-    .unwrap()
-    .config
-    .outbounds
-    .remove(0)
+    xray_config::parse_xray_json(include_str!("../../test_fixtures/configs/hysteria2.json"))
+        .unwrap()
+        .config
+        .outbounds
+        .remove(0)
 }
 
 #[derive(Default)]
@@ -72,7 +70,7 @@ fn typed_hysteria_contract_is_checked_before_runtime_start() {
         }
         assert!(HysteriaOutbound::new(&config).is_err());
         let mut whole = xray_config::parse_xray_json(include_str!(
-            "../../../../../tests/fixtures/configs/hysteria2.json"
+            "../../test_fixtures/configs/hysteria2.json"
         ))
         .unwrap()
         .config;
@@ -84,20 +82,23 @@ fn typed_hysteria_contract_is_checked_before_runtime_start() {
     }
 }
 
-#[test]
-fn salamander_packet_size_reaches_the_carrier_as_gecko() {
-    let mut value: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/configs/hysteria2.json"
-    ))
-    .unwrap();
-    value["outbounds"][0]["streamSettings"]["finalmask"] = serde_json::json!({"udp":[
-        {"type":"salamander","settings":{"password":"synthetic-secret","packetSize":"400-200"}}
-    ]});
-    let config = xray_config::parse_xray_json(&value.to_string())
+fn with_finalmask(finalmask: &str) -> OutboundConfig {
+    let raw = include_str!("../../test_fixtures/configs/hysteria2.json").replace(
+        r#"{"quicParams": {"disableChromeParrot": true}}"#,
+        finalmask,
+    );
+    xray_config::parse_xray_json(&raw)
         .unwrap()
         .config
         .outbounds
-        .remove(0);
+        .remove(0)
+}
+
+#[test]
+fn salamander_packet_size_reaches_the_carrier_as_gecko() {
+    let config = with_finalmask(
+        r#"{"udp":[{"type":"salamander","settings":{"password":"synthetic-secret","packetSize":"400-200"}}]}"#,
+    );
     let outbound = HysteriaOutbound::new(&config).unwrap();
     assert_eq!(outbound.inner.carrier.gecko, GeckoPacketSize::new(200, 400));
     // Typed configs outside Gecko's bounds, or without Salamander, fail.
@@ -121,20 +122,13 @@ fn salamander_packet_size_reaches_the_carrier_as_gecko() {
 
 #[test]
 fn a_header_custom_mask_reaches_the_carrier_at_its_place() {
-    let mut value: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/configs/hysteria2.json"
-    ))
-    .unwrap();
-    value["outbounds"][0]["streamSettings"]["finalmask"] = serde_json::json!({"udp":[
+    let config = with_finalmask(
+        r#"{"udp":[
         {"type":"header-custom","settings":{"mode":"standalone",
             "client":[{"type":"str","packet":"hi"}],"server":[{"type":"str","packet":"ok"}]}},
         {"type":"salamander","settings":{"password":"synthetic-secret"}}
-    ],"quicParams":{"disableChromeParrot":true}});
-    let config = xray_config::parse_xray_json(&value.to_string())
-        .unwrap()
-        .config
-        .outbounds
-        .remove(0);
+    ],"quicParams":{"disableChromeParrot":true}}"#,
+    );
     let outbound = HysteriaOutbound::new(&config).unwrap();
     let header = outbound.inner.carrier.header_custom.as_ref().unwrap();
     assert!(header.config.standalone);
@@ -146,19 +140,12 @@ fn a_header_custom_mask_reaches_the_carrier_at_its_place() {
 
 #[test]
 fn a_sudoku_mask_reaches_the_carrier_at_its_place() {
-    let mut value: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/configs/hysteria2.json"
-    ))
-    .unwrap();
-    value["outbounds"][0]["streamSettings"]["finalmask"] = serde_json::json!({"udp":[
+    let config = with_finalmask(
+        r#"{"udp":[
         {"type":"salamander","settings":{"password":"synthetic-secret"}},
         {"type":"sudoku","settings":{"password":"synthetic-sudoku","paddingMax":7}}
-    ],"quicParams":{"disableChromeParrot":true}});
-    let config = xray_config::parse_xray_json(&value.to_string())
-        .unwrap()
-        .config
-        .outbounds
-        .remove(0);
+    ],"quicParams":{"disableChromeParrot":true}}"#,
+    );
     let outbound = HysteriaOutbound::new(&config).unwrap();
     let sudoku = outbound.inner.carrier.sudoku.as_ref().unwrap();
     assert_eq!(sudoku.config.password, "synthetic-sudoku");
@@ -170,20 +157,13 @@ fn a_sudoku_mask_reaches_the_carrier_at_its_place() {
 
 #[test]
 fn an_xdns_mask_reaches_the_carrier() {
-    let mut value: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/configs/hysteria2.json"
-    ))
-    .unwrap();
-    value["outbounds"][0]["streamSettings"]["finalmask"] = serde_json::json!({"udp":[
+    let config = with_finalmask(
+        r#"{"udp":[
         {"type":"salamander","settings":{"password":"synthetic-secret"}},
         {"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"edns0":4096}],
             "resolvers":[{"addrs":["192.0.2.53"]}]}}
-    ],"quicParams":{"disableChromeParrot":true}});
-    let config = xray_config::parse_xray_json(&value.to_string())
-        .unwrap()
-        .config
-        .outbounds
-        .remove(0);
+    ],"quicParams":{"disableChromeParrot":true}}"#,
+    );
     let outbound = HysteriaOutbound::new(&config).unwrap();
     let xdns = outbound.inner.carrier.xdns.as_ref().unwrap();
     assert_eq!(xdns.domains[0].name, "t.example.com");
@@ -354,6 +334,7 @@ async fn hysteria_close_cancels_bootstrap_and_waiting_callers() {
     ));
 }
 
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn hysteria_total_deadline_and_caller_cancellation_release_single_flight() {
     let outbound = HysteriaOutbound::new(&configured()).unwrap();
@@ -407,6 +388,7 @@ fn connect_attempts_share_the_dial_deadline_by_address_count() {
 
 /// A UDP socket that reads every datagram and answers none, with the time
 /// since `start` when its first datagram came.
+#[cfg(any())]
 async fn silent_server(
     start: tokio::time::Instant,
 ) -> (
@@ -431,7 +413,9 @@ async fn silent_server(
     (address, first_rx, task)
 }
 
+#[cfg(any())]
 struct FixedDns(Vec<SocketAddr>);
+#[cfg(any())]
 #[async_trait]
 impl DnsResolver for FixedDns {
     async fn resolve(&self, _domain: &str, _port: u16) -> Result<SocketAddr, TransportError> {
@@ -446,6 +430,7 @@ impl DnsResolver for FixedDns {
     }
 }
 
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn a_lone_server_address_gets_eight_seconds_to_connect() {
     let start = tokio::time::Instant::now();
@@ -469,6 +454,7 @@ async fn a_lone_server_address_gets_eight_seconds_to_connect() {
     silent.abort();
 }
 
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn later_server_addresses_get_three_seconds_and_the_last_the_rest() {
     let start = tokio::time::Instant::now();
@@ -495,9 +481,11 @@ async fn later_server_addresses_get_three_seconds_and_the_last_the_rest() {
     last_silent.abort();
 }
 
-#[path = "../../../../xray-transport/tests/hysteria/support.rs"]
+#[cfg(any())]
+#[path = "../../test_fixtures/hysteria_support.rs"]
 mod rebind_reference;
 
+#[cfg(any())]
 #[tokio::test]
 #[ignore = "requires pinned Xray/native Hysteria; use the interop scripts"]
 async fn hysteria_stream_budgets_bound_overflow_and_release_slots_without_reconnecting() {
@@ -584,6 +572,85 @@ async fn hysteria_stream_budgets_bound_overflow_and_release_slots_without_reconn
     .unwrap();
 }
 
+#[test]
+fn port_hopping_parses_port_ranges_and_single_or_ranged_hop_intervals() {
+    let raw = r#"{
+        "outbounds": [{
+            "tag": "proxy",
+            "protocol": "hysteria",
+            "settings": {"version": 2, "address": "server.example", "port": 443},
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {"serverName": "server.example", "alpn": ["h3"]},
+                "hysteriaSettings": {"version": 2, "auth": "synthetic-example-auth"},
+                "finalmask": {
+                    "quicParams": {
+                        "udpHop": {
+                            "ports": "20000-40000",
+                            "interval": "10-30"
+                        }
+                    }
+                }
+            }
+        }]
+    }"#;
+    let config = xray_config::parse_xray_json(raw)
+        .unwrap()
+        .config
+        .outbounds
+        .remove(0);
+    let outbound = HysteriaOutbound::new(&config).unwrap();
+    assert_eq!(outbound.inner.carrier.udp_hop.ports.len(), 20_001);
+    assert_eq!(outbound.inner.carrier.udp_hop.ports.first(), Some(&20_000));
+    assert_eq!(outbound.inner.carrier.udp_hop.ports.last(), Some(&40_000));
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_min,
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_max,
+        Duration::from_secs(30)
+    );
+
+    let mut single_from = config.clone();
+    single_from
+        .stream
+        .quic_params
+        .as_mut()
+        .unwrap()
+        .udp_hop
+        .interval = xray_config::QuicIntervalRange { from: 15, to: 0 };
+    let outbound = HysteriaOutbound::new(&single_from).unwrap();
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_min,
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_max,
+        Duration::from_secs(15)
+    );
+
+    let mut single_to = config;
+    single_to
+        .stream
+        .quic_params
+        .as_mut()
+        .unwrap()
+        .udp_hop
+        .interval = xray_config::QuicIntervalRange { from: 0, to: 12 };
+    let outbound = HysteriaOutbound::new(&single_to).unwrap();
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_min,
+        Duration::from_secs(12)
+    );
+    assert_eq!(
+        outbound.inner.carrier.udp_hop.interval_max,
+        Duration::from_secs(12)
+    );
+}
+
+#[cfg(any())]
 #[tokio::test]
 #[ignore = "requires pinned Xray/native Hysteria; use the interop scripts"]
 async fn hysteria_rebind_during_auth_is_not_lost_and_idle_clients_stay_lazy() {

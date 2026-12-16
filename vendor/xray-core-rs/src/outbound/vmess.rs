@@ -152,12 +152,30 @@ impl VmessOutbound {
         dialer: &TransportDialer,
         flow_id: [u8; 8],
     ) -> Result<UdpSession, CoreError> {
+        self.open_udp_with_mode(target, resolver, dialer, flow_id, true)
+            .await
+    }
+
+    pub(super) async fn open_udp_with_mode(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        flow_id: [u8; 8],
+        requires_local_resolution: bool,
+    ) -> Result<UdpSession, CoreError> {
         if target.network != RoutingNetwork::Udp {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
         if let Some(pool) = self.mux_pool(target)? {
-            let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
-            let download = self.0.carrier.resolve_download(resolver, dialer).await?;
+            let (candidates, download) = if requires_local_resolution {
+                (
+                    self.0.carrier.resolve_server(resolver, dialer).await?,
+                    self.0.carrier.resolve_download(resolver, dialer).await?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let child = pool
                 .open_datagram(
                     target,
@@ -174,8 +192,14 @@ impl VmessOutbound {
         // Match the pinned VMess cone-mode path; DNS and QUIC retain native
         // command 2. Association IDs are scoped to this owned UDP flow.
         if !matches!(target.port, 53 | 443) {
-            let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
-            let download = self.0.carrier.resolve_download(resolver, dialer).await?;
+            let (candidates, download) = if requires_local_resolution {
+                (
+                    self.0.carrier.resolve_server(resolver, dialer).await?,
+                    self.0.carrier.resolve_download(resolver, dialer).await?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let mut inner = self.0.carrier.open(&candidates, &download, dialer).await?;
             inner.release_record_alignment();
             let stream = ClientStream::new_mux(holding(inner), &self.0.account)?;
@@ -185,7 +209,11 @@ impl VmessOutbound {
                 self.0.flow_ids.derive(flow_id),
             )));
         }
-        let stream = self.open(target, resolver, dialer).await?;
+        let stream = if requires_local_resolution {
+            self.open(target, resolver, dialer).await?
+        } else {
+            self.open_resolved(target, &[], &[], dialer).await?
+        };
         let (reader, writer) = tokio::io::split(stream);
         Ok(UdpSession::Native(NativeUdpSession {
             target: target.clone(),

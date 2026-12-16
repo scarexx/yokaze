@@ -63,6 +63,13 @@ impl Shadowsocks2022Outbound {
         !matches!(self.mux_pool(target), Ok(None))
     }
 
+    pub(super) fn has_udp_mux(&self) -> bool {
+        self.0
+            .mux
+            .as_ref()
+            .is_some_and(super::mux::Runtime::pools_udp)
+    }
+
     pub fn server(&self) -> &Target {
         &self.0.carrier.server
     }
@@ -152,12 +159,31 @@ impl Shadowsocks2022Outbound {
         dialer: &TransportDialer,
         flow_id: [u8; 8],
     ) -> Result<UdpSession, CoreError> {
+        self.open_udp_with_mode(target, resolver, dialer, flow_id, true, false)
+            .await
+    }
+
+    pub(super) async fn open_udp_with_mode(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        flow_id: [u8; 8],
+        requires_local_resolution: bool,
+        chained: bool,
+    ) -> Result<UdpSession, CoreError> {
         if target.network != RoutingNetwork::Udp {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
         if let Some(pool) = self.mux_pool(target)? {
-            let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
-            let download = self.0.carrier.resolve_download(resolver, dialer).await?;
+            let (candidates, download) = if requires_local_resolution {
+                (
+                    self.0.carrier.resolve_server(resolver, dialer).await?,
+                    self.0.carrier.resolve_download(resolver, dialer).await?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let child = pool
                 .open_datagram(
                     target,
@@ -169,6 +195,9 @@ impl Shadowsocks2022Outbound {
                 child,
                 target.clone(),
             ))));
+        }
+        if chained {
+            return Err(CoreError::UnsupportedOutboundProxyNetwork("UDP"));
         }
 
         Method::validate_target(target)?;

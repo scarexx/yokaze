@@ -6033,8 +6033,6 @@ dependencies = [
 [[package]]
 name = "shaped-rustls"
 version = "0.23.4600"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf"
 dependencies = [
  "aws-lc-rs",
  "brotli",
@@ -8383,7 +8381,6 @@ dependencies = [
 [[package]]
 name = "xray-proxy"
 version = "0.11.0"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
  "aes 0.9.4",
  "aws-lc-rs",
@@ -8483,7 +8480,6 @@ dependencies = [
 [[package]]
 name = "xray-transport"
 version = "0.11.0"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -8562,13 +8558,13 @@ dependencies = [
 [[package]]
 name = "xray-wireguard"
 version = "0.11.0"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
  "bytes",
  "rand 0.8.8",
  "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "xray-gotatun",
  "xray-proxy",

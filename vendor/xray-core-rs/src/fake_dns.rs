@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,9 @@ pub(crate) struct FakeIpMapper {
     lease_index: BTreeSet<(Instant, usize)>,
     by_domain: HashMap<Arc<str>, usize>,
     by_ipv4: HashMap<Ipv4Addr, usize>,
+    /// Optional `(network_base, prefix)` for IPv6 Fake-IP synthesis (`prefix <= 96`).
+    /// The bottom 32 bits mirror the IPv4 pool offset, keeping A and AAAA leases in 1:1 sync.
+    ipv6_pool: Option<(u128, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +143,25 @@ impl FakeIpMapper {
             lease_index: BTreeSet::new(),
             by_domain: HashMap::new(),
             by_ipv4: HashMap::new(),
+            ipv6_pool: None,
         })
+    }
+
+    /// Configures an IPv6 Fake-IP pool (`prefix <= 96`, e.g. `fc00::/18`).
+    pub(crate) fn with_ipv6_pool(mut self, network: Ipv6Addr, prefix: u8) -> Self {
+        if prefix <= 96 {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << u32::from(128 - prefix)
+            };
+            self.ipv6_pool = Some((u128::from(network) & mask, prefix));
+        }
+        self
+    }
+
+    pub(crate) fn has_ipv6_pool(&self) -> bool {
+        self.ipv6_pool.is_some()
     }
 
     pub(crate) fn ttl(&self) -> u32 {
@@ -216,6 +237,47 @@ impl FakeIpMapper {
     pub(crate) fn domain_for_ipv4(&mut self, ip: Ipv4Addr) -> Option<Arc<str>> {
         let slot = *self.by_ipv4.get(&ip)?;
         Some(Arc::clone(&self.entries.get(slot)?.as_ref()?.domain))
+    }
+
+    /// Returns a stable synthetic IPv6 address paired 1:1 with the domain's IPv4 slot.
+    pub(crate) fn allocate_ipv6(&mut self, domain: &str) -> Option<Ipv6Addr> {
+        let (v6_base, _) = self.ipv6_pool?;
+        let v4 = self.allocate_ipv4(domain)?;
+        let offset = u32::from(v4).checked_sub(self.network_base)?;
+        Some(Ipv6Addr::from(v6_base | u128::from(offset)))
+    }
+
+    /// Resolves a synthetic IPv4 or IPv6 address back to its DNS name.
+    pub(crate) fn lookup_ip(&mut self, ip: IpAddr) -> FakeIpLookup {
+        match ip {
+            IpAddr::V4(v4) => self.lookup_ipv4(v4),
+            IpAddr::V6(v6) => {
+                let Some((v6_base, prefix)) = self.ipv6_pool else {
+                    return FakeIpLookup::Outside;
+                };
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << u32::from(128 - prefix)
+                };
+                let raw = u128::from(v6);
+                if (raw & mask) != v6_base {
+                    return FakeIpLookup::Outside;
+                }
+                let host_bits = raw & !mask;
+                let Ok(offset) = u32::try_from(host_bits) else {
+                    return FakeIpLookup::InPoolUnmapped;
+                };
+                let Some(raw_v4) = self.network_base.checked_add(offset) else {
+                    return FakeIpLookup::InPoolUnmapped;
+                };
+                if let Some(domain) = self.domain_for_ipv4(Ipv4Addr::from(raw_v4)) {
+                    FakeIpLookup::Mapped(domain)
+                } else {
+                    FakeIpLookup::InPoolUnmapped
+                }
+            }
+        }
     }
 
     /// Classifies a client-supplied IPv4 address without erasing whether an
@@ -312,6 +374,7 @@ impl FakeIpMapper {
     fn snapshot(&self) -> FakeIpSnapshot {
         FakeIpSnapshot {
             pool: self.pool(),
+            ipv6_pool: self.ipv6_pool,
             entries: self
                 .entries
                 .iter()
@@ -319,6 +382,90 @@ impl FakeIpMapper {
                 .map(|entry| (Arc::clone(&entry.domain), entry.ip, entry.reusable_after))
                 .collect(),
         }
+    }
+
+    pub(crate) fn export_entries(&self) -> Vec<(String, IpAddr)> {
+        Self::export_raw_entries(
+            self.network_base,
+            self.ipv6_pool,
+            self.entries
+                .iter()
+                .flatten()
+                .map(|entry| (entry.domain.as_ref(), entry.ip)),
+        )
+    }
+
+    fn export_raw_entries<'a>(
+        network_base: u32,
+        ipv6_pool: Option<(u128, u8)>,
+        entries: impl Iterator<Item = (&'a str, Ipv4Addr)>,
+    ) -> Vec<(String, IpAddr)> {
+        let mut exported = Vec::new();
+        for (domain, ip) in entries {
+            exported.push((domain.to_owned(), IpAddr::V4(ip)));
+            if let Some((v6_base, _)) = ipv6_pool {
+                if let Some(offset) = u32::from(ip).checked_sub(network_base) {
+                    let v6 = Ipv6Addr::from(v6_base | u128::from(offset));
+                    exported.push((domain.to_owned(), IpAddr::V6(v6)));
+                }
+            }
+        }
+        exported
+    }
+
+    fn ipv4_from_cached_ip(&self, ip: IpAddr) -> Option<Ipv4Addr> {
+        match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => {
+                let (v6_base, prefix) = self.ipv6_pool?;
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << u32::from(128 - prefix)
+                };
+                let raw = u128::from(v6);
+                if (raw & mask) != v6_base {
+                    return None;
+                }
+                let offset = u32::try_from(raw & !mask).ok()?;
+                self.network_base.checked_add(offset).map(Ipv4Addr::from)
+            }
+        }
+    }
+
+    /// Imports persisted `(domain, fake_ip)` pairs into this mapper, bounded
+    /// strictly by `poolSize` and skipping out-of-pool, reserved, or
+    /// conflicting mappings. Paired IPv4 and IPv6 entries for the same domain
+    /// share one 1:1 slot cleanly.
+    pub(crate) fn import_entries(&mut self, entries: &[(String, IpAddr)], now: Instant) -> usize {
+        let reusable_after = now
+            .checked_add(Duration::from_secs(u64::from(self.ttl)))
+            .unwrap_or(now);
+        let mut imported = 0;
+        for (domain, addr) in entries {
+            if self.by_domain.len() >= self.max_mappings {
+                break;
+            }
+            let Some(domain) = normalize_dns_domain(domain) else {
+                continue;
+            };
+            let Some(ip) = self.ipv4_from_cached_ip(*addr) else {
+                continue;
+            };
+            if !self.is_allocatable(ip)
+                || self.by_ipv4.contains_key(&ip)
+                || self.by_domain.contains_key(domain.as_str())
+            {
+                continue;
+            }
+            if self
+                .insert_mapping(self.entries.len(), Arc::from(domain), ip, reusable_after)
+                .is_some()
+            {
+                imported += 1;
+            }
+        }
+        imported
     }
 
     /// Adopts the mappings of a stopped mapper with the same pool, returning
@@ -362,6 +509,7 @@ impl FakeIpMapper {
 /// The mappings of a stopped mapper, at most `poolSize` of them.
 struct FakeIpSnapshot {
     pool: FakeIpPool,
+    ipv6_pool: Option<(u128, u8)>,
     entries: Vec<(Arc<str>, Ipv4Addr, Instant)>,
 }
 
@@ -408,6 +556,21 @@ impl FakeIpStore {
 
     fn save(&self, snapshot: FakeIpSnapshot) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+    }
+
+    pub(crate) fn export(&self) -> Vec<(String, IpAddr)> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(snapshot) = guard.as_ref() else {
+            return Vec::new();
+        };
+        FakeIpMapper::export_raw_entries(
+            snapshot.pool.network_base,
+            snapshot.ipv6_pool,
+            snapshot
+                .entries
+                .iter()
+                .map(|(domain, ip, _)| (domain.as_ref(), *ip)),
+        )
     }
 
     /// How many mappings the store holds.
@@ -468,7 +631,6 @@ impl FakeIpCarryOver {
         self.adopted
     }
 
-    #[cfg(test)]
     pub(crate) fn mapper(&self) -> &Arc<Mutex<FakeIpMapper>> {
         &self.mapper
     }

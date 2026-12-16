@@ -511,7 +511,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{
         monotonic_millis, LogThrottle, RuntimeLogConfig, RuntimeLogger, RuntimeLoggerInner,

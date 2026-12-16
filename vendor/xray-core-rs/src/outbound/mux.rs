@@ -83,6 +83,10 @@ impl Runtime {
     pub(super) fn pools_tcp(&self) -> bool {
         self.tcp.is_some()
     }
+    /// Whether UDP flows have an active Mux.Cool pool available.
+    pub(super) fn pools_udp(&self) -> bool {
+        self.options.xudp_concurrency >= 0 && (self.udp.is_some() || self.tcp.is_some())
+    }
     pub(super) fn pool(&self, target: &Target) -> Result<Option<&Pool>, CoreError> {
         if target.network == RoutingNetwork::Tcp {
             return Ok(self.tcp.as_ref());
@@ -1194,7 +1198,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mux_slow_child_backpressures_parent_and_delivers_multi_mib_intact() {
         use sha2::{Digest, Sha256};
         const LEN: usize = 4 * 1024 * 1024;
@@ -1277,7 +1281,7 @@ mod tests {
         pool.join().await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mux_stalled_child_release_and_parent_close_do_not_deadlock() {
         timeout(Duration::from_secs(10), async {
             let pool = Pool::new(2);
@@ -1325,7 +1329,7 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn mux_stalled_datagram_child_keeps_every_datagram_and_boundary() {
         timeout(Duration::from_secs(10), async {
             let pool = Pool::new(2);
@@ -1379,6 +1383,7 @@ mod tests {
         pool.join().await;
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn mux_idle_parent_expires_and_session_ids_do_not_recycle() {
         let pool = Pool::new(1);

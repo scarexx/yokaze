@@ -18,6 +18,10 @@ pub(crate) enum Session {
         session: super::masque::MasqueUdpSession,
         requested: Target,
     },
+    External {
+        session: Box<dyn super::ExternalUdpSession>,
+        requested: Target,
+    },
 }
 pub(crate) struct Datagram {
     pub(crate) source: Target,
@@ -31,6 +35,63 @@ pub(crate) async fn open(
     dialer: &TransportDialer,
     global_id: [u8; 8],
 ) -> Result<Session, CoreError> {
+    if let UdpOutbound::Chained { outbound, proxy } = outbound {
+        let proxy_dialer = prepare_outbound_proxy_dialer(proxy, bootstrap, dialer, None).await?;
+        let strategy = match proxy.primary() {
+            TcpOutbound::Freedom(freedom) => freedom.domain_strategy(),
+            _ => DomainStrategy::AsIs,
+        };
+        let bootstrap = DomainStrategyResolver::new(bootstrap, strategy);
+        let requires_local_resolution = proxy_chain_requires_local_resolution(proxy);
+        return match outbound.primary() {
+            UdpOutbound::Vless(outbound) => Ok(Session::VlessMux(
+                outbound
+                    .open_mux_udp_with_mode(
+                        target,
+                        &bootstrap,
+                        &proxy_dialer,
+                        global_id,
+                        requires_local_resolution,
+                    )
+                    .await?,
+            )),
+            UdpOutbound::Trojan(outbound) => Ok(Session::Trojan(
+                outbound
+                    .open_udp_with_mode(
+                        target,
+                        &bootstrap,
+                        &proxy_dialer,
+                        global_id,
+                        requires_local_resolution,
+                    )
+                    .await?,
+            )),
+            UdpOutbound::Vmess(outbound) => Ok(Session::Vmess(
+                outbound
+                    .open_udp_with_mode(
+                        target,
+                        &bootstrap,
+                        &proxy_dialer,
+                        global_id,
+                        requires_local_resolution,
+                    )
+                    .await?,
+            )),
+            UdpOutbound::Shadowsocks2022(outbound) => Ok(Session::Shadowsocks2022(Box::new(
+                outbound
+                    .open_udp_with_mode(
+                        target,
+                        &bootstrap,
+                        &proxy_dialer,
+                        global_id,
+                        requires_local_resolution,
+                        true,
+                    )
+                    .await?,
+            ))),
+            _ => Err(CoreError::UnsupportedOutboundProxyNetwork("UDP")),
+        };
+    }
     match outbound {
         UdpOutbound::Vless(outbound) => Ok(Session::VlessMux(
             outbound
@@ -68,6 +129,12 @@ pub(crate) async fn open(
             session: outbound.open_udp(target, bootstrap, dialer).await?,
             requested: target.clone(),
         }),
+        UdpOutbound::External(outbound) => Ok(Session::External {
+            session: outbound
+                .open_udp(target, destination, bootstrap, dialer)
+                .await?,
+            requested: target.clone(),
+        }),
         _ => Err(CoreError::UnsupportedOutboundNetwork),
     }
 }
@@ -84,17 +151,22 @@ pub(crate) async fn open_within_handshake(
     dialer: &TransportDialer,
     global_id: [u8; 8],
 ) -> Result<Session, CoreError> {
-    let level = match outbound {
+    let primary = outbound.primary();
+    let level = match primary {
         UdpOutbound::Vless(outbound) => outbound.user().level,
         UdpOutbound::Trojan(outbound) => outbound.level(),
         UdpOutbound::Socks(outbound) => outbound.level(),
         UdpOutbound::Vmess(outbound) => outbound.level(),
         UdpOutbound::Shadowsocks2022(outbound) => outbound.level(),
-        UdpOutbound::Hysteria(_) | UdpOutbound::Wireguard(_) | UdpOutbound::Masque(_) => 0,
+        UdpOutbound::Hysteria(_)
+        | UdpOutbound::Wireguard(_)
+        | UdpOutbound::Masque(_)
+        | UdpOutbound::External(_) => 0,
         UdpOutbound::Freedom(_) => return Err(CoreError::UnsupportedOutboundNetwork),
+        UdpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
     };
     let mut handshake = effective_policy_for_level(config, Some(level)).handshake;
-    if matches!(outbound, UdpOutbound::Masque(_)) {
+    if matches!(primary, UdpOutbound::Masque(_)) {
         handshake = super::masque::open_timeout(handshake);
     }
     within_handshake(
@@ -131,6 +203,7 @@ impl Session {
             Self::Vmess(session) => session.max_payload(),
             Self::Wireguard { session, .. } => session.max_payload(),
             Self::Masque { session, .. } => session.max_payload(),
+            Self::External { session, .. } => session.max_payload(),
             // Shadowsocks of either family: what fits Xray's 8192-byte UDP
             // buffer after this method's framing for `target`, or one Mux frame.
             Self::Shadowsocks2022(session) => session.max_payload(target),
@@ -146,9 +219,11 @@ impl Session {
         match self {
             Self::VlessMux(_) | Self::Trojan(_) | Self::Vmess(_) => false,
             Self::Shadowsocks2022(session) => session.loses_datagrams(),
-            Self::Socks(_) | Self::Hysteria(_) | Self::Wireguard { .. } | Self::Masque { .. } => {
-                true
-            }
+            Self::Socks(_)
+            | Self::Hysteria(_)
+            | Self::Wireguard { .. }
+            | Self::Masque { .. }
+            | Self::External { .. } => true,
         }
     }
     pub(crate) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
@@ -171,6 +246,12 @@ impl Session {
                     return Err(xray_wireguard::Error::NoRoute.into());
                 }
                 session.send(payload).await
+            }
+            Self::External { session, requested } => {
+                if target != requested {
+                    return Err(xray_wireguard::Error::NoRoute.into());
+                }
+                session.send(payload).await.map_err(CoreError::from)
             }
         }
     }
@@ -200,6 +281,17 @@ impl Session {
                 })
             }
             Self::Masque { session, .. } => {
+                let peer = session.peer_addr();
+                Ok(Datagram {
+                    source: Target::new(
+                        RoutingTargetAddr::Ip(peer.ip()),
+                        peer.port(),
+                        RoutingNetwork::Udp,
+                    ),
+                    payload: session.recv().await?.to_vec(),
+                })
+            }
+            Self::External { session, .. } => {
                 let peer = session.peer_addr();
                 Ok(Datagram {
                     source: Target::new(

@@ -7,6 +7,17 @@ use std::{io, net::SocketAddr};
 use bytes::Bytes;
 use tokio::io::ReadBuf;
 
+const FREEDOM_UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+/// Raises OS UDP receive/send socket buffers so high-throughput QUIC and
+/// gaming flows do not drop datagrams against the 64 KiB Windows Winsock
+/// default. Non-fatal platform limits are ignored.
+pub(crate) fn tune_udp_socket_buffers(socket: &tokio::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_recv_buffer_size(FREEDOM_UDP_SOCKET_BUFFER_SIZE);
+    let _ = sock_ref.set_send_buffer_size(FREEDOM_UDP_SOCKET_BUFFER_SIZE);
+}
+
 /// A freedom UDP flow's socket. Under masks it sends only to the flow's
 /// destination, the address the masks were opened for, and takes replies
 /// only from it.

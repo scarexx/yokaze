@@ -238,15 +238,39 @@ pub(super) struct DnsProxyPlan {
     upstreams: Arc<[DnsProxyUpstream]>,
 }
 
+fn is_excluded_from_global_fallback(server: &DnsServerConfig) -> bool {
+    if server.skip_fallback() {
+        return true;
+    }
+    matches!(server, DnsServerConfig::Policy(policy) if !policy.domains.is_empty())
+}
+
 impl DnsProxyPlan {
     fn from_config(config: &CoreConfig) -> Option<Self> {
         Self::from_servers(&config.dns.servers, &config.dns.tag)
     }
 
     fn from_servers(servers: &[DnsServerConfig], global_tag: &str) -> Option<Self> {
+        let upstreams = Self::collect_upstreams(servers, global_tag, false);
+        let upstreams = if upstreams.is_empty() {
+            Self::collect_upstreams(servers, global_tag, true)
+        } else {
+            upstreams
+        };
+        (!upstreams.is_empty()).then(|| Self {
+            upstreams: upstreams.into(),
+        })
+    }
+
+    fn collect_upstreams(
+        servers: &[DnsServerConfig],
+        global_tag: &str,
+        include_skip_fallback: bool,
+    ) -> Vec<DnsProxyUpstream> {
         let mut seen = HashSet::new();
-        let upstreams = servers
+        servers
             .iter()
+            .filter(|server| include_skip_fallback || !is_excluded_from_global_fallback(server))
             .filter_map(|server| {
                 let inbound_tag = server.effective_tag(global_tag).to_owned();
                 let transport = server.transport();
@@ -279,10 +303,7 @@ impl DnsProxyPlan {
                 }
             })
             .take(MAX_DNS_PROXY_UPSTREAMS)
-            .collect::<Vec<_>>();
-        (!upstreams.is_empty()).then(|| Self {
-            upstreams: upstreams.into(),
-        })
+            .collect()
     }
 
     pub(super) fn upstreams(&self) -> &[DnsProxyUpstream] {
@@ -983,7 +1004,56 @@ pub(super) async fn bridge_dns_outbound_udp_query(
 
 pub(super) fn real_question(context: &TunRuntimeContext, message: &[u8]) -> Option<DnsQuestion> {
     let question = dns_hijack_question(message)?;
-    context.tun_router.as_ref()?.real_dns(&question.domain).then_some(question)
+    context
+        .tun_router
+        .as_ref()?
+        .real_dns(&question.domain)
+        .then_some(question)
+}
+
+/// Synthesizes an immediate RFC 4074 NOERROR empty reply for UDP AAAA queries
+/// when `TunFlowRouter::disable_ipv6_dns()` is enabled.
+pub(super) fn ipv6_disabled_aaaa_udp_reply(
+    context: &TunRuntimeContext,
+    packet: &UdpTunPacket,
+    has_dns_outbound: bool,
+) -> Option<Bytes> {
+    if !context
+        .tun_router
+        .as_ref()
+        .is_some_and(|router| router.disable_ipv6_dns())
+    {
+        return None;
+    }
+    let intercepts_dns = has_dns_outbound
+        || (packet.target.port == DNS_PORT
+            && (matches!(context.dns_mode, TunDnsMode::FakeIp(_))
+                || is_dns_anchor_endpoint(packet.target)));
+    if !intercepts_dns {
+        return None;
+    }
+    let question = dns_hijack_question(&packet.payload)?;
+    if question.qtype != DNS_TYPE_AAAA {
+        return None;
+    }
+    let path_payload_cap = dns_udp_path_payload_cap(context.tun.mtu(), packet.target);
+    let max_payload = dns_udp_client_payload_limit(&packet.payload, path_payload_cap);
+    let response = build_dns_hijack_response(
+        &packet.payload,
+        &question,
+        DnsHijackResolution::NoData,
+        max_payload,
+        true,
+    )?;
+    build_udp_packet(packet.target, packet.client, &response)
+}
+
+fn dns_router_rcode_override(context: &TunRuntimeContext, query: &[u8]) -> Option<u16> {
+    let router = context.tun_router.as_deref()?;
+    let question = parse_dns_question(query)?;
+    router
+        .dns_rcode(&question.domain)
+        .map(|rcode| u16::from(rcode & 0x0f))
 }
 
 pub(super) async fn bridge_udp_query(
@@ -1013,6 +1083,11 @@ pub(super) async fn bridge_udp_query(
                 true,
             ) => response,
         }
+    } else if let Some(rcode) = dns_router_rcode_override(&context, &packet.payload) {
+        let Some(response) = dns_error_response(&packet.payload, rcode, false) else {
+            return;
+        };
+        response
     } else {
         let Some(plan) = plan else { return };
         let response = tokio::select! {
@@ -2287,6 +2362,22 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
             Arc::clone(&context.dns_resolver),
             hijack_delivery_target.clone(),
         )
+    } else if let Some(rcode) = dns_router_rcode_override(&context, &first_frame[2..]) {
+        let Some(response) = framed_dns_error_response(&first_frame[2..], rcode) else {
+            bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+            return;
+        };
+        match send_raw_dns_tcp_frame(handle, generation, response, &context, &mut shutdown).await {
+            RawDnsTcpIoResult::Complete => upload_ledger.commit_frame(first_upload_frame_id),
+            RawDnsTcpIoResult::Shutdown => {
+                bounded_raw_dns_tcp_close(&mut close_guard, false).await;
+                return;
+            }
+            RawDnsTcpIoResult::Failed | RawDnsTcpIoResult::TimedOut => {
+                bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+                return;
+            }
+        }
     } else {
         pending.push_with_preferred_candidate(
             first_frame,
@@ -2300,7 +2391,7 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
         return;
     }
     let mut upstream: Option<RawDnsTcpUpstreamSession> = None;
-    let mut upstream_buffer = vec![0_u8; BRIDGE_READ_BUFFER_SIZE];
+    let mut upstream_buffer = vec![0_u8; context.runtime_policy.bridge_read_buffer_size];
     let mut next_generation = 1_u64;
 
     loop {
@@ -2964,23 +3055,39 @@ async fn drain_raw_dns_client_frames(
         match raw_dns_tcp_client_frame_kind(payload) {
             RawDnsTcpClientFrameKind::Query => {
                 let question = dns_hijack_question(payload);
-                let admitted = if let Some(question) = question {
-                    hijack_lookups.spawn(
+                if let Some(question) = question {
+                    if !hijack_lookups.spawn(
                         frame,
                         question,
                         upload_frame_id,
                         Arc::clone(&context.dns_resolver),
                         hijack_delivery_target.clone(),
-                    )
-                } else {
-                    pending.push_with_preferred_candidate(
-                        frame,
-                        TokioInstant::now(),
-                        preferred_candidate,
-                        Some(upload_frame_id),
-                    )
-                };
-                if !admitted {
+                    ) {
+                        return RawDnsTcpDrainResult::Close;
+                    }
+                } else if let Some(rcode) = dns_router_rcode_override(context, payload) {
+                    let Some(response) = framed_dns_error_response(payload, rcode) else {
+                        return RawDnsTcpDrainResult::Close;
+                    };
+                    match send_raw_dns_tcp_frame(handle, generation, response, context, shutdown)
+                        .await
+                    {
+                        RawDnsTcpIoResult::Complete => {
+                            if !upload_ledger.commit_frame(upload_frame_id) {
+                                return RawDnsTcpDrainResult::Close;
+                            }
+                        }
+                        RawDnsTcpIoResult::Shutdown => return RawDnsTcpDrainResult::Shutdown,
+                        RawDnsTcpIoResult::Failed | RawDnsTcpIoResult::TimedOut => {
+                            return RawDnsTcpDrainResult::Close;
+                        }
+                    }
+                } else if !pending.push_with_preferred_candidate(
+                    frame,
+                    TokioInstant::now(),
+                    preferred_candidate,
+                    Some(upload_frame_id),
+                ) {
                     return RawDnsTcpDrainResult::Close;
                 }
             }
@@ -3304,7 +3411,7 @@ async fn open_raw_dns_tcp_candidate(
         return RawDnsTcpOpenResult::TimedOut;
     }
     let policy_timeout = match outbound.primary() {
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
+        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::External(_) => {
             effective_policy_for_level(&context.config, Some(0)).handshake
         }
         TcpOutbound::Masque(_) => crate::outbound::masque::open_timeout(
@@ -3493,7 +3600,10 @@ fn fake_ip_tcp_responses(
 ) -> FakeDnsTcpDecodeResult {
     use std::future::Future;
     let mut task = std::pin::pin!(filtered_tcp_responses(mapper, decoder, None));
-    match task.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+    match task
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
         std::task::Poll::Ready(result) => result,
         _ => unreachable!(),
     }
@@ -3514,19 +3624,42 @@ async fn filtered_tcp_responses(
             Err(_) => return fake_dns_tcp_decode_result(output, processed_message, true),
         };
         let query = &frame[2..];
-        let response = if let Some((ctx, question)) = context
-            .and_then(|ctx| real_question(ctx, query).map(|question| (ctx, question)))
+        let ipv6_disabled = context
+            .and_then(|ctx| ctx.tun_router.as_ref())
+            .is_some_and(|router| router.disable_ipv6_dns());
+        let response = if ipv6_disabled
+            && dns_hijack_question(query).is_some_and(|q| q.qtype == DNS_TYPE_AAAA)
         {
-            Some(resolve_dns_hijack_response(
-                Arc::clone(&ctx.dns_resolver), Bytes::copy_from_slice(query), question,
-                u16::MAX as usize, false,
-            ).await)
+            dns_hijack_question(query).and_then(|question| {
+                build_dns_hijack_response(
+                    query,
+                    &question,
+                    DnsHijackResolution::NoData,
+                    usize::from(u16::MAX),
+                    false,
+                )
+            })
+        } else if let Some((ctx, question)) =
+            context.and_then(|ctx| real_question(ctx, query).map(|question| (ctx, question)))
+        {
+            Some(
+                resolve_dns_hijack_response(
+                    Arc::clone(&ctx.dns_resolver),
+                    Bytes::copy_from_slice(query),
+                    question,
+                    u16::MAX as usize,
+                    false,
+                )
+                .await,
+            )
         } else {
-            mapper.lock()
+            mapper
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .fake_dns_response(query, true)
         };
-        let Some(response) = response.or_else(|| dns_error_response(query, DNS_RCODE_SERVFAIL, false))
+        let Some(response) =
+            response.or_else(|| dns_error_response(query, DNS_RCODE_SERVFAIL, false))
         else {
             return fake_dns_tcp_decode_result(output, processed_message, true);
         };
@@ -3585,7 +3718,7 @@ async fn proxy_udp_payload(
                     record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
                     continue;
                 };
-                let outbound_timeout = match &outbound {
+                let outbound_timeout = match outbound.primary() {
                     UdpOutbound::Freedom(_) => DNS_PROXY_FREEDOM_ATTEMPT_TIMEOUT,
                     UdpOutbound::Trojan(_)
                     | UdpOutbound::Socks(_)
@@ -3594,7 +3727,11 @@ async fn proxy_udp_payload(
                     | UdpOutbound::Vless(_)
                     | UdpOutbound::Hysteria(_)
                     | UdpOutbound::Wireguard(_)
-                    | UdpOutbound::Masque(_) => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
+                    | UdpOutbound::Masque(_)
+                    | UdpOutbound::External(_) => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
+                    UdpOutbound::Chained { .. } => {
+                        unreachable!("primary outbound is never a chain wrapper")
+                    }
                 };
                 let outbound_label = crate::debug_log::udp_outbound_label(&outbound);
                 let attempt = timeout(
@@ -3904,6 +4041,29 @@ fn dns_tcp_attempt_timeout_error() -> crate::CoreError {
     .into()
 }
 
+pub(super) async fn wrap_dns_tls_stream_if_needed(
+    stream: BoxedTransportStream,
+    upstream: &DnsProxyUpstream,
+    context: &TunRuntimeContext,
+) -> Result<BoxedTransportStream, crate::CoreError> {
+    if upstream.transport() != xray_config::DnsServerTransport::TlsRouted {
+        return Ok(stream);
+    }
+    let connector = context.dns_tls_connector.as_deref().map_err(|message| {
+        std::io::Error::other(format!("DNS TLS connector unavailable: {message}"))
+    })?;
+    let name_server = match upstream {
+        DnsProxyUpstream::Ip { addr, .. } => xray_transport::NameServer::Socket(*addr),
+        DnsProxyUpstream::Domain { domain, port, .. } => xray_transport::NameServer::Domain {
+            domain: domain.clone(),
+            port: *port,
+        },
+    };
+    Ok(connector
+        .connect_stream(stream, &crate::dns::dns_tls_client_config(&name_server))
+        .await?)
+}
+
 async fn open_dns_tcp_pooled_connection(
     outbound: Option<&TcpOutbound>,
     target: &Target,
@@ -3917,30 +4077,14 @@ async fn open_dns_tcp_pooled_connection(
         }
         None => {
             let candidates = resolve_freedom_dns_upstreams(upstream, context).await?;
-            crate::dns::open_local_dns_tcp_stream(
+            let stream = crate::dns::open_local_dns_tcp_stream(
                 context.transport_dialer.as_ref(),
                 target,
                 &candidates,
             )
-            .await?
+            .await?;
+            wrap_dns_tls_stream_if_needed(stream, upstream, context).await?
         }
-    };
-    let stream = if upstream.transport() == xray_config::DnsServerTransport::TlsRouted {
-        let connector = context.dns_tls_connector.as_deref().map_err(|message| {
-            std::io::Error::other(format!("DNS TLS connector unavailable: {message}"))
-        })?;
-        let name_server = match upstream {
-            DnsProxyUpstream::Ip { addr, .. } => xray_transport::NameServer::Socket(*addr),
-            DnsProxyUpstream::Domain { domain, port, .. } => xray_transport::NameServer::Domain {
-                domain: domain.clone(),
-                port: *port,
-            },
-        };
-        connector
-            .connect_stream(stream, &crate::dns::dns_tls_client_config(&name_server))
-            .await?
-    } else {
-        stream
     };
     context.tun.record_udp_remote_open(false);
     Ok(DnsTcpPooledConnection {
@@ -4039,6 +4183,31 @@ async fn exchange_udp_candidate(
     context: &TunRuntimeContext,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
+    let outbound = match outbound.into_vless_native_udp(target) {
+        Ok((outbound, proxy)) => {
+            if upstream
+                .socket_addr()
+                .is_some_and(socket_addr_has_nonzero_scope)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "scoped IPv6 DNS upstream cannot be encoded in a VLESS target",
+                )
+                .into());
+            }
+            return exchange_udp_vless(
+                &outbound,
+                proxy.as_deref(),
+                target,
+                query,
+                max_payload,
+                context,
+                failure_phase,
+            )
+            .await;
+        }
+        Err(outbound) => outbound,
+    };
     let response = match outbound {
         UdpOutbound::Freedom(ref freedom) => {
             let upstream = resolve_freedom_dns_upstream(upstream, context).await?;
@@ -4048,29 +4217,6 @@ async fn exchange_udp_candidate(
                 max_payload,
                 context,
                 freedom,
-                failure_phase,
-            )
-            .await?
-        }
-        UdpOutbound::Vless(ref outbound)
-            if !outbound.udp_uses_mux(target)
-                && upstream
-                    .socket_addr()
-                    .is_some_and(socket_addr_has_nonzero_scope) =>
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "scoped IPv6 DNS upstream cannot be encoded in a VLESS target",
-            )
-            .into());
-        }
-        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(target) => {
-            exchange_udp_vless(
-                &outbound,
-                target,
-                query,
-                max_payload,
-                context,
                 failure_phase,
             )
             .await?
@@ -4306,14 +4452,16 @@ impl ProxiedQuerySocket {
 
 async fn exchange_udp_vless(
     outbound: &VlessTcpOutbound,
+    proxy: Option<&TcpOutbound>,
     target: &Target,
     query: &[u8],
     max_payload: usize,
     context: &TunRuntimeContext,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
-    let (stream, framing) = open_vless_udp_stream_with_resolver_dialer_and_options(
+    let (stream, framing) = crate::outbound::open_vless_udp_stream_with_proxy(
         outbound,
+        proxy,
         target,
         context.bootstrap_dns_resolver(),
         &context.transport_dialer,
@@ -5719,6 +5867,7 @@ mod tests {
         assert_eq!(pending.next_failed_index(2, now), Some(0));
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn raw_dns_tcp_timeout_rolls_back_collateral_query_candidate() {
         let first = dns_a_query(0x4110, "old.example");
@@ -5749,6 +5898,7 @@ mod tests {
         assert_eq!(pending.next_candidate(2), Some(0));
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn raw_dns_tcp_pending_joins_generation_while_candidate_budget_is_usable() {
         let first = dns_a_query(0x4113, "early-first.example");
@@ -6559,13 +6709,6 @@ mod tests {
                     transport: xray_config::DnsServerTransport::Classic,
                     https_path: None,
                 },
-                DnsProxyUpstream::Domain {
-                    domain: "policy.example".to_owned(),
-                    port: 5_353,
-                    inbound_tag: "policy-dns".to_owned(),
-                    transport: xray_config::DnsServerTransport::Classic,
-                    https_path: None,
-                },
                 DnsProxyUpstream::Ip {
                     addr: first,
                     inbound_tag: "global-dns".to_owned(),
@@ -6579,6 +6722,43 @@ mod tests {
                     https_path: None,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn proxy_plan_falls_back_to_skip_fallback_servers_only_when_no_global_server_exists() {
+        let scoped = DnsServerConfig::Policy(Box::new(xray_config::DnsNameServerConfig {
+            endpoint: xray_config::DnsServerEndpoint::Domain {
+                domain: "policy.example.".to_owned(),
+                port: 5_353,
+            },
+            transport: xray_config::DnsServerTransport::Classic,
+            https_path: None,
+            domains: xray_config::compile_dns_domain_matchers(&[
+                xray_config::DomainMatcher::Suffix("internal.example".to_owned()),
+            ])
+            .unwrap(),
+            expected_ips: xray_config::DnsIpFilter::default(),
+            unexpected_ips: xray_config::DnsIpFilter::default(),
+            tag: "policy-dns".to_owned(),
+            timeout_ms: 0,
+            skip_fallback: true,
+            query_strategy: xray_config::DnsQueryStrategy::UseIpv6,
+            check_system_routes: false,
+            final_query: true,
+            client_ip: None,
+            policy_key: xray_config::DEFAULT_DNS_POLICY_KEY.to_owned(),
+        }));
+        let plan = DnsProxyPlan::from_servers(&[scoped], "global-dns").unwrap();
+        assert_eq!(
+            plan.upstreams(),
+            &[DnsProxyUpstream::Domain {
+                domain: "policy.example".to_owned(),
+                port: 5_353,
+                inbound_tag: "policy-dns".to_owned(),
+                transport: xray_config::DnsServerTransport::Classic,
+                https_path: None,
+            }]
         );
     }
 

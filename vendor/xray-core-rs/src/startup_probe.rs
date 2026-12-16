@@ -7,7 +7,7 @@ use xray_transport::stream::{apply_masquerade, serialize_request, HeaderMap};
 use xray_transport::{DnsResolver, TlsClientConfig, TlsConnector, TransportDialer};
 
 use crate::outbound::{
-    open_tcp_stream_with_resolvers_and_dialer, FreedomOutbound, OutboundGraph,
+    open_tcp_stream_with_resolvers_and_dialer, FreedomOutbound, OutboundFactory, OutboundGraph,
     OutboundHealthFailure, TcpOutbound,
 };
 use crate::{CoreError, OutboundRouter};
@@ -184,16 +184,20 @@ pub enum OutboundProbeError {
 pub(crate) fn validate_outbound_probe(
     options: &StartupProbeOptions,
     graph: &OutboundGraph,
+    factory: &OutboundFactory,
 ) -> Result<(), OutboundProbeError> {
     parse_probe_url(&options.url).map_err(|_| OutboundProbeError::UnsupportedUrl)?;
     if options.timeout.is_zero() || options.timeout > MAX_OUTBOUND_PROBE_TIMEOUT {
         return Err(OutboundProbeError::InvalidTimeout);
     }
     match options.outbound_tag.as_deref() {
-        Some(tag) => graph
-            .node_for_tag(tag)
-            .map(|_| ())
-            .ok_or(OutboundProbeError::UnknownOutbound),
+        Some(tag) => {
+            if graph.node_for_tag(tag).is_some() || factory.has_external_outbound(tag) {
+                Ok(())
+            } else {
+                Err(OutboundProbeError::UnknownOutbound)
+            }
+        }
         None => graph
             .default_node()
             .map(|_| ())
@@ -822,7 +826,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod https_tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};

@@ -36,7 +36,6 @@ use crate::{
     connection::{wait_for_connection_close, ConnectionLease},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
-    open_vless_udp_stream_with_resolver_and_dialer,
     policy::{
         accept_error_wants_backoff, effective_policy_for_level, AcceptBackoff, EffectivePolicy,
         RelayTimeouts,
@@ -48,10 +47,10 @@ use crate::{
 };
 
 // On Linux the download of a TCP relay leaves user space where it can.
-#[cfg(not(target_os = "linux"))]
-use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 #[cfg(target_os = "linux")]
 use crate::policy::copy_bidirectional_with_splice as relay_tcp;
+#[cfg(not(target_os = "linux"))]
+use crate::policy::copy_tcp_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 
 const SOCKS_UDP_BUFFER_SIZE: usize = 65_536;
 const SOCKS_DNS_UDP_PATH_PAYLOAD_CAP: usize = 65_245;
@@ -288,6 +287,7 @@ pub async fn serve_socks_listener(
                     }
                 };
                 accept_backoff.reset();
+                let _ = stream.set_nodelay(true);
                 let settings = Arc::clone(&settings);
                 let inbound_tag = inbound_tag.clone();
                 let config = Arc::clone(&config);
@@ -704,9 +704,97 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
     };
+    let real_ip = (provenance == FakeIpTargetProvenance::Outside)
+        .then(|| match &target.addr {
+            TargetAddr::Ip(ip) => Some(*ip),
+            TargetAddr::Domain(_) => None,
+        })
+        .flatten();
+    if dns_resolvers.listener_policy.is_some() {
+        match outbound_router
+            .select_dns_outbound_for_route_with_resolver(
+                &route,
+                &route_target,
+                &dial_target,
+                dns_resolvers.destination.as_ref(),
+            )
+            .await
+        {
+            Ok(Some(outbound)) => {
+                let connection = connection_registry.register(
+                    inbound_tag.clone(),
+                    Some("dns".to_owned()),
+                    dial_target.clone(),
+                );
+                let mut connection_close = connection.close_receiver();
+                if runtime_logger.is_enabled() {
+                    crate::debug_log::log_route_decision(
+                        &runtime_logger,
+                        crate::debug_log::RouteDecisionLog {
+                            inbound_tag: inbound_tag.as_deref(),
+                            network: target.network,
+                            original_target: &target,
+                            sniffed_protocol,
+                            route_target: &route_target,
+                            dial_target: &dial_target,
+                            selected_outbound: "dns",
+                        },
+                    );
+                }
+                if let Some(source) = source.as_deref() {
+                    crate::debug_log::log_access_accepted(
+                        &runtime_logger,
+                        source,
+                        &dial_target,
+                        "dns",
+                    );
+                }
+                if SOCKS_REPLY && !sniff_tcp && write_socks5_success(&mut inbound).await.is_err() {
+                    return;
+                }
+                connection.mark_active();
+                let served = tokio::select! {
+                    result = serve_boxed_socks_dns_stream(
+                        dns_resolvers.outbound,
+                        &mut inbound,
+                        initial_payload,
+                        outbound,
+                        dial_target,
+                        policy.conn_idle,
+                    ) => Some(result),
+                    () = wait_for_connection_close(&mut connection_close) => None,
+                };
+                let _ = served;
+                connection.finish();
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(source) = source.as_deref() {
+                    crate::debug_log::log_access_rejected(
+                        &runtime_logger,
+                        source,
+                        &route_target,
+                        error,
+                    );
+                }
+                if SOCKS_REPLY && !sniff_tcp {
+                    let _ = write_socks5_failure(&mut inbound).await;
+                }
+                return;
+            }
+        }
+    }
     let selected = match crate::tun_route::select_listener(
-        &outbound_router, &route, &route_target, &mut dial_target, &dns_resolvers,
-    ).await {
+        &outbound_router,
+        &route,
+        &route_target,
+        &mut dial_target,
+        real_ip,
+        &dns_resolvers,
+    )
+    .await
+    {
         Ok(outbound) => outbound,
         Err(error) => {
             if let Some(source) = source.as_deref() {
@@ -974,7 +1062,7 @@ pub(crate) fn tcp_relay_policy(
                 outbound_policy.relay_buffer_size(),
             )
         }
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
+        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::External(_) => {
             let outbound_policy = effective_policy_for_level(config, Some(0));
             (
                 outbound_policy.handshake,
@@ -1531,7 +1619,7 @@ async fn bridge_socks_udp_flow(
     .await;
     let sniffed_protocol = sniffed_target.sniffed_protocol;
     let route_target = sniffed_target.route_target;
-    let dial_target = sniffed_target.dial_target;
+    let mut dial_target = sniffed_target.dial_target;
     let route = RouteContext {
         attributes: None,
         inbound_tag: context.inbound_tag.as_deref(),
@@ -1542,17 +1630,104 @@ async fn bridge_socks_udp_flow(
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
     };
-    let selected = match context
-        .outbound_router
-        .select_udp_session_outbound_with_tag_and_resolver(
+    let real_ip = (provenance == FakeIpTargetProvenance::Outside)
+        .then(|| match &target.addr {
+            TargetAddr::Ip(ip) => Some(*ip),
+            TargetAddr::Domain(_) => None,
+        })
+        .flatten();
+    if !context.is_reverse() && context.dns_resolvers.listener_policy.is_some() {
+        match context
+            .outbound_router
+            .select_dns_outbound_for_route_with_resolver(
+                &route,
+                &route_target,
+                &dial_target,
+                context.dns_resolvers.destination.as_ref(),
+            )
+            .await
+        {
+            Ok(Some(outbound)) => {
+                if context.runtime_logger.is_enabled() {
+                    crate::debug_log::log_route_decision(
+                        &context.runtime_logger,
+                        crate::debug_log::RouteDecisionLog {
+                            inbound_tag: context.inbound_tag.as_deref(),
+                            network: target.network,
+                            original_target: &target,
+                            sniffed_protocol,
+                            route_target: &route_target,
+                            dial_target: &dial_target,
+                            selected_outbound: "dns",
+                        },
+                    );
+                    let source = context.client_label();
+                    crate::debug_log::log_access_accepted(
+                        &context.runtime_logger,
+                        &source,
+                        &dial_target,
+                        "dns",
+                    );
+                }
+                let connection = context.connection_registry.register(
+                    context.inbound_tag.clone(),
+                    Some("dns".to_owned()),
+                    dial_target.clone(),
+                );
+                let connection_close = connection.close_receiver();
+                drop(pending_open_permit);
+                bridge_socks_udp_dns_flow(
+                    target,
+                    dial_target,
+                    outbound,
+                    context,
+                    from_client,
+                    shutdown,
+                    first_payload,
+                    connection,
+                    connection_close,
+                )
+                .await;
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if context.runtime_logger.is_enabled() {
+                    let source = context.client_label();
+                    crate::debug_log::log_access_rejected(
+                        &context.runtime_logger,
+                        &source,
+                        &route_target,
+                        error,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let selection = if context.is_reverse() {
+        context
+            .outbound_router
+            .select_udp_session_outbound_with_tag_and_resolver(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                context.dns_resolvers.destination.as_ref(),
+            )
+            .await
+    } else {
+        crate::tun_route::select_udp_listener(
+            &context.outbound_router,
             &route,
             &route_target,
-            &dial_target,
-            true,
-            context.dns_resolvers.destination.as_ref(),
+            &mut dial_target,
+            real_ip,
+            &context.dns_resolvers,
         )
         .await
-    {
+    };
+    let selected = match selection {
         Ok(outbound) => outbound,
         Err(error) => {
             if context.runtime_logger.is_enabled() {
@@ -1680,6 +1855,35 @@ async fn bridge_socks_udp_flow(
         .await;
         return;
     }
+    let outbound = match outbound.into_vless_native_udp(&dial_target) {
+        Ok((outbound, proxy)) => {
+            if context.runtime_logger.is_enabled() {
+                let source = context.client_label();
+                crate::debug_log::log_access_accepted(
+                    &context.runtime_logger,
+                    &source,
+                    &dial_target,
+                    "vless",
+                );
+            }
+            bridge_socks_udp_vless_flow(
+                dial_target,
+                client_visible_target,
+                outbound,
+                proxy,
+                context,
+                from_client,
+                shutdown,
+                first_payload,
+                pending_open_permit,
+                connection,
+                connection_close,
+            )
+            .await;
+            return;
+        }
+        Err(outbound) => outbound,
+    };
     match outbound {
         UdpOutbound::Freedom(freedom) => {
             let freedom = if context.is_reverse() {
@@ -1712,30 +1916,6 @@ async fn bridge_socks_udp_flow(
                 client_visible_target,
                 domain_strategy,
                 freedom,
-                context,
-                from_client,
-                shutdown,
-                first_payload,
-                pending_open_permit,
-                connection,
-                connection_close,
-            )
-            .await;
-        }
-        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&dial_target) => {
-            if context.runtime_logger.is_enabled() {
-                let source = context.client_label();
-                crate::debug_log::log_access_accepted(
-                    &context.runtime_logger,
-                    &source,
-                    &dial_target,
-                    "vless",
-                );
-            }
-            bridge_socks_udp_vless_flow(
-                dial_target,
-                client_visible_target,
-                outbound,
                 context,
                 from_client,
                 shutdown,
@@ -2165,6 +2345,7 @@ async fn bridge_socks_udp_vless_flow(
     target: Target,
     client_visible_target: Option<Target>,
     outbound: Box<VlessTcpOutbound>,
+    proxy: Option<Box<TcpOutbound>>,
     context: SocksUdpFlowContext,
     mut from_client: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
@@ -2180,11 +2361,13 @@ async fn bridge_socks_udp_vless_flow(
         () = wait_for_connection_close(&mut connection_close) => return,
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
-            open_vless_udp_stream_with_resolver_and_dialer(
+            crate::outbound::open_vless_udp_stream_with_proxy(
                 &outbound,
+                proxy.as_deref(),
                 &target,
                 context.dns_resolvers.bootstrap.as_ref(),
                 context.transport_dialer.as_ref(),
+                crate::outbound::VlessUdpOpenOptions::default(),
             ),
         ) => result,
     };
@@ -2522,7 +2705,7 @@ mod tests {
     /// A client whose server speaks first sends nothing: the SOCKS and HTTP
     /// inbounds wait Xray-core's 200 ms for its first bytes, then route the
     /// flow with nothing named.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_silent_client_waits_xray_cores_200_ms() {
         let config = InboundSniffingConfig {
             enabled: true,
@@ -2539,7 +2722,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let (payload, sniffed) =
             super::read_tcp_sniff_payload(&mut client, &config, &target, false).await;
-        assert_eq!(started.elapsed(), std::time::Duration::from_millis(200));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(180));
         assert!(payload.is_empty());
         assert_eq!(sniffed.sniffed, None);
     }

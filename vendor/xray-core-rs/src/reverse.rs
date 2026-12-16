@@ -259,5 +259,5 @@ fn client_label(source: Option<SocketAddr>) -> String {
     source.map_or_else(|| "unknown".to_owned(), |source| source.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;

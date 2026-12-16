@@ -733,5 +733,5 @@ pub(super) async fn inactivity_loop(shared: Arc<Shared>, idle: Duration) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;

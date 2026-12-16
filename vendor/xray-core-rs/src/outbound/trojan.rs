@@ -146,12 +146,30 @@ impl TrojanOutbound {
         dialer: &TransportDialer,
         flow_id: [u8; 8],
     ) -> Result<UdpSession, CoreError> {
+        self.open_udp_with_mode(target, resolver, dialer, flow_id, true)
+            .await
+    }
+
+    pub(super) async fn open_udp_with_mode(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        flow_id: [u8; 8],
+        requires_local_resolution: bool,
+    ) -> Result<UdpSession, CoreError> {
         if target.network != RoutingNetwork::Udp {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
         if let Some(pool) = self.mux_pool(target)? {
-            let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
-            let download = self.0.carrier.resolve_download(resolver, dialer).await?;
+            let (candidates, download) = if requires_local_resolution {
+                (
+                    self.0.carrier.resolve_server(resolver, dialer).await?,
+                    self.0.carrier.resolve_download(resolver, dialer).await?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let child = pool
                 .open_datagram(
                     target,
@@ -165,7 +183,11 @@ impl TrojanOutbound {
             )));
         }
 
-        let stream = self.open(target, resolver, dialer).await?;
+        let stream = if requires_local_resolution {
+            self.open(target, resolver, dialer).await?
+        } else {
+            self.open_resolved(target, &[], &[], dialer).await?
+        };
         Ok(UdpSession::Native(NativeUdpSession::new(stream)))
     }
 }
