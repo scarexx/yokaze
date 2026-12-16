@@ -43,4 +43,5 @@ xray-tun = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6
 xray-transport = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { version = "1", features = ["v4"] }

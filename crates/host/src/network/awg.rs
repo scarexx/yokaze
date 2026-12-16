@@ -1536,7 +1536,9 @@ mod tests {
         assert_eq!(n2, 148 + 11);
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn idle_closer_preserves_session_with_active_flow_or_traffic_and_closes_when_idle() {
         let cfg = config(3, 4, "198.18.0.2");
         let outbound = AwgNetstackOutbound::new(cfg, None).unwrap();
@@ -1576,10 +1578,21 @@ mod tests {
         assert!(outbound.0.session.lock().unwrap().is_some());
         drop(udp);
 
-        // Bump traffic after the flow closes: session must survive another interval.
+        // Observe the traffic refresh at the next tick, before the following
+        // deadline. At 160 ms the idle closer is entitled to close the session.
         traffic.received.fetch_add(1200, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(outbound.0.session.lock().unwrap().is_some());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            outbound
+                .0
+                .session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_traffic,
+            1200
+        );
 
         // Once both open_flows == 0 and traffic stops advancing, session closes cleanly.
         timeout(Duration::from_secs(2), closer)
