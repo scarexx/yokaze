@@ -1,10 +1,32 @@
 //! Single-peer raw IP mode. No local proxy or second network adapter.
+#[cfg(feature = "experimental-awg-fair")]
+#[path = "egress_queue.rs"]
+mod egress_queue;
+
+// Inline netstack allocates a unique local port per flow. Only order the
+// current ready batch. Never await new traffic to fill it.
+#[cfg(feature = "experimental-awg-fair")]
+fn egress_flow(pkt: &[u8]) -> egress_queue::FlowId {
+    let (version, proto, offset) = match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 28 && pkt[0] == 0x45 && pkt[6] & 0x3f == 0 && pkt[7] == 0 => {
+            (4u64, pkt[9], 20)
+        }
+        Some(6) if pkt.len() >= 48 => (6, pkt[6], 40),
+        _ => return egress_queue::FlowId(0),
+    };
+    if !matches!(proto, 6 | 17) {
+        return egress_queue::FlowId(0);
+    }
+    let port = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+    egress_queue::FlowId((version << 24) | (u64::from(proto) << 16) | u64::from(port))
+}
+
 use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -21,7 +43,7 @@ use rand::Rng;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 use vpn_subscription::awg::{Field, Standalone};
 use vpn_vless::SocketProtector;
@@ -182,12 +204,43 @@ enum DrainMode {
     Timers,
 }
 
+#[derive(Default)]
+struct RebindRequest {
+    pending: AtomicBool,
+    wake: Notify,
+}
+
+impl RebindRequest {
+    fn request(&self) -> bool {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            self.wake.notify_one();
+        }
+        true
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.pending.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub(super) struct Peer {
     socket: UdpSocket,
     endpoint: SocketAddr,
     hopper: Option<PortHopper>,
     tunnel: Tunn,
     prelude: Option<Prelude>,
+    protector: Option<Arc<dyn SocketProtector>>,
     pub mtu: u16,
     allowed: Vec<IpNet>,
     local: Vec<IpAddr>,
@@ -416,13 +469,14 @@ impl Peer {
             hopper,
             tunnel,
             prelude: Prelude::new(&mut c),
+            protector: None,
             mtu: c.mtu,
             allowed,
             local: c.addresses,
             traffic: Arc::default(),
         };
         // Authenticate before publishing a route or reporting connected.
-        peer.drive(None, None).await?;
+        peer.drive(None, None, None).await?;
         Ok(peer)
     }
 
@@ -430,7 +484,7 @@ impl Peer {
         mut c: Standalone,
         allowed: Vec<IpNet>,
         endpoint: SocketAddr,
-        protector: Option<&dyn SocketProtector>,
+        protector: Option<Arc<dyn SocketProtector>>,
     ) -> io::Result<Self> {
         let tunnel = tunnel(&c)?;
         let hopper = parse_endpoint_ports(&c.endpoint)
@@ -440,7 +494,7 @@ impl Peer {
             if endpoint.is_ipv4() { "0.0.0.0" } else { "::" },
             c.listen_port,
         ))?;
-        if let Some(protector) = protector {
+        if let Some(protector) = protector.as_deref() {
             xray_transport::protect_std_udp_socket(&socket, Some(protector))
                 .map_err(|_| io::Error::other("AWG physical binding failed"))?;
         }
@@ -453,28 +507,51 @@ impl Peer {
             hopper,
             tunnel,
             prelude: Prelude::new(&mut c),
+            protector,
             mtu: c.mtu,
             allowed,
             local: c.addresses,
             traffic: Arc::default(),
         };
-        tokio::time::timeout(Duration::from_secs(8), peer.drive(None, None))
+        tokio::time::timeout(Duration::from_secs(8), peer.drive(None, None, None))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AWG handshake timed out"))??;
         Ok(peer)
     }
 
     pub async fn run(mut self, rx: mpsc::Receiver<Bytes>, tx: mpsc::Sender<Bytes>) {
-        let _ = self.drive(Some((rx, tx)), None).await;
+        let _ = self.drive(Some((rx, tx)), None, None).await;
     }
 
-    pub async fn run_until(
+    async fn run_until(
         mut self,
         rx: mpsc::Receiver<Bytes>,
         tx: mpsc::Sender<Bytes>,
         stop: watch::Receiver<bool>,
+        rebind: Arc<RebindRequest>,
     ) {
-        let _ = self.drive(Some((rx, tx)), Some(stop)).await;
+        let _ = self.drive(Some((rx, tx)), Some(stop), Some(rebind)).await;
+    }
+
+    /// Creates and protects a fresh carrier UDP socket on the current physical
+    /// uplink before connecting or sending any packet. Fails closed on error so
+    /// the peer never silently falls back to a stale or unprotected socket.
+    fn rebind_socket(&mut self) -> io::Result<()> {
+        let bind_addr = if self.endpoint.is_ipv4() {
+            "0.0.0.0"
+        } else {
+            "::"
+        };
+        let socket = std::net::UdpSocket::bind((bind_addr, 0))?;
+        if let Some(protector) = self.protector.as_deref() {
+            xray_transport::protect_std_udp_socket(&socket, Some(protector))
+                .map_err(|_| io::Error::other("AWG rebind physical binding failed"))?;
+        }
+        tune_udp_buffers(&socket);
+        socket.set_nonblocking(true)?;
+        socket.connect(self.endpoint)?;
+        self.socket = UdpSocket::from_std(socket)?;
+        Ok(())
     }
 
     async fn maybe_hop_port(&mut self) {
@@ -609,6 +686,7 @@ impl Peer {
         &mut self,
         mut channels: Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
         mut stop: Option<watch::Receiver<bool>>,
+        rebind: Option<Arc<RebindRequest>>,
     ) -> io::Result<()> {
         const BATCH_LIMIT: usize = 32;
         let timer = tokio::time::sleep(next_timer_interval());
@@ -622,6 +700,7 @@ impl Peer {
             }
             enum Trigger {
                 Stop,
+                Rebind,
                 Timer,
                 Wire(usize),
                 Ignore,
@@ -655,6 +734,12 @@ impl Peer {
                             None => std::future::pending::<()>().await,
                         }
                     } => Trigger::Stop,
+                    _ = async {
+                        match rebind.as_ref() {
+                            Some(r) => r.wait().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Trigger::Rebind,
                     _ = &mut timer => Trigger::Timer,
                     size = self.socket.recv(&mut wire) => match size {
                         Ok(n) => Trigger::Wire(n),
@@ -672,6 +757,20 @@ impl Peer {
             match trigger {
                 Trigger::Stop | Trigger::Closed => return Ok(()),
                 Trigger::Ignore => {}
+                Trigger::Rebind => {
+                    self.rebind_socket()?;
+                    if !self
+                        .handle_step(
+                            |tunnel, buf| tunnel.format_handshake_initiation(buf, true),
+                            &mut out,
+                            DrainMode::Timers,
+                            &channels,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
                 Trigger::Timer => {
                     timer
                         .as_mut()
@@ -723,6 +822,27 @@ impl Peer {
                     }
                 }
                 Trigger::Outbound(first_packet) => {
+                    #[cfg(feature = "experimental-awg-fair")]
+                    let mut batch = {
+                        use egress_queue::{EgressQueue, Policy};
+                        let mut q = EgressQueue::new(9000, Policy::FairByBytes).unwrap();
+                        let mut push = |pkt: Bytes| {
+                            q.offer(egress_flow(&pkt), pkt)
+                                .map_err(|_| io::Error::other("invalid AWG batch"))
+                        };
+                        push(first_packet)?;
+                        if let Some((rx, _)) = channels.as_mut() {
+                            for _ in 1..BATCH_LIMIT {
+                                let Ok(next) = rx.try_recv() else { break };
+                                push(next)?;
+                            }
+                        }
+                        q.finish_input();
+                        q
+                    };
+                    #[cfg(feature = "experimental-awg-fair")]
+                    let mut packet = batch.take().unwrap().1;
+                    #[cfg(not(feature = "experimental-awg-fair"))]
                     let mut packet = first_packet;
                     for i in 0..BATCH_LIMIT {
                         if Tunn::dst_address(&packet)
@@ -747,9 +867,16 @@ impl Peer {
                         if i + 1 == BATCH_LIMIT {
                             break;
                         }
+                        #[cfg(feature = "experimental-awg-fair")]
+                        {
+                            let Some((_, next)) = batch.take() else { break };
+                            packet = next;
+                        }
+                        #[cfg(not(feature = "experimental-awg-fair"))]
                         let Some((rx, _)) = channels.as_mut() else {
                             break;
                         };
+                        #[cfg(not(feature = "experimental-awg-fair"))]
                         match rx.try_recv() {
                             Ok(next) => packet = next,
                             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -927,6 +1054,7 @@ struct AwgSession {
     netstack: Netstack,
     dns: Arc<dyn DnsResolver>,
     stop: watch::Sender<bool>,
+    rebind: Arc<RebindRequest>,
     traffic: Arc<Traffic>,
     last_traffic: u64,
     id: u64,
@@ -949,6 +1077,7 @@ struct AwgOwner {
     connecting: tokio::sync::Mutex<()>,
     closed: watch::Sender<bool>,
     sessions: AtomicU64,
+    network_generation: AtomicU64,
 }
 
 /// Inline AmneziaWG outbound backed by boringtun + xray-wireguard's userspace Netstack.
@@ -995,6 +1124,7 @@ impl AwgNetstackOutbound {
             connecting: tokio::sync::Mutex::new(()),
             closed: watch::channel(false).0,
             sessions: AtomicU64::new(0),
+            network_generation: AtomicU64::new(0),
         })))
     }
 
@@ -1058,6 +1188,7 @@ impl AwgNetstackOutbound {
             }
             slot.take();
         }
+        let generation = self.0.network_generation.load(Ordering::Acquire);
         let endpoint = self.resolve_endpoint(bootstrap).await?;
         let protector = dialer
             .socket_protector_arc()
@@ -1066,7 +1197,7 @@ impl AwgNetstackOutbound {
             self.0.config.clone(),
             self.0.allowed.clone(),
             endpoint,
-            protector.as_deref(),
+            protector,
         )
         .await?;
         let traffic = Arc::clone(&peer.traffic);
@@ -1075,9 +1206,11 @@ impl AwgNetstackOutbound {
         let (netstack, packets) =
             Netstack::start_with_limits(self.0.config.addresses.clone(), mtu, FlowLimits::DESKTOP)?;
         let (stop_tx, stop_rx) = watch::channel(false);
+        let rebind = Arc::new(RebindRequest::default());
+        let peer_rebind = Arc::clone(&rebind);
         let stack_for_peer = netstack.clone();
         tokio::spawn(async move {
-            peer.run_until(packets.outgoing, packets.incoming, stop_rx)
+            peer.run_until(packets.outgoing, packets.incoming, stop_rx, peer_rebind)
                 .await;
             stack_for_peer.close();
         });
@@ -1089,10 +1222,16 @@ impl AwgNetstackOutbound {
             netstack.close();
             return Err(xray_wireguard::Error::Closed.into());
         }
+        // Recheck under the publication lock. A concurrent rebind either increments
+        // the generation before this load or observes the newly published session.
+        if self.0.network_generation.load(Ordering::Acquire) != generation {
+            rebind.request();
+        }
         *slot = Some(AwgSession {
             netstack: netstack.clone(),
             dns: dns.clone(),
             stop: stop_tx,
+            rebind,
             traffic,
             last_traffic,
             id,
@@ -1248,10 +1387,24 @@ impl ExternalOutbound for AwgNetstackOutbound {
                 .resolve_destinations(target, tunnel_dns.as_ref(), destination)
                 .await?;
             let addr = addresses[0];
+            #[cfg(feature = "experimental-awg-tx")]
+            let session = netstack.open_udp_direct_tx(addr).await?;
+            #[cfg(not(feature = "experimental-awg-tx"))]
             let session = netstack.open_udp(addr).await?;
             Ok(Box::new(AwgUdpSession(session)) as Box<dyn ExternalUdpSession>)
         })
         .await
+    }
+
+    fn rebind(&self) -> bool {
+        self.0.network_generation.fetch_add(1, Ordering::AcqRel);
+        if *self.0.closed.borrow() {
+            return false;
+        }
+        let slot = self.0.session.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .filter(|s| s.netstack.is_live())
+            .is_some_and(|s| s.rebind.request())
     }
 
     fn close(&self) {
@@ -1302,6 +1455,7 @@ mod tests {
             hopper: None,
             tunnel: tunnel(&c).unwrap(),
             prelude: Prelude::new(&mut c),
+            protector: None,
             mtu: c.mtu,
             allowed: vec!["198.18.0.0/16".parse().unwrap()],
             local: c.addresses,
@@ -1333,7 +1487,9 @@ mod tests {
         assert!(!lease.exists());
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn ordered_signatures_precede_junk_and_real_initiation() {
         let mut a = config(1, 2, "198.18.0.2");
         a.signatures = vec![
@@ -1364,12 +1520,14 @@ mod tests {
             }
         };
         tokio::select! {
-            _=peer.drive(None, None)=>panic!("unexpected handshake completion"),
+            _ = peer.drive(None, None, None) => panic!("unexpected handshake completion"),
             result=timeout(Duration::from_secs(2),test)=>result.unwrap(),
         }
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn authenticated_loopback_transfers_ip_and_rejects_mismatched_routes() {
         let mut a = config(1, 2, "198.18.0.2");
         let b = config(2, 1, "198.18.0.3");
@@ -1393,7 +1551,7 @@ mod tests {
         let (_hold, rx) = mpsc::channel(1);
         let (tx, mut received) = mpsc::channel(1);
         let responder = tokio::spawn(b.run(rx, tx));
-        timeout(Duration::from_secs(3), a.drive(None, None))
+        timeout(Duration::from_secs(3), a.drive(None, None, None))
             .await
             .unwrap()
             .unwrap();
@@ -1414,7 +1572,9 @@ mod tests {
         responder.abort();
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn inline_awg_netstack_outbound_relays_udp_over_loopback() {
         let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server_sock.local_addr().unwrap();
@@ -1522,7 +1682,9 @@ mod tests {
         responder.abort();
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn port_hopper_switches_ports_with_jittered_interval_and_rekey_reemits_signatures() {
         let (host, ranges) = parse_endpoint_ports("127.0.0.1:20000-20010,51820").unwrap();
         assert_eq!(host, "127.0.0.1");
@@ -1598,6 +1760,7 @@ mod tests {
                 netstack: netstack.clone(),
                 dns,
                 stop: stop_tx,
+                rebind: Arc::default(),
                 traffic: Arc::clone(&traffic),
                 last_traffic: 0,
                 id: 1,
@@ -1643,7 +1806,9 @@ mod tests {
         assert!(outbound.0.session.lock().unwrap().is_none());
     }
 
-    #[tokio::test]
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn inline_awg_netstack_delivers_64_packet_video_keyframe_burst_without_drops() {
         let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server_sock.local_addr().unwrap();
@@ -1737,5 +1902,180 @@ mod tests {
         outbound.close();
         burst_task.abort();
         responder.abort();
+    }
+
+    struct CountingProtector {
+        calls: AtomicU64,
+        fail_after: AtomicU64,
+    }
+
+    impl SocketProtector for CountingProtector {
+        fn protect(&self, _socket: vpn_vless::SocketHandle) -> io::Result<()> {
+            let seen = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if seen > self.fail_after.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected socket protection failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Minimal roaming AWG responder: remembers the client's latest source
+    /// address on every authenticated WireGuard/AWG packet and echoes inner IPv4 UDP.
+    async fn run_roaming_echo_server(
+        server_sock: UdpSocket,
+        mut server_cfg: Standalone,
+        observed_ports: Arc<Mutex<Vec<u16>>>,
+    ) {
+        let mut tunn = tunnel(&server_cfg).unwrap();
+        let _prelude = Prelude::new(&mut server_cfg);
+        let mut wire = vec![0u8; 65536];
+        let mut out = vec![0u8; 65536];
+        loop {
+            let Ok((n, from)) = server_sock.recv_from(&mut wire).await else {
+                return;
+            };
+            let mut action = tunn.decapsulate_from(Some(from), &wire[..n], &mut out);
+            let mut drained = 0;
+            loop {
+                match action {
+                    TunnResult::WriteToNetwork(bytes) => {
+                        {
+                            let mut ports = observed_ports.lock().unwrap();
+                            if ports.last().copied() != Some(from.port()) {
+                                ports.push(from.port());
+                            }
+                        }
+                        let _ = server_sock.send_to(bytes, from).await;
+                    }
+                    TunnResult::WriteToTunnelV4(pkt, _) => {
+                        {
+                            let mut ports = observed_ports.lock().unwrap();
+                            if ports.last().copied() != Some(from.port()) {
+                                ports.push(from.port());
+                            }
+                        }
+                        if pkt.len() >= 28 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
+                            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                            if pkt.len() >= ihl + 8 {
+                                let mut reply = pkt.to_vec();
+                                reply[12..16].copy_from_slice(&pkt[16..20]);
+                                reply[16..20].copy_from_slice(&pkt[12..16]);
+                                reply[ihl..ihl + 2].copy_from_slice(&pkt[ihl + 2..ihl + 4]);
+                                reply[ihl + 2..ihl + 4].copy_from_slice(&pkt[ihl..ihl + 2]);
+                                reply[ihl + 6..ihl + 8].copy_from_slice(&[0, 0]);
+                                reply[10..12].copy_from_slice(&[0, 0]);
+                                let mut sum: u32 = 0;
+                                for &chunk in reply[..ihl].as_chunks::<2>().0 {
+                                    sum += u32::from(u16::from_be_bytes(chunk));
+                                }
+                                while (sum >> 16) != 0 {
+                                    sum = (sum & 0xffff) + (sum >> 16);
+                                }
+                                reply[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                                let mut enc = vec![0u8; 65536];
+                                if let TunnResult::WriteToNetwork(bytes) =
+                                    tunn.encapsulate(&reply, &mut enc)
+                                {
+                                    let _ = server_sock.send_to(bytes, from).await;
+                                }
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+                drained += 1;
+                if drained >= 32 {
+                    break;
+                }
+                action = tunn.decapsulate(None, &[], &mut out);
+            }
+        }
+    }
+
+    // Wall-clock scheduling jitter can move the intermediate assertion past
+    // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
+    #[tokio::test(start_paused = true)]
+    async fn inline_awg_rebind_replaces_protected_socket_and_fails_closed_on_protect_error() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let observed_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let server_task = tokio::spawn(run_roaming_echo_server(
+            server_sock,
+            config(2, 1, "198.18.0.3"),
+            Arc::clone(&observed_ports),
+        ));
+
+        let protector = Arc::new(CountingProtector {
+            calls: AtomicU64::new(0),
+            fail_after: AtomicU64::new(2),
+        });
+        let mut client_cfg = config(1, 2, "198.18.0.2");
+        client_cfg.endpoint = server_addr.to_string();
+        let outbound = AwgNetstackOutbound::new(client_cfg, Some(protector.clone())).unwrap();
+        let dialer = TransportDialer::system().unwrap();
+        let target = Target::new(
+            TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 3))),
+            5353,
+            xray_routing::Network::Udp,
+        );
+
+        let session = timeout(
+            Duration::from_secs(5),
+            outbound.open_udp(&target, &NoLocalFallback, &NoLocalFallback, &dialer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        session.send(b"before-rebind").await.unwrap();
+        assert_eq!(
+            &timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap()
+                .unwrap()[..],
+            b"before-rebind"
+        );
+        assert_eq!(protector.calls.load(Ordering::Acquire), 1);
+
+        // Trigger a live network-change rebind: carrier binds & protects a fresh socket
+        // while keeping the existing inner UDP session alive.
+        assert!(outbound.rebind());
+        timeout(Duration::from_secs(5), async {
+            while protector.calls.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.send(b"after-rebind").await.unwrap();
+        assert_eq!(
+            &timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap()
+                .unwrap()[..],
+            b"after-rebind"
+        );
+        assert!(
+            observed_ports.lock().unwrap().len() >= 2,
+            "server should observe a fresh client UDP port after rebind"
+        );
+
+        // Next rebind hits injected protection failure: peer must fail closed and
+        // terminate the inner session instead of continuing on the stale socket.
+        assert!(outbound.rebind());
+        assert!(
+            timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap()
+                .is_err(),
+            "session must close fail-closed when rebind protection fails"
+        );
+        assert_eq!(protector.calls.load(Ordering::Acquire), 3);
+
+        outbound.close();
+        server_task.abort();
     }
 }

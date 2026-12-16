@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [features]
 default = []
+experimental-awg-tx = []
+experimental-awg-fair = []
 experimental-wfp-redirect = ["dep:vpn-driver-contract"]
 experimental-persistent-guard = []
 

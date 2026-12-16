@@ -601,6 +601,44 @@ impl LivePolicy {
         while jobs.join_next().await.is_some() {}
     }
 
+    /// Test only the resolved proxy relay. Never retry through a direct connection.
+    pub(crate) async fn check_primary(&self, node: &str, url: Url) -> vpn_ipc::PrimaryCheck {
+        let Some(relay) = self.relays.get(node) else {
+            return vpn_ipc::PrimaryCheck::Interrupted;
+        };
+        let mut elapsed_ms = [None; 3];
+        for elapsed in &mut elapsed_ms {
+            if self.primary_node(false).as_deref() != Some(node) {
+                return vpn_ipc::PrimaryCheck::Interrupted;
+            }
+            let start = Instant::now();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(4),
+                http::fetch(
+                    &url,
+                    Some(relay),
+                    self.protection.as_ref(),
+                    self.bootstrap_resolver.as_deref(),
+                    None,
+                    None,
+                    64 * 1024,
+                ),
+            )
+            .await;
+            if matches!(reply, Ok(Ok(response)) if response.status.is_success()) {
+                *elapsed = Some(start.elapsed().as_millis() as u64);
+            }
+        }
+        let unix_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        vpn_ipc::PrimaryCheck::Complete {
+            elapsed_ms,
+            unix_seconds,
+        }
+    }
+
     pub async fn probe_all(self: Arc<Self>, url: Url) {
         let budget = Arc::new(Semaphore::new(16));
         let mut probes = JoinSet::new();
@@ -953,28 +991,30 @@ mod tests {
 
         let id = uuid::Uuid::new_v4();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut header = [0u8; 26];
-            socket.read_exact(&mut header).await.unwrap();
-            assert_eq!(header[0], 0);
-            assert_eq!(&header[1..17], id.as_bytes());
-            assert_eq!(&header[17..22], &[0, 1, 0, 80, 1]);
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 256];
-            loop {
-                let n = socket.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 26];
+                socket.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 0);
+                assert_eq!(&header[1..17], id.as_bytes());
+                assert_eq!(&header[17..22], &[0, 1, 0, 80, 1]);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 256];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
                 }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            socket
+                socket
                 .write_all(b"\x00\x00HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            }
         });
 
         let yaml = format!(
@@ -996,11 +1036,64 @@ rules:
             .probe_all(http::parse_url("http://127.0.0.1:80/generate_204").unwrap())
             .await;
 
+        let url = http::parse_url("http://127.0.0.1:80/generate_204").unwrap();
+        assert_eq!(
+            live.check_primary("down", url.clone()).await,
+            vpn_ipc::PrimaryCheck::Interrupted
+        );
+        assert!(matches!(
+            live.check_primary("fast", url).await,
+            vpn_ipc::PrimaryCheck::Complete {
+                elapsed_ms: [Some(_), Some(_), Some(_)],
+                ..
+            }
+        ));
         let members = live.members(0);
         let fast = members.iter().find(|m| m.member == "fast").unwrap();
         let down = members.iter().find(|m| m.member == "down").unwrap();
         assert!(fast.delay_ms.is_some());
         assert!(down.delay_ms.is_none());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn url_test_keeps_close_node_but_honors_zero_and_failure() {
+        for (extra, expected) in [("", "first"), ("tolerance: 0,", "second")] {
+            let id = uuid::Uuid::new_v4();
+            let src = format!(
+                r#"
+proxies:
+  - {{name: first, type: vless, server: 127.0.0.1, port: 18881, uuid: {id}}}
+  - {{name: second, type: vless, server: 127.0.0.1, port: 18882, uuid: {id}}}
+proxy-groups:
+  - {{name: PROXY, type: url-test, {extra} url: http://127.0.0.1/check, interval: 60, proxies: [first, second]}}
+rules:
+  - MATCH,PROXY
+"#
+            );
+            let source = RoutingSource::from_bytes(src.as_bytes()).unwrap();
+            let live = LivePolicy::bootstrap(&source, None).unwrap();
+            {
+                let mut h = live.health.write().unwrap();
+                h.1.insert("PROXY".into(), "first".into());
+                h.0.insert(
+                    "PROXY".into(),
+                    [("first".into(), 60), ("second".into(), 50)]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            assert_eq!(live.primary_node(false).as_deref(), Some(expected));
+            live.health
+                .write()
+                .unwrap()
+                .0
+                .get_mut("PROXY")
+                .unwrap()
+                .remove("first");
+            assert_eq!(live.primary_node(false).as_deref(), Some("second"));
+            live.health.write().unwrap().0.clear();
+            assert!(live.primary_node(false).is_none());
+        }
     }
 }

@@ -7,3 +7,5 @@
 Известная регрессия в старом интерфейсе — импорт мог зажечь «Подключение». Сравни Ui::is_connecting и обработку Event::Done в crates/gui/src/main.rs. При добавлении события проверь смену instance и отложенный фоновый ответ. Ограничение размера кадра определяет MAX_FRAME в crates/ipc/src/lib.rs. Проверки rejects_oversized_frame_before_receiving_body и rejects_invalid_and_truncated_frames относятся к формату, порядок событий нужно проверять отдельно.
 
 [006. Область действия счётчиков потерь](006-loss.md)
+
+Связанное решение — [007. Проверка основного узла](007-primary-check.md).

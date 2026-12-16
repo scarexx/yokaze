@@ -455,6 +455,7 @@ impl Flows {
     }
     fn flow(&self) -> Arc<Flow> {
         Arc::new(Flow {
+            udp_port: std::sync::atomic::AtomicU16::new(0),
             id: self.next.fetch_add(1, Ordering::Relaxed),
             closed: AtomicBool::new(false),
             reset: AtomicBool::new(false),
@@ -574,6 +575,8 @@ impl Flows {
         )
         .await?;
         Ok(UdpSession {
+            local,
+            raw_tx: None,
             remote,
             flow,
             _guard: guard,
@@ -594,6 +597,7 @@ impl Drop for StartGuard {
 }
 
 pub(crate) struct Flow {
+    pub(crate) udp_port: std::sync::atomic::AtomicU16,
     pub(crate) id: u64,
     pub(crate) closed: AtomicBool,
     pub(crate) reset: AtomicBool,
@@ -689,6 +693,8 @@ impl TransportStream for TcpStream {
 }
 
 pub struct UdpSession {
+    local: IpAddr,
+    pub(crate) raw_tx: Option<mpsc::WeakSender<Bytes>>,
     remote: SocketAddr,
     flow: Arc<Flow>,
     _guard: FlowGuard,
@@ -712,6 +718,21 @@ impl UdpSession {
         }
         if self.stop.is_closed() {
             return Err(Error::Closed);
+        }
+        // Opt-in raw netstack only. TCP, DNS, receive demux and unsupported
+        // destinations retain the socket stack. Reserve before allocating.
+        if let Some(tx) = &self.raw_tx {
+            let tx = tx.upgrade().ok_or(Error::Closed)?;
+            let port = self.flow.udp_port.load(Ordering::Acquire);
+            if port == 0 { return Err(Error::Closed); }
+            return tokio::select! { biased;
+                _ = self.stop.cancelled() => Err(Error::Closed),
+                slot = tokio::time::timeout(OPEN_TIMEOUT, tx.reserve()) => {
+                    let slot = slot.map_err(|_| Error::Timeout)?.map_err(|_| Error::Closed)?;
+                    slot.send(crate::netstack::emit_udp(SocketAddr::new(self.local, port), self.remote, payload)?);
+                    Ok(())
+                }
+            };
         }
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(Error::Closed),

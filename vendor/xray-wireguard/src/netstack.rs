@@ -23,6 +23,7 @@ pub struct NetstackPackets {
 }
 
 struct Owner {
+    outgoing: mpsc::WeakSender<Bytes>,
     flows: Flows,
     finished: watch::Receiver<bool>,
 }
@@ -69,6 +70,7 @@ impl Netstack {
         let stop = Stop::new();
         let wake = Arc::new(Notify::new());
         let (outgoing_tx, outgoing) = mpsc::channel(IP_PACKET_QUEUE);
+        let weak_tx = outgoing_tx.downgrade();
         let (incoming, incoming_rx) = mpsc::channel(IP_PACKET_QUEUE);
         let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
         let stack = stack::Stack::<Bytes>::new(
@@ -98,6 +100,7 @@ impl Netstack {
                     wake,
                     limits,
                 ),
+                outgoing: weak_tx,
                 finished: done,
             })),
             NetstackPackets { outgoing, incoming },
@@ -151,9 +154,44 @@ impl Netstack {
     ) -> Result<TcpStream, Error> {
         self.0.flows.connect_with_slot(slot, remote).await
     }
+    /// Experimental direct TX for unicast UDP. Use the same socket for replies.
+    pub async fn open_udp_direct_tx(&self, remote: SocketAddr) -> Result<UdpSession, Error> {
+        let mut session = self.open_udp(remote).await?;
+        if !remote.ip().is_multicast() && !remote.ip().is_unspecified()
+            && remote.ip() != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+        {
+            session.raw_tx = Some(self.0.outgoing.clone());
+        }
+        Ok(session)
+    }
+
     pub async fn open_udp(&self, remote: SocketAddr) -> Result<UdpSession, Error> {
         self.0.flows.open_udp(remote).await
     }
+}
+
+pub(crate) fn emit_udp(local: SocketAddr, remote: SocketAddr, payload: &[u8]) -> Result<Bytes, Error> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr};
+    let caps = ChecksumCapabilities::default();
+    let udp = UdpRepr { src_port: local.port(), dst_port: remote.port() };
+    let payload_len = udp.header_len() + payload.len();
+    let header = if local.is_ipv4() {20} else {40};
+    let mut bytes = bytes::BytesMut::zeroed(header + payload_len);
+    match (local.ip(), remote.ip()) {
+        (IpAddr::V4(src_addr), IpAddr::V4(dst_addr)) => {
+            Ipv4Repr {src_addr, dst_addr, next_header: IpProtocol::Udp, payload_len, hop_limit:64}
+                .emit(&mut Ipv4Packet::new_unchecked(&mut bytes[..]), &caps);
+        }
+        (IpAddr::V6(src_addr), IpAddr::V6(dst_addr)) => {
+            Ipv6Repr {src_addr, dst_addr, next_header: IpProtocol::Udp, payload_len, hop_limit:64}
+                .emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..]));
+        }
+        _ => return Err(Error::NoRoute),
+    }
+    udp.emit(&mut UdpPacket::new_unchecked(&mut bytes[header..]), &local.ip().into(),
+        &remote.ip().into(), payload.len(), |buf| buf.copy_from_slice(payload), &caps);
+    Ok(bytes.freeze())
 }
 
 #[cfg(test)]

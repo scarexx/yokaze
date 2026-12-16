@@ -165,6 +165,8 @@ pub enum Control {
         rules: Vec<AppRule>,
     },
     ProbeGroups,
+    CheckPrimary,
+    CancelCheck,
     ExplainRoute {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
@@ -191,13 +193,29 @@ pub struct WireguardDrops {
 /// Counters for the current TUN endpoint. Do not sum overlapping categories.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TunDrops {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_budget: Option<u64>,
     pub udp_channel_dropped_packets: u64,
     pub udp_oversize_datagrams: u64,
     pub outbound_dropped_packets: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PrimaryCheck {
+    Running,
+    Complete {
+        elapsed_ms: [Option<u64>; 3],
+        unix_seconds: u64,
+    },
+    Interrupted,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Metrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_check: Option<PrimaryCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wg_udp: Option<WireguardDrops>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

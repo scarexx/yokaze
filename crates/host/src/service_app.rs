@@ -799,6 +799,8 @@ impl Controller {
             | Control::SetRouteMode { .. }
             | Control::SetDomainRules { .. }
             | Control::SetAppRules { .. }
+            | Control::CheckPrimary
+            | Control::CancelCheck
             | Control::ProbeGroups
             | Control::ExplainRoute { .. } => sid == self.sid,
         }

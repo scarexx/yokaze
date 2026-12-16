@@ -648,6 +648,7 @@ impl<P: IpPacket> Stack<P> {
                     let _ = reply.send(Err(Error::NoRoute));
                     return;
                 }
+                flow.udp_port.store(port, Ordering::Release);
                 self.flows.insert(
                     flow.id,
                     Entry::Udp(UdpFlow {

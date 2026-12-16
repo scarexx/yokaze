@@ -458,7 +458,8 @@ impl ProxyGroups {
                     members: group.proxies.unwrap_or_default(),
                     url,
                     interval: group.interval.unwrap_or(300),
-                    tolerance: group.tolerance.unwrap_or(0),
+                    // Suppress small latency oscillations only when the profile omits a tolerance.
+                    tolerance: group.tolerance.unwrap_or(15),
                     timeout_ms: group.timeout.filter(|&v| v > 0),
                     expected_status: expected_status_text(group.expected_status)?,
                     lazy: group.lazy.unwrap_or(true),

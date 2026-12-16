@@ -1253,6 +1253,12 @@ impl Core {
         self.outbound_factory().rebind_wireguard()
     }
 
+    /// Rebinds live external carrier transports (e.g. inline AmneziaWG) after an
+    /// OS network change or power resume.
+    pub fn rebind_external(&self) -> u64 {
+        self.outbound_factory().rebind_external()
+    }
+
     /// Cancels current and future preflight probes, and on-demand probes on a running core.
     ///
     /// This shared, nonblocking teardown step lets hosts drain shared probe

@@ -270,13 +270,19 @@ const RECOVERY_ADAPTER_MISSING: &str = "wintun_lease_adapter_missing";
 fn recovery_read_only(command: &Control) -> bool {
     matches!(
         command,
-        Control::Profiles | Control::Diagnostics | Control::Connections { .. } | Control::Groups { .. }
+        Control::Profiles
+            | Control::Diagnostics
+            | Control::Connections { .. }
+            | Control::Groups { .. }
     )
 }
 
 fn configured_wintun_lease(backend: &Backend) -> Option<&journal::Configuration> {
     match backend {
-        Backend::Wintun { routes: Some(routes), .. } => Some(routes),
+        Backend::Wintun {
+            routes: Some(routes),
+            ..
+        } => Some(routes),
         _ => None,
     }
 }
@@ -291,7 +297,9 @@ fn active_wintun_lease<'a>(
             continue;
         }
         if found.is_some_and(|previous| previous != routes) {
-            return Err(io::Error::other("multiple or conflicting Wintun lease configurations"));
+            return Err(io::Error::other(
+                "multiple or conflicting Wintun lease configurations",
+            ));
         }
         found = Some(routes);
     }
@@ -334,6 +342,8 @@ pub struct NetworkLifecycle {
     flow_meta: Arc<tun_policy::FlowMetaStore>,
     maintenance: JoinSet<()>,
     probes: JoinSet<()>,
+    primary_checks: JoinSet<vpn_ipc::PrimaryCheck>,
+    primary_result: Option<(String, vpn_ipc::PrimaryCheck)>,
     selected: Option<String>,
     selected_profile: String,
     session: u64,
@@ -591,6 +601,8 @@ impl NetworkLifecycle {
             flow_meta: Arc::default(),
             maintenance: JoinSet::new(),
             probes: JoinSet::new(),
+            primary_checks: JoinSet::new(),
+            primary_result: None,
             selected: None,
             selected_profile,
             rollback_pending: false,
@@ -1313,6 +1325,7 @@ impl NetworkLifecycle {
         }
         self.restore_fake_ip_cache(&new_core);
 
+        self.clear_check().await;
         // 2. Swap cleanly over the live Wintun adapter (or SystemProxy port).
         if self.uses_wintun() {
             Box::pin(new_core.start()).await.map_err(core_error)?;
@@ -1446,7 +1459,13 @@ impl NetworkLifecycle {
         Ok(())
     }
 
+    async fn clear_check(&mut self) {
+        self.primary_checks.shutdown().await;
+        self.primary_result = None;
+    }
+
     pub async fn disconnect(&mut self) -> io::Result<()> {
+        self.clear_check().await;
         let stage_guard = ConnectStageGuard::new(ConnectStage::Idle);
         set_connect_stage(ConnectStage::Disconnect);
         let mut first_error: Option<io::Error> = None;
@@ -1516,15 +1535,25 @@ impl NetworkLifecycle {
 
     pub(crate) fn allows_preshutdown(&self) -> bool {
         let backends = [&self.original_backend, &self.config.backend];
-        backends.into_iter().chain(self.tun_backend.as_ref()).any(|b| matches!(b, Backend::Wintun { .. }))
+        backends
+            .into_iter()
+            .chain(self.tun_backend.as_ref())
+            .any(|b| matches!(b, Backend::Wintun { .. }))
             && backends
                 .into_iter()
                 .chain(self.tun_backend.as_ref())
                 .all(|backend| match backend {
-                    Backend::Wintun { guard_apps, persistent_guard_lab, routes, .. } => {
+                    Backend::Wintun {
+                        guard_apps,
+                        persistent_guard_lab,
+                        routes,
+                        ..
+                    } => {
                         guard_apps.is_empty()
                             && !*persistent_guard_lab
-                            && routes.as_ref().is_none_or(|lease| !lease.full_tun && !lease.full_ipv4)
+                            && routes
+                                .as_ref()
+                                .is_none_or(|lease| !lease.full_tun && !lease.full_ipv4)
                     }
                     Backend::SystemProxy => true,
                 })
@@ -1629,6 +1658,11 @@ impl NetworkLifecycle {
                         }
                     }
                 },
+                outcome = self.primary_checks.join_next(), if !self.primary_checks.is_empty() => {
+                    if let Some((_, result)) = &mut self.primary_result {
+                        *result = outcome.and_then(Result::ok).unwrap_or(vpn_ipc::PrimaryCheck::Interrupted);
+                    }
+                }
                 _ = self.probes.join_next(), if !self.probes.is_empty() => {}
                 request = receive_control(&mut controller) => {
                     match request {
@@ -1648,7 +1682,7 @@ impl NetworkLifecycle {
                                 Control::SetRouteMode { .. } => Some(Operation::SetRouteMode),
                                 Control::SetDomainRules { .. } => Some(Operation::SetDomainRules),
                                 Control::SetAppRules { .. } => Some(Operation::SetAppRules),
-                                Control::ProbeGroups => Some(Operation::Probe),
+                                Control::ProbeGroups | Control::CheckPrimary => Some(Operation::Probe), Control::CancelCheck => None,
                                 Control::ApplySubscription => Some(Operation::Refresh),
                                 Control::Profiles
                                 | Control::Diagnostics
@@ -1690,19 +1724,34 @@ impl NetworkLifecycle {
                 self.physical.as_ref().and_then(|p| p.poll_roam())
             };
             if self.connected() && (power_resumed || roamed_index.is_some()) {
+                self.clear_check().await;
                 let reason = if power_resumed {
                     "power_resume"
                 } else {
                     "uplink_change"
                 };
                 let rebound = self.dialer.as_ref().map(|d| d.notify_network_change());
+                let (quic, hysteria, wg, ext) = self
+                    .active
+                    .as_ref()
+                    .map(|core| {
+                        (
+                            core.rebind_quic(),
+                            core.rebind_hysteria(),
+                            core.rebind_wireguard(),
+                            core.rebind_external(),
+                        )
+                    })
+                    .unwrap_or_default();
                 if let (Some(offload), Some(phys)) = (&self.kernel_offload, &self.physical) {
                     let (v4_gw, v6_gw) = phys.active_gateways();
                     offload.rebind_uplink(v4_gw, v6_gw);
                 }
                 write_service_log(
                     "network_roam",
-                    &format!("reason={reason} uplink={roamed_index:?} rebound={rebound:?}"),
+                    &format!(
+                        "reason={reason} uplink={roamed_index:?} dialer={rebound:?} quic={quic} hy={hysteria} wg={wg} ext={ext}"
+                    ),
                 );
                 if let Some(live) = &self.live {
                     let live = live.clone();
@@ -1865,7 +1914,49 @@ impl NetworkLifecycle {
         let mut after = None;
         let mut offset = None;
         let mut route_explanation = None;
+        if matches!(
+            &command,
+            Control::SelectGroup { .. }
+                | Control::Select { .. }
+                | Control::SetMode { .. }
+                | Control::UseProfile { .. }
+                | Control::SetRouteMode { .. }
+                | Control::ApplySubscription
+                | Control::SetDomainRules { .. }
+                | Control::SetAppRules { .. }
+                | Control::CancelCheck
+        ) {
+            self.clear_check().await;
+        }
+        if let Some((node, _)) = &self.primary_result
+            && self
+                .live
+                .as_ref()
+                .and_then(|p| p.primary_node(false))
+                .as_ref()
+                != Some(node)
+        {
+            self.clear_check().await;
+        }
         let answer = match command {
+            Control::CancelCheck => Ok(()),
+            Control::CheckPrimary => {
+                if !self.connected() || !self.primary_checks.is_empty() {
+                    return Err("probe_unavailable_or_busy");
+                }
+                let live = self.live.clone().ok_or("no_live_policy")?;
+                let node = live.primary_node(false).ok_or("no_primary_proxy")?;
+                let url = self
+                    .config
+                    .health_url
+                    .as_deref()
+                    .and_then(|s| crate::http::parse_url(s).ok())
+                    .ok_or("missing_health_url")?;
+                self.primary_result = Some((node.clone(), vpn_ipc::PrimaryCheck::Running));
+                self.primary_checks
+                    .spawn(async move { live.check_primary(&node, url).await });
+                Ok(())
+            }
             Control::Connections { after: cursor } => {
                 after = Some(cursor);
                 Ok(())
@@ -2115,6 +2206,8 @@ impl NetworkLifecycle {
                     && self.probes.is_empty()
                 {
                     self.probes.spawn(live.probe_all(url));
+                } else {
+                    return Err("probe_unavailable_or_busy");
                 }
                 Ok(())
             }
@@ -2168,6 +2261,10 @@ impl NetworkLifecycle {
             profiles.extend(policy.profiles.keys().cloned());
         }
         let mut details = self.details(after, offset, route_explanation);
+        details.metrics.primary_check = self
+            .primary_result
+            .as_ref()
+            .map(|(_, result)| result.clone());
         let (rx_full, tx_full) = xray_core_rs::xray_wireguard::udp_queue_drops();
         details.metrics.wg_udp = Some(vpn_ipc::WireguardDrops { rx_full, tx_full });
         if self.uses_wintun()
@@ -2175,6 +2272,8 @@ impl NetworkLifecycle {
         {
             let stats = core.tun().stats().await;
             details.metrics.tun_drops = Some(vpn_ipc::TunDrops {
+                inbound: Some(stats.inbound_dropped_packets),
+                udp_budget: Some(stats.udp_budget_drops),
                 udp_channel_dropped_packets: stats.udp_channel_dropped_packets,
                 udp_oversize_datagrams: stats.udp_oversize_datagrams,
                 outbound_dropped_packets: stats.outbound_dropped_packets,
@@ -2424,7 +2523,11 @@ pub fn is_official_wintun_package(bytes: &[u8]) -> bool {
 pub fn recover_network(config: &Path) -> io::Result<()> {
     let config: NetworkConfig = read_json(config, 64 * 1024)?;
     let backends = [Some(&config.backend), config.tun_backend.as_ref()];
-    if !backends.into_iter().flatten().any(|backend| configured_wintun_lease(backend).is_some()) {
+    if !backends
+        .into_iter()
+        .flatten()
+        .any(|backend| configured_wintun_lease(backend).is_some())
+    {
         return Err(io::Error::other(
             "network recovery requires the original Wintun lease config",
         ));
@@ -2495,7 +2598,11 @@ mod tests {
         let mut lifecycle = NetworkLifecycle::new(config).unwrap();
         lifecycle.auto_connect = true;
         assert!(lifecycle.allows_preshutdown());
-        let Backend::Wintun { routes: Some(routes), .. } = &mut lifecycle.config.backend else {
+        let Backend::Wintun {
+            routes: Some(routes),
+            ..
+        } = &mut lifecycle.config.backend
+        else {
             unreachable!();
         };
         routes.full_tun = true;
@@ -2503,7 +2610,10 @@ mod tests {
         let (_hold, stop) = watch::channel(true);
         let (_send, receive) = mpsc::channel(8);
         let mut reported = Vec::new();
-        lifecycle.run(stop, Some(receive), |network| reported.push(network)).await.unwrap();
+        lifecycle
+            .run(stop, Some(receive), |network| reported.push(network))
+            .await
+            .unwrap();
         assert_eq!(reported, [NetworkState::Disconnected]);
         assert_eq!(std::fs::read(&lease).unwrap(), b"not a valid lease");
     }
@@ -2518,14 +2628,18 @@ mod tests {
                 "dll": dir.path().join("not-executed.dll"),
                 "uplink_index": 1,
                 "routes": {"journal": journal, "addresses": [address]},
-            })).unwrap()
+            }))
+            .unwrap()
         };
         let proxy = Backend::SystemProxy;
         let tun = routes_for(lease.clone(), "192.0.2.1/32");
         assert!(active_wintun_lease([&proxy, &tun]).unwrap().is_none());
         std::fs::write(&lease, b"preserve").unwrap();
         assert_eq!(
-            active_wintun_lease([&proxy, &tun, &tun]).unwrap().unwrap().journal,
+            active_wintun_lease([&proxy, &tun, &tun])
+                .unwrap()
+                .unwrap()
+                .journal,
             lease,
         );
         let conflict = routes_for(lease.clone(), "192.0.2.2/32");
@@ -2579,14 +2693,22 @@ mod tests {
             assert_eq!(*state_rx.borrow(), NetworkState::Disconnected);
             assert!(status.rollback_pending);
             assert!(matches!(status.protection, ProtectionState::Unknown));
-            assert_eq!(status.details.unwrap().last_error.as_deref(), Some(RECOVERY_ADAPTER_MISSING));
+            assert_eq!(
+                status.details.unwrap().last_error.as_deref(),
+                Some(RECOVERY_ADAPTER_MISSING)
+            );
             for command in [
                 Control::Connect { outbound: None },
                 Control::Disconnect,
                 Control::RefreshSubscription,
-                Control::SetMode { mode: vpn_ipc::BackendMode::SystemProxy },
+                Control::SetMode {
+                    mode: vpn_ipc::BackendMode::SystemProxy,
+                },
             ] {
-                assert_eq!(control(&send, command).await.err(), Some(RECOVERY_ADAPTER_MISSING));
+                assert_eq!(
+                    control(&send, command).await.err(),
+                    Some(RECOVERY_ADAPTER_MISSING)
+                );
             }
             stop.send_replace(true);
         };

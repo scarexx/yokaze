@@ -38,6 +38,7 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
         let task = tokio::spawn(stack.run(stop.clone()));
         let slots = Arc::new(Semaphore::new(1));
         let flow = Arc::new(Flow {
+            udp_port: std::sync::atomic::AtomicU16::new(0),
             id: 1,
             closed: AtomicBool::new(false),
             reset: AtomicBool::new(false),

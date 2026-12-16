@@ -3,7 +3,7 @@ use std::{
     mem::MaybeUninit,
     sync::{
         Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -39,12 +39,51 @@ struct Observation {
 
 pub type PhysicalGateway = (u64, std::net::IpAddr);
 
+#[derive(PartialEq, Eq, Clone, Debug)]
+struct PathSample {
+    indices: (Option<u32>, Option<u32>),
+    gateways: (Option<PhysicalGateway>, Option<PhysicalGateway>),
+    addresses: Vec<std::net::IpAddr>,
+}
+fn changed(last: &mut Option<PathSample>, now: PathSample) -> bool {
+    let different = last.as_ref().is_some_and(|prior| prior != &now);
+    *last = Some(now);
+    different
+}
+
+fn addresses(obs: Observation) -> Option<Vec<std::net::IpAddr>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if unsafe { GetUnicastIpAddressTable(0, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    // Windows owns the variable-size table until FreeMibTable. Read only initialized fields.
+    unsafe {
+        let start = (&raw const (*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>();
+        for n in 0..(*table).NumEntries as usize {
+            let row = start.add(n);
+            if let Some(ip) = sockaddr_inet_to_ip(&(*row).Address)
+                && Some((*row).InterfaceIndex) == if ip.is_ipv4() { obs.ipv4 } else { obs.ipv6 }
+            {
+                out.push(ip);
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
 pub struct PhysicalEgress {
     approved: Vec<GUID>,
     virtual_luid: u64,
     observation: Mutex<Option<(Instant, u64, Observation)>>,
     generation: AtomicU64,
-    last_ipv4: AtomicU32,
+    last_path: Mutex<Option<PathSample>>,
+    sampled_at: Mutex<Instant>,
 }
 
 impl PhysicalEgress {
@@ -103,7 +142,8 @@ impl PhysicalEgress {
             virtual_luid,
             observation: Mutex::new(None),
             generation: AtomicU64::new(1),
-            last_ipv4: AtomicU32::new(0),
+            last_path: Mutex::new(None),
+            sampled_at: Mutex::new(Instant::now()),
         })
     }
 
@@ -113,14 +153,28 @@ impl PhysicalEgress {
         if let Ok(mut guard) = self.observation.lock() {
             *guard = None;
         }
+        if let Ok(mut last) = self.last_path.lock() {
+            *last = None;
+        }
         self.current_index()
     }
 
-    /// Returns `Some(new_index)` whenever the active physical IPv4 uplink roams to a different interface.
+    /// Re-evaluate the path at most once per observation window, including same-NIC DHCP and IPv6.
     pub fn poll_roam(&self) -> Option<u32> {
-        let current = self.observe().ipv4?;
-        let previous = self.last_ipv4.swap(current, Ordering::AcqRel);
-        (previous != 0 && previous != current).then_some(current)
+        let mut last = self.last_path.lock().ok()?;
+        if last.is_some() && self.sampled_at.lock().ok()?.elapsed() < Duration::from_secs(1) {
+            return None;
+        }
+        *self.sampled_at.lock().ok()? = Instant::now();
+        let obs = self.observe();
+        let sample = PathSample {
+            indices: (obs.ipv4, obs.ipv6),
+            gateways: self.active_gateways(),
+            addresses: addresses(obs)?,
+        };
+        changed(&mut last, sample)
+            .then_some(obs.ipv4.or(obs.ipv6))
+            .flatten()
     }
 
     fn observe(&self) -> Observation {
@@ -137,11 +191,6 @@ impl PhysicalEgress {
             best_default_route_uplink(AF_INET, self.virtual_luid, &self.approved).or(approved_up);
         let ipv6 = best_default_route_uplink(AF_INET6, self.virtual_luid, &self.approved).or(ipv4);
         let obs = Observation { ipv4, ipv6 };
-        if let Some(idx) = ipv4 {
-            let _ = self
-                .last_ipv4
-                .compare_exchange(0, idx, Ordering::AcqRel, Ordering::Relaxed);
-        }
         if let Ok(mut guard) = self.observation.lock() {
             *guard = Some((Instant::now(), now_gen, obs));
         }
@@ -467,6 +516,21 @@ impl SocketProtector for PhysicalEgress {
 mod tests {
     use super::*;
 
+    #[test]
+    fn detects_dhcp_and_ipv6_changes_without_repeating_events() {
+        let mut last = None;
+        let mut now = PathSample {
+            indices: (Some(1), None),
+            gateways: (None, None),
+            addresses: vec![],
+        };
+        assert!(!changed(&mut last, now.clone()));
+        now.addresses.push("192.0.2.1".parse().unwrap());
+        assert!(changed(&mut last, now.clone()));
+        assert!(!changed(&mut last, now.clone()));
+        now.indices.1 = Some(3);
+        assert!(changed(&mut last, now));
+    }
     #[test]
     fn rejects_zero_index_and_filters_loopback_from_virtual_check() {
         assert!(PhysicalEgress::new(0, &[], 12345).is_err());

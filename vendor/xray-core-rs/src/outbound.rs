@@ -4531,6 +4531,23 @@ impl OutboundFactory {
             .count() as u64
     }
 
+    pub(crate) fn rebind_external(&self) -> u64 {
+        if self.sessions_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let external = self
+            .external
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        external
+            .into_iter()
+            .filter(|outbound| outbound.rebind())
+            .count() as u64
+    }
+
     fn compile_tcp_outbound(
         &self,
         node: OutboundNodeId,

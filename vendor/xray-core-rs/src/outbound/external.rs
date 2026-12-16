@@ -44,6 +44,12 @@ pub trait ExternalOutbound: Send + Sync + 'static {
         dialer: &TransportDialer,
     ) -> Result<Box<dyn ExternalUdpSession>, CoreError>;
 
+    /// Drop or rebind cached carrier sockets after a host uplink change or power resume.
+    /// Returns whether a live carrier accepted the coalesced rebind request.
+    fn rebind(&self) -> bool {
+        false
+    }
+
     fn close(&self) {}
 }
 
@@ -83,6 +89,10 @@ impl ExternalOutboundHandle {
         self.inner
             .open_udp(target, destination, bootstrap, dialer)
             .await
+    }
+
+    pub fn rebind(&self) -> bool {
+        self.inner.rebind()
     }
 
     pub fn close(&self) {

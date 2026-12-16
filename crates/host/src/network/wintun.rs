@@ -335,7 +335,11 @@ pub fn existing_luid(journal: Option<&Path>) -> io::Result<Option<u64>> {
     Ok(existing_adapter(&owned_guids)?.map(|found| found.luid))
 }
 
-fn select_lease_adapter(rows: &[AdapterRow], owned_guids: &[u128], luid: u64) -> io::Result<Option<u64>> {
+fn select_lease_adapter(
+    rows: &[AdapterRow],
+    owned_guids: &[u128],
+    luid: u64,
+) -> io::Result<Option<u64>> {
     let mut exact = None;
     let mut another_owned = false;
     for row in rows {
@@ -345,7 +349,9 @@ fn select_lease_adapter(rows: &[AdapterRow], owned_guids: &[u128], luid: u64) ->
         }
         if row.luid == luid {
             if !owned || exact.is_some() || row.oper_status == IF_OPER_STATUS_NOT_PRESENT {
-                return Err(io::Error::other("cannot confirm the exact Wintun lease adapter"));
+                return Err(io::Error::other(
+                    "cannot confirm the exact Wintun lease adapter",
+                ));
             }
             exact = Some(row.luid);
         } else if owned {
@@ -353,7 +359,9 @@ fn select_lease_adapter(rows: &[AdapterRow], owned_guids: &[u128], luid: u64) ->
         }
     }
     if exact.is_none() && another_owned {
-        return Err(io::Error::other("a different Yokaze adapter owns the current interface"));
+        return Err(io::Error::other(
+            "a different Yokaze adapter owns the current interface",
+        ));
     }
     Ok(exact)
 }
@@ -839,15 +847,26 @@ mod tests {
     fn recovery_selects_exact_identity_instead_of_preferred_live_adapter() {
         let original = row("Yokaze Wintun", ADAPTER_GUID, 11, 2);
         let newer = row("Nexus Wintun", 123, 22, IF_OPER_STATUS_UP);
-        assert_eq!(select_lease_adapter(&[original, newer], &[ADAPTER_GUID, 123], 11).unwrap(), Some(11));
+        assert_eq!(
+            select_lease_adapter(&[original, newer], &[ADAPTER_GUID, 123], 11).unwrap(),
+            Some(11)
+        );
         let newer = row("Yokaze Wintun", 123, 22, IF_OPER_STATUS_UP);
         assert!(select_lease_adapter(&[newer], &[ADAPTER_GUID, 123], 11).is_err());
         let reused = row("Ethernet", 123, 11, IF_OPER_STATUS_UP);
         assert!(select_lease_adapter(&[reused], &[ADAPTER_GUID], 11).is_err());
-        let ghost = row("Yokaze Wintun", ADAPTER_GUID, 11, IF_OPER_STATUS_NOT_PRESENT);
+        let ghost = row(
+            "Yokaze Wintun",
+            ADAPTER_GUID,
+            11,
+            IF_OPER_STATUS_NOT_PRESENT,
+        );
         assert!(select_lease_adapter(&[ghost], &[ADAPTER_GUID], 11).is_err());
         let unrelated = row("Ethernet", 123, 19, IF_OPER_STATUS_UP);
-        assert_eq!(select_lease_adapter(&[unrelated], &[ADAPTER_GUID], 11).unwrap(), None);
+        assert_eq!(
+            select_lease_adapter(&[unrelated], &[ADAPTER_GUID], 11).unwrap(),
+            None
+        );
     }
 
     fn row(alias: &str, guid: u128, luid: u64, oper_status: i32) -> AdapterRow {

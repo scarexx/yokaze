@@ -332,7 +332,10 @@ impl NetworkLifecycle {
             refresh_pending_reconnect: self.refresh_pending,
             can_switch_mode: self.can_switch_mode(),
             route_mode: self.route_mode(),
-            last_error: self.startup_recovery_error.or(self.last_error).map(str::to_owned),
+            last_error: self
+                .startup_recovery_error
+                .or(self.last_error)
+                .map(str::to_owned),
             import_dns: self.config.remnawave.as_ref().is_some_and(|p| p.import_dns),
             route_explanation,
             app_rules: self
