@@ -24,9 +24,13 @@ impl Ribbon {
         }
         self.light.resize(WIDTH * HEIGHT, 0);
         draw(&mut self.light, time, strength);
+        let tint = (strength.clamp(0., 1.) * 0.35).clamp(0., 0.35);
+        let r = (244.0 + (52.0 - 244.0) * tint).round() as u8;
+        let g = (245.0 + (229.0 - 245.0) * tint).round() as u8;
+        let b = (247.0 + (168.0 - 247.0) * tint).round() as u8;
         let mut pixels = Vec::with_capacity(WIDTH * HEIGHT * 4);
         for c in self.light.iter().copied() {
-            pixels.extend_from_slice(&[c, c, c, 255]);
+            pixels.extend_from_slice(&[r, g, b, c]);
         }
         let rgba = image::RgbaImage::from_raw(WIDTH as u32, HEIGHT as u32, pixels).unwrap();
         let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));

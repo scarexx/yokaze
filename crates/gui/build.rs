@@ -4,7 +4,17 @@ fn main() {
     println!("cargo:rerun-if-changed=src/mark.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=YOKAZE_SERVICE_SHA256");
+    println!("cargo:rerun-if-env-changed=YOKAZE_EMBED_WINTUN");
+    println!("cargo::rustc-check-cfg=cfg(yokaze_embedded_wintun)");
     let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let embed_wintun = std::env::var_os("YOKAZE_EMBED_WINTUN")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file());
+    if let Some(src) = embed_wintun {
+        println!("cargo:rerun-if-changed={}", src.display());
+        std::fs::copy(&src, path.join("wintun.dll")).expect("copy embedded wintun.dll");
+        println!("cargo::rustc-cfg=yokaze_embedded_wintun");
+    }
     let mut bytes = vec![0, 0, 1, 0, 1, 0, 64, 64, 0, 0, 1, 0, 32, 0];
     for v in [
         40u32 + 64 * 64 * 4 + 512,
@@ -35,7 +45,7 @@ fn main() {
         &rc,
         format!(
             "1 ICON \"{}\"\n",
-            ico.display().to_string().replace('\\', "/")
+            ico.display().to_string().replace('\\', "/"),
         ),
     )
     .unwrap();
