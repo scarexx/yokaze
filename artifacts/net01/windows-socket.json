@@ -1,0 +1,2896 @@
+{
+  "schema": "yokaze.net01.socket-lab.v1",
+  "source_sha256": "339bb7ef6aa53dfbea88681cb0d64939a858abe49f73e45e7e6918e0a352c6c7",
+  "pass": true,
+  "steady_control": {
+    "trials": 3,
+    "failed_trials": []
+  },
+  "scope": "fixture localhost UDP queue and separate local TCP; not VPN, AWG, WireGuard or Discord",
+  "platform": "Windows",
+  "python": "3.13.7",
+  "timing": {
+    "trial_repeats": 3,
+    "offered_duration_s": 1.4,
+    "probe_target_pps": 50,
+    "observation_window_s_per_socket": 0.75,
+    "percentiles": "nearest rank",
+    "jitter": "absolute difference of successive delivered RTTs ordered by sequence",
+    "queue_wait": "fixture ingress admission until dequeue; separate from RTT"
+  },
+  "python_lifetime_peak_working_set_bytes": 38039552,
+  "conservation_verified_all_trials": true,
+  "trials": [
+    {
+      "trial": 1,
+      "profile": {
+        "name": "steady_320",
+        "bulk_rate": 320,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 7,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 518,
+        "socket_send_confirmed": 518,
+        "ingress_unique": 518,
+        "queue_accepted": 518,
+        "echo_send_confirmed": 518,
+        "received_unique": 518,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.1,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0513,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.4238,
+            "p95_ms": 0.5999,
+            "p99_ms": 1.0509,
+            "max_ms": 1.0509
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.0599,
+            "p95_ms": 0.2705,
+            "p99_ms": 0.6514,
+            "max_ms": 0.6514
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.0585,
+            "p95_ms": 31.3034,
+            "p99_ms": 32.3115,
+            "max_ms": 32.3115
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1089,
+            "p95_ms": 0.1744,
+            "p99_ms": 0.1856,
+            "max_ms": 0.1856
+          }
+        },
+        "background_udp": {
+          "offered": 448,
+          "socket_send_confirmed": 448,
+          "ingress_unique": 448,
+          "queue_accepted": 448,
+          "echo_send_confirmed": 448,
+          "received_unique": 448,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 448,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 320,
+          "socket_submissions_per_s": 320.66,
+          "echo_payload_goodput_mbit_s_including_drain": 3.0774,
+          "rtt": {
+            "samples": 448,
+            "p50_ms": 0.4155,
+            "p95_ms": 0.6142,
+            "p99_ms": 0.9677,
+            "max_ms": 1.2759
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 447,
+            "p50_ms": 0.0387,
+            "p95_ms": 0.2512,
+            "p99_ms": 0.4002,
+            "max_ms": 1.1364
+          },
+          "received_gap": {
+            "samples": 447,
+            "p50_ms": 0.0089,
+            "p95_ms": 15.9674,
+            "p99_ms": 16.5847,
+            "max_ms": 16.9587
+          },
+          "fixture_queue_wait": {
+            "samples": 448,
+            "p50_ms": 0.1127,
+            "p95_ms": 0.1875,
+            "p99_ms": 0.3034,
+            "max_ms": 0.6473
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.397527,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 370.77,
+      "echo_payload_goodput_mbit_s_including_drain": 3.1287
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "steady_320",
+        "bulk_rate": 320,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 7,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 518,
+        "socket_send_confirmed": 518,
+        "ingress_unique": 518,
+        "queue_accepted": 518,
+        "echo_send_confirmed": 518,
+        "received_unique": 518,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.06,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0512,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.4119,
+            "p95_ms": 0.7129,
+            "p99_ms": 1.1252,
+            "max_ms": 1.1252
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.0867,
+            "p95_ms": 0.4242,
+            "p99_ms": 0.8122,
+            "max_ms": 0.8122
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 15.8832,
+            "p95_ms": 32.0372,
+            "p99_ms": 32.7498,
+            "max_ms": 32.7498
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1075,
+            "p95_ms": 0.1974,
+            "p99_ms": 0.2551,
+            "max_ms": 0.2551
+          }
+        },
+        "background_udp": {
+          "offered": 448,
+          "socket_send_confirmed": 448,
+          "ingress_unique": 448,
+          "queue_accepted": 448,
+          "echo_send_confirmed": 448,
+          "received_unique": 448,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 448,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 320,
+          "socket_submissions_per_s": 320.36,
+          "echo_payload_goodput_mbit_s_including_drain": 3.0741,
+          "rtt": {
+            "samples": 448,
+            "p50_ms": 0.3995,
+            "p95_ms": 0.6053,
+            "p99_ms": 0.9858,
+            "max_ms": 1.1858
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 447,
+            "p50_ms": 0.0394,
+            "p95_ms": 0.2695,
+            "p99_ms": 0.4853,
+            "max_ms": 1.0614
+          },
+          "received_gap": {
+            "samples": 447,
+            "p50_ms": 0.0079,
+            "p95_ms": 15.9559,
+            "p99_ms": 16.3386,
+            "max_ms": 16.5206
+          },
+          "fixture_queue_wait": {
+            "samples": 448,
+            "p50_ms": 0.1092,
+            "p95_ms": 0.1983,
+            "p99_ms": 0.3354,
+            "max_ms": 0.6919
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.399047,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 370.42,
+      "echo_payload_goodput_mbit_s_including_drain": 3.1253
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "steady_320",
+        "bulk_rate": 320,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 7,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 518,
+        "socket_send_confirmed": 518,
+        "ingress_unique": 518,
+        "queue_accepted": 518,
+        "echo_send_confirmed": 518,
+        "received_unique": 518,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.03,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0512,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.431,
+            "p95_ms": 0.6018,
+            "p99_ms": 0.7791,
+            "max_ms": 0.7791
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.0667,
+            "p95_ms": 0.3344,
+            "p99_ms": 0.4694,
+            "max_ms": 0.4694
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 15.813,
+            "p95_ms": 31.6675,
+            "p99_ms": 32.087,
+            "max_ms": 32.087
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1147,
+            "p95_ms": 0.1837,
+            "p99_ms": 0.2909,
+            "max_ms": 0.2909
+          }
+        },
+        "background_udp": {
+          "offered": 448,
+          "socket_send_confirmed": 448,
+          "ingress_unique": 448,
+          "queue_accepted": 448,
+          "echo_send_confirmed": 448,
+          "received_unique": 448,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 448,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 320,
+          "socket_submissions_per_s": 320.22,
+          "echo_payload_goodput_mbit_s_including_drain": 3.0727,
+          "rtt": {
+            "samples": 448,
+            "p50_ms": 0.4186,
+            "p95_ms": 0.6369,
+            "p99_ms": 0.7714,
+            "max_ms": 0.8487
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 447,
+            "p50_ms": 0.0412,
+            "p95_ms": 0.2927,
+            "p99_ms": 0.3914,
+            "max_ms": 0.5633
+          },
+          "received_gap": {
+            "samples": 447,
+            "p50_ms": 0.0084,
+            "p95_ms": 15.7487,
+            "p99_ms": 16.3144,
+            "max_ms": 16.6446
+          },
+          "fixture_queue_wait": {
+            "samples": 448,
+            "p50_ms": 0.1138,
+            "p95_ms": 0.1962,
+            "p99_ms": 0.2605,
+            "max_ms": 0.4103
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.399684,
+      "python_process_cpu_s": 0.125,
+      "socket_submissions_per_s": 370.25,
+      "echo_payload_goodput_mbit_s_including_drain": 3.1239
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "burst_15_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.45,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0516,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.7193,
+            "p95_ms": 1.2395,
+            "p99_ms": 1.7658,
+            "max_ms": 1.7658
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.5536,
+            "p95_ms": 1.0301,
+            "p99_ms": 1.5927,
+            "max_ms": 1.5927
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.4232,
+            "p95_ms": 31.7506,
+            "p99_ms": 33.2192,
+            "max_ms": 33.2192
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.128,
+            "p95_ms": 0.4267,
+            "p99_ms": 0.6465,
+            "max_ms": 0.6465
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 605.43,
+          "echo_payload_goodput_mbit_s_including_drain": 5.8071,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8466,
+            "p95_ms": 1.1632,
+            "p99_ms": 1.532,
+            "max_ms": 1.6858
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0209,
+            "p95_ms": 0.254,
+            "p99_ms": 0.4925,
+            "max_ms": 1.0499
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0046,
+            "p95_ms": 15.6851,
+            "p99_ms": 31.5655,
+            "max_ms": 32.7343
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2645,
+            "p95_ms": 0.4056,
+            "p99_ms": 0.5357,
+            "max_ms": 0.6818
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.388645,
+      "python_process_cpu_s": 0.1875,
+      "socket_submissions_per_s": 655.88,
+      "echo_payload_goodput_mbit_s_including_drain": 5.8587
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "burst_15_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.68,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0518,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.7162,
+            "p95_ms": 1.2807,
+            "p99_ms": 1.6964,
+            "max_ms": 1.6964
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.512,
+            "p95_ms": 1.0987,
+            "p99_ms": 1.4839,
+            "max_ms": 1.4839
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.4099,
+            "p95_ms": 31.3685,
+            "p99_ms": 32.3211,
+            "max_ms": 32.3211
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1297,
+            "p95_ms": 0.4254,
+            "p99_ms": 0.496,
+            "max_ms": 0.496
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 608.18,
+          "echo_payload_goodput_mbit_s_including_drain": 5.8313,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8377,
+            "p95_ms": 1.1795,
+            "p99_ms": 1.4466,
+            "max_ms": 1.5989
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0203,
+            "p95_ms": 0.2125,
+            "p99_ms": 0.461,
+            "max_ms": 0.9426
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0047,
+            "p95_ms": 15.6131,
+            "p99_ms": 31.7028,
+            "max_ms": 32.2612
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2619,
+            "p95_ms": 0.4178,
+            "p99_ms": 0.5283,
+            "max_ms": 0.6376
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.382892,
+      "python_process_cpu_s": 0.109375,
+      "socket_submissions_per_s": 658.86,
+      "echo_payload_goodput_mbit_s_including_drain": 5.8831
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "burst_15_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.37,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0515,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.7039,
+            "p95_ms": 1.1726,
+            "p99_ms": 1.6144,
+            "max_ms": 1.6144
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.4966,
+            "p95_ms": 0.9458,
+            "p99_ms": 1.4112,
+            "max_ms": 1.4112
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.3992,
+            "p95_ms": 31.8114,
+            "p99_ms": 32.4298,
+            "max_ms": 32.4298
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1242,
+            "p95_ms": 0.432,
+            "p99_ms": 0.4692,
+            "max_ms": 0.4692
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 604.41,
+          "echo_payload_goodput_mbit_s_including_drain": 5.7966,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8349,
+            "p95_ms": 1.1347,
+            "p99_ms": 1.4142,
+            "max_ms": 1.5866
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0206,
+            "p95_ms": 0.2381,
+            "p99_ms": 0.4983,
+            "max_ms": 0.9039
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0046,
+            "p95_ms": 15.8273,
+            "p99_ms": 31.8258,
+            "max_ms": 32.2647
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2651,
+            "p95_ms": 0.3996,
+            "p99_ms": 0.4681,
+            "max_ms": 0.6549
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.391165,
+      "python_process_cpu_s": 0.046875,
+      "socket_submissions_per_s": 654.77,
+      "echo_payload_goodput_mbit_s_including_drain": 5.8481
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "burst_35_at_1000",
+        "bulk_rate": 1000,
+        "burst": 35,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 1311,
+        "echo_send_confirmed": 1311,
+        "received_unique": 1311,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 159,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 159
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 57,
+          "echo_send_confirmed": 57,
+          "received_unique": 57,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 13,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 13,
+          "unique": 57,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.61,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0422,
+          "rtt": {
+            "samples": 57,
+            "p50_ms": 0.2807,
+            "p95_ms": 2.2652,
+            "p99_ms": 2.4288,
+            "max_ms": 2.4288
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 56,
+            "p50_ms": 1.7325,
+            "p95_ms": 2.2077,
+            "p99_ms": 2.2192,
+            "max_ms": 2.2192
+          },
+          "received_gap": {
+            "samples": 56,
+            "p50_ms": 16.4353,
+            "p95_ms": 48.8231,
+            "p99_ms": 49.7153,
+            "max_ms": 49.7153
+          },
+          "fixture_queue_wait": {
+            "samples": 57,
+            "p50_ms": 0.0334,
+            "p95_ms": 0.3663,
+            "p99_ms": 0.422,
+            "max_ms": 0.422
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 1254,
+          "echo_send_confirmed": 1254,
+          "received_unique": 1254,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 146,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 146,
+          "unique": 1254,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 1012.15,
+          "echo_payload_goodput_mbit_s_including_drain": 8.6972,
+          "rtt": {
+            "samples": 1254,
+            "p50_ms": 1.6517,
+            "p95_ms": 2.1172,
+            "p99_ms": 2.3061,
+            "max_ms": 2.6013
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 1253,
+            "p50_ms": 0.0184,
+            "p95_ms": 0.04,
+            "p99_ms": 0.7345,
+            "max_ms": 1.2765
+          },
+          "received_gap": {
+            "samples": 1253,
+            "p50_ms": 0.0046,
+            "p95_ms": 0.0102,
+            "p99_ms": 31.9879,
+            "max_ms": 48.267
+          },
+          "fixture_queue_wait": {
+            "samples": 1254,
+            "p50_ms": 0.5186,
+            "p95_ms": 0.7868,
+            "p99_ms": 0.9461,
+            "max_ms": 1.0656
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.384164,
+      "python_process_cpu_s": 0.25,
+      "socket_submissions_per_s": 1062.76,
+      "echo_payload_goodput_mbit_s_including_drain": 8.7394
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "burst_35_at_1000",
+        "bulk_rate": 1000,
+        "burst": 35,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 1313,
+        "echo_send_confirmed": 1313,
+        "received_unique": 1313,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 157,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 157
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 55,
+          "echo_send_confirmed": 55,
+          "received_unique": 55,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 15,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 15,
+          "unique": 55,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.4,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0405,
+          "rtt": {
+            "samples": 55,
+            "p50_ms": 0.2192,
+            "p95_ms": 2.2874,
+            "p99_ms": 2.839,
+            "max_ms": 2.839
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 54,
+            "p50_ms": 1.8284,
+            "p95_ms": 2.5733,
+            "p99_ms": 2.6789,
+            "max_ms": 2.6789
+          },
+          "received_gap": {
+            "samples": 54,
+            "p50_ms": 18.1075,
+            "p95_ms": 49.6243,
+            "p99_ms": 49.9276,
+            "max_ms": 49.9276
+          },
+          "fixture_queue_wait": {
+            "samples": 55,
+            "p50_ms": 0.0249,
+            "p95_ms": 0.293,
+            "p99_ms": 0.3181,
+            "max_ms": 0.3181
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 1258,
+          "echo_send_confirmed": 1258,
+          "received_unique": 1258,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 142,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 142,
+          "unique": 1258,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 1007.93,
+          "echo_payload_goodput_mbit_s_including_drain": 8.6898,
+          "rtt": {
+            "samples": 1258,
+            "p50_ms": 1.6885,
+            "p95_ms": 2.3827,
+            "p99_ms": 2.6153,
+            "max_ms": 2.7609
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 1257,
+            "p50_ms": 0.0193,
+            "p95_ms": 0.0611,
+            "p99_ms": 0.7526,
+            "max_ms": 1.5065
+          },
+          "received_gap": {
+            "samples": 1257,
+            "p50_ms": 0.0045,
+            "p95_ms": 0.01,
+            "p99_ms": 32.7278,
+            "max_ms": 47.5617
+          },
+          "fixture_queue_wait": {
+            "samples": 1258,
+            "p50_ms": 0.5244,
+            "p95_ms": 0.9392,
+            "p99_ms": 1.207,
+            "max_ms": 1.2984
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.389764,
+      "python_process_cpu_s": 0.15625,
+      "socket_submissions_per_s": 1058.33,
+      "echo_payload_goodput_mbit_s_including_drain": 8.7303
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "burst_35_at_1000",
+        "bulk_rate": 1000,
+        "burst": 35,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 1316,
+        "echo_send_confirmed": 1316,
+        "received_unique": 1316,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 154,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 154
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 58,
+          "echo_send_confirmed": 58,
+          "received_unique": 58,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 12,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 12,
+          "unique": 58,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.55,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0429,
+          "rtt": {
+            "samples": 58,
+            "p50_ms": 0.2189,
+            "p95_ms": 2.2775,
+            "p99_ms": 2.8341,
+            "max_ms": 2.8341
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 57,
+            "p50_ms": 1.8231,
+            "p95_ms": 2.1738,
+            "p99_ms": 2.6428,
+            "max_ms": 2.6428
+          },
+          "received_gap": {
+            "samples": 57,
+            "p50_ms": 16.9954,
+            "p95_ms": 49.208,
+            "p99_ms": 50.1647,
+            "max_ms": 50.1647
+          },
+          "fixture_queue_wait": {
+            "samples": 58,
+            "p50_ms": 0.0267,
+            "p95_ms": 0.2917,
+            "p99_ms": 0.4493,
+            "max_ms": 0.4493
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 1258,
+          "echo_send_confirmed": 1258,
+          "received_unique": 1258,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 142,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 142,
+          "unique": 1258,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 1010.92,
+          "echo_payload_goodput_mbit_s_including_drain": 8.7158,
+          "rtt": {
+            "samples": 1258,
+            "p50_ms": 1.6426,
+            "p95_ms": 2.1018,
+            "p99_ms": 2.5288,
+            "max_ms": 2.7699
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 1257,
+            "p50_ms": 0.019,
+            "p95_ms": 0.0507,
+            "p99_ms": 0.747,
+            "max_ms": 1.4566
+          },
+          "received_gap": {
+            "samples": 1257,
+            "p50_ms": 0.0046,
+            "p95_ms": 0.0079,
+            "p99_ms": 32.0495,
+            "max_ms": 48.4897
+          },
+          "fixture_queue_wait": {
+            "samples": 1258,
+            "p50_ms": 0.5203,
+            "p95_ms": 0.7758,
+            "p99_ms": 0.9266,
+            "max_ms": 1.0677
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.385625,
+      "python_process_cpu_s": 0.03125,
+      "socket_submissions_per_s": 1061.47,
+      "echo_payload_goodput_mbit_s_including_drain": 8.7586
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "slow_consumer_at_1000",
+        "bulk_rate": 1000,
+        "burst": 1,
+        "worker_delay_ms": 4,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 124,
+        "echo_send_confirmed": 124,
+        "received_unique": 124,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 1346,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 1346
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 7,
+          "echo_send_confirmed": 7,
+          "received_unique": 7,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 63,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 63,
+          "unique": 7,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 49.63,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0037,
+          "rtt": {
+            "samples": 7,
+            "p50_ms": 513.6879,
+            "p95_ms": 516.4525,
+            "p99_ms": 516.4525,
+            "max_ms": 516.4525
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 6,
+            "p50_ms": 1.7854,
+            "p95_ms": 301.5969,
+            "p99_ms": 301.5969,
+            "max_ms": 301.5969
+          },
+          "received_gap": {
+            "samples": 6,
+            "p50_ms": 202.864,
+            "p95_ms": 422.1904,
+            "p99_ms": 422.1904,
+            "max_ms": 422.1904
+          },
+          "fixture_queue_wait": {
+            "samples": 7,
+            "p50_ms": 497.0071,
+            "p95_ms": 500.1566,
+            "p99_ms": 500.1566,
+            "max_ms": 500.1566
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 117,
+          "echo_send_confirmed": 117,
+          "received_unique": 117,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 1283,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 1283,
+          "unique": 117,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 992.51,
+          "echo_payload_goodput_mbit_s_including_drain": 0.5829,
+          "rtt": {
+            "samples": 117,
+            "p50_ms": 514.1612,
+            "p95_ms": 518.084,
+            "p99_ms": 518.4419,
+            "max_ms": 518.7462
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 116,
+            "p50_ms": 0.5986,
+            "p95_ms": 15.8647,
+            "p99_ms": 16.2465,
+            "max_ms": 31.2636
+          },
+          "received_gap": {
+            "samples": 116,
+            "p50_ms": 15.5231,
+            "p95_ms": 30.3988,
+            "p99_ms": 31.9496,
+            "max_ms": 32.2973
+          },
+          "fixture_queue_wait": {
+            "samples": 117,
+            "p50_ms": 497.8934,
+            "p95_ms": 501.9769,
+            "p99_ms": 502.3392,
+            "max_ms": 502.4466
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.926981,
+      "python_process_cpu_s": 0.25,
+      "socket_submissions_per_s": 1042.14,
+      "echo_payload_goodput_mbit_s_including_drain": 0.5866
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "slow_consumer_at_1000",
+        "bulk_rate": 1000,
+        "burst": 1,
+        "worker_delay_ms": 4,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 123,
+        "echo_send_confirmed": 123,
+        "received_unique": 123,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 1347,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 1347
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 10,
+          "echo_send_confirmed": 10,
+          "received_unique": 10,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 60,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 60,
+          "unique": 10,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 49.79,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0053,
+          "rtt": {
+            "samples": 10,
+            "p50_ms": 515.4982,
+            "p95_ms": 520.1122,
+            "p99_ms": 520.1122,
+            "max_ms": 520.1122
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 9,
+            "p50_ms": 2.8182,
+            "p95_ms": 301.0327,
+            "p99_ms": 301.0327,
+            "max_ms": 301.0327
+          },
+          "received_gap": {
+            "samples": 9,
+            "p50_ms": 217.3157,
+            "p95_ms": 328.8436,
+            "p99_ms": 328.8436,
+            "max_ms": 328.8436
+          },
+          "fixture_queue_wait": {
+            "samples": 10,
+            "p50_ms": 498.7964,
+            "p95_ms": 504.3264,
+            "p99_ms": 504.3264,
+            "max_ms": 504.3264
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 113,
+          "echo_send_confirmed": 113,
+          "received_unique": 113,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 1287,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 1287,
+          "unique": 113,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 995.86,
+          "echo_payload_goodput_mbit_s_including_drain": 0.5654,
+          "rtt": {
+            "samples": 113,
+            "p50_ms": 515.1138,
+            "p95_ms": 518.6616,
+            "p99_ms": 520.0377,
+            "max_ms": 520.0485
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 112,
+            "p50_ms": 0.7455,
+            "p95_ms": 16.3667,
+            "p99_ms": 16.9086,
+            "max_ms": 31.8989
+          },
+          "received_gap": {
+            "samples": 112,
+            "p50_ms": 15.6478,
+            "p95_ms": 31.0388,
+            "p99_ms": 31.8458,
+            "max_ms": 31.9479
+          },
+          "fixture_queue_wait": {
+            "samples": 113,
+            "p50_ms": 498.8376,
+            "p95_ms": 502.4159,
+            "p99_ms": 503.2714,
+            "max_ms": 504.2735
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.91879,
+      "python_process_cpu_s": 0.046875,
+      "socket_submissions_per_s": 1045.65,
+      "echo_payload_goodput_mbit_s_including_drain": 0.5707
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "slow_consumer_at_1000",
+        "bulk_rate": 1000,
+        "burst": 1,
+        "worker_delay_ms": 4,
+        "tcp_background": false,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 1470,
+        "socket_send_confirmed": 1470,
+        "ingress_unique": 1470,
+        "queue_accepted": 123,
+        "echo_send_confirmed": 123,
+        "received_unique": 123,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 1347,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 1347
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 4,
+          "echo_send_confirmed": 4,
+          "received_unique": 4,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 66,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 66,
+          "unique": 4,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 49.67,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0021,
+          "rtt": {
+            "samples": 4,
+            "p50_ms": 317.1062,
+            "p95_ms": 520.451,
+            "p99_ms": 520.451,
+            "max_ms": 520.451
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 3,
+            "p50_ms": 203.3448,
+            "p95_ms": 306.0732,
+            "p99_ms": 306.0732,
+            "max_ms": 306.0732
+          },
+          "received_gap": {
+            "samples": 3,
+            "p50_ms": 331.9628,
+            "p95_ms": 675.0807,
+            "p99_ms": 675.0807,
+            "max_ms": 675.0807
+          },
+          "fixture_queue_wait": {
+            "samples": 4,
+            "p50_ms": 300.8665,
+            "p95_ms": 503.3756,
+            "p99_ms": 503.3756,
+            "max_ms": 503.3756
+          }
+        },
+        "background_udp": {
+          "offered": 1400,
+          "socket_send_confirmed": 1400,
+          "ingress_unique": 1400,
+          "queue_accepted": 119,
+          "echo_send_confirmed": 119,
+          "received_unique": 119,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 1281,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 1281,
+          "unique": 119,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 1000,
+          "socket_submissions_per_s": 993.35,
+          "echo_payload_goodput_mbit_s_including_drain": 0.5926,
+          "rtt": {
+            "samples": 119,
+            "p50_ms": 515.3317,
+            "p95_ms": 523.5835,
+            "p99_ms": 524.3744,
+            "max_ms": 524.4932
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 118,
+            "p50_ms": 0.6598,
+            "p95_ms": 16.2924,
+            "p99_ms": 16.6148,
+            "max_ms": 30.6472
+          },
+          "received_gap": {
+            "samples": 118,
+            "p50_ms": 15.6381,
+            "p95_ms": 16.6609,
+            "p99_ms": 30.6963,
+            "max_ms": 32.1929
+          },
+          "fixture_queue_wait": {
+            "samples": 119,
+            "p50_ms": 498.8381,
+            "p95_ms": 507.1868,
+            "p99_ms": 507.9447,
+            "max_ms": 507.9942
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.92781,
+      "python_process_cpu_s": 0.046875,
+      "socket_submissions_per_s": 1043.01,
+      "echo_payload_goodput_mbit_s_including_drain": 0.5947
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "mixed_tcp_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": true,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.35,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0403,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.765,
+            "p95_ms": 1.2504,
+            "p99_ms": 1.3646,
+            "max_ms": 1.3646
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.5205,
+            "p95_ms": 0.9407,
+            "p99_ms": 1.0821,
+            "max_ms": 1.0821
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.2308,
+            "p95_ms": 31.8315,
+            "p99_ms": 32.3518,
+            "max_ms": 32.3518
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1383,
+            "p95_ms": 0.4125,
+            "p99_ms": 0.4469,
+            "max_ms": 0.4469
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 604.15,
+          "echo_payload_goodput_mbit_s_including_drain": 4.5346,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8702,
+            "p95_ms": 1.1337,
+            "p99_ms": 1.2283,
+            "max_ms": 1.3215
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0204,
+            "p95_ms": 0.2048,
+            "p99_ms": 0.5243,
+            "max_ms": 0.5759
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0045,
+            "p95_ms": 15.9347,
+            "p99_ms": 31.5893,
+            "max_ms": 32.9218
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2779,
+            "p95_ms": 0.4052,
+            "p99_ms": 0.5375,
+            "max_ms": 0.6418
+          }
+        }
+      },
+      "tcp_background": {
+        "bytes_verified": 2490368,
+        "sha256_verified": true,
+        "goodput_mbit_s": 11.229,
+        "overlap_with_udp_send_ms": 1386.762
+      },
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.778309,
+      "python_process_cpu_s": 0.015625,
+      "socket_submissions_per_s": 654.49,
+      "echo_payload_goodput_mbit_s_including_drain": 4.575
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "mixed_tcp_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": true,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.61,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0404,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.794,
+            "p95_ms": 1.2502,
+            "p99_ms": 1.9373,
+            "max_ms": 1.9373
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.509,
+            "p95_ms": 0.9671,
+            "p99_ms": 1.7664,
+            "max_ms": 1.7664
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.3827,
+            "p95_ms": 31.6158,
+            "p99_ms": 32.1154,
+            "max_ms": 32.1154
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1439,
+            "p95_ms": 0.4368,
+            "p99_ms": 0.468,
+            "max_ms": 0.468
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 607.31,
+          "echo_payload_goodput_mbit_s_including_drain": 4.5479,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8632,
+            "p95_ms": 1.2258,
+            "p99_ms": 1.5778,
+            "max_ms": 1.8807
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0207,
+            "p95_ms": 0.2482,
+            "p99_ms": 0.4806,
+            "max_ms": 1.2602
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0045,
+            "p95_ms": 15.6896,
+            "p99_ms": 31.7136,
+            "max_ms": 32.6056
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2746,
+            "p95_ms": 0.4149,
+            "p99_ms": 0.5454,
+            "max_ms": 0.706
+          }
+        }
+      },
+      "tcp_background": {
+        "bytes_verified": 2490368,
+        "sha256_verified": true,
+        "goodput_mbit_s": 11.265,
+        "overlap_with_udp_send_ms": 1379.099
+      },
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.77312,
+      "python_process_cpu_s": 0.015625,
+      "socket_submissions_per_s": 657.91,
+      "echo_payload_goodput_mbit_s_including_drain": 4.5883
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "mixed_tcp_at_600",
+        "bulk_rate": 600,
+        "burst": 15,
+        "worker_delay_ms": 0,
+        "tcp_background": true,
+        "gated_excess": 0
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 16,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 910,
+        "socket_send_confirmed": 910,
+        "ingress_unique": 910,
+        "queue_accepted": 910,
+        "echo_send_confirmed": 910,
+        "received_unique": 910,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 0,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 0
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 70,
+          "socket_send_confirmed": 70,
+          "ingress_unique": 70,
+          "queue_accepted": 70,
+          "echo_send_confirmed": 70,
+          "received_unique": 70,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 70,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 50,
+          "socket_submissions_per_s": 50.44,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0402,
+          "rtt": {
+            "samples": 70,
+            "p50_ms": 0.753,
+            "p95_ms": 1.2468,
+            "p99_ms": 1.5271,
+            "max_ms": 1.5271
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 69,
+            "p50_ms": 0.5739,
+            "p95_ms": 1.0764,
+            "p99_ms": 1.2451,
+            "max_ms": 1.2451
+          },
+          "received_gap": {
+            "samples": 69,
+            "p50_ms": 16.2913,
+            "p95_ms": 32.0432,
+            "p99_ms": 32.3656,
+            "max_ms": 32.3656
+          },
+          "fixture_queue_wait": {
+            "samples": 70,
+            "p50_ms": 0.1421,
+            "p95_ms": 0.4291,
+            "p99_ms": 0.435,
+            "max_ms": 0.435
+          }
+        },
+        "background_udp": {
+          "offered": 840,
+          "socket_send_confirmed": 840,
+          "ingress_unique": 840,
+          "queue_accepted": 840,
+          "echo_send_confirmed": 840,
+          "received_unique": 840,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 840,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": 600,
+          "socket_submissions_per_s": 605.22,
+          "echo_payload_goodput_mbit_s_including_drain": 4.5176,
+          "rtt": {
+            "samples": 840,
+            "p50_ms": 0.8881,
+            "p95_ms": 1.1429,
+            "p99_ms": 1.279,
+            "max_ms": 1.4736
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 839,
+            "p50_ms": 0.0208,
+            "p95_ms": 0.2499,
+            "p99_ms": 0.4758,
+            "max_ms": 0.8757
+          },
+          "received_gap": {
+            "samples": 839,
+            "p50_ms": 0.0045,
+            "p95_ms": 15.8699,
+            "p99_ms": 31.9463,
+            "max_ms": 33.0688
+          },
+          "fixture_queue_wait": {
+            "samples": 840,
+            "p50_ms": 0.2848,
+            "p95_ms": 0.4136,
+            "p99_ms": 0.4621,
+            "max_ms": 0.5997
+          }
+        }
+      },
+      "tcp_background": {
+        "bytes_verified": 2490368,
+        "sha256_verified": true,
+        "goodput_mbit_s": 11.186,
+        "overlap_with_udp_send_ms": 1384.391
+      },
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 1.785019,
+      "python_process_cpu_s": 0.015625,
+      "socket_submissions_per_s": 655.66,
+      "echo_payload_goodput_mbit_s_including_drain": 4.5578
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "gated_fill_plus_15",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 15
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 47,
+        "socket_send_confirmed": 47,
+        "ingress_unique": 47,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 15,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 15
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 47,
+          "socket_send_confirmed": 47,
+          "ingress_unique": 47,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 15,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 15,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 14296.58,
+          "echo_payload_goodput_mbit_s_including_drain": 70.883,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 2.8295,
+            "p95_ms": 3.7519,
+            "p99_ms": 4.0315,
+            "max_ms": 4.0315
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0592,
+            "p95_ms": 0.0714,
+            "p99_ms": 0.2796,
+            "max_ms": 0.2796
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0043,
+            "p95_ms": 0.0054,
+            "p99_ms": 0.0103,
+            "max_ms": 0.0103
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 2.3311,
+            "p95_ms": 3.0064,
+            "p99_ms": 3.0627,
+            "max_ms": 3.0627
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.004334,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 14296.58,
+      "echo_payload_goodput_mbit_s_including_drain": 70.883
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "gated_fill_plus_15",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 15
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 47,
+        "socket_send_confirmed": 47,
+        "ingress_unique": 47,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 15,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 15
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 47,
+          "socket_send_confirmed": 47,
+          "ingress_unique": 47,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 15,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 15,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 14993.46,
+          "echo_payload_goodput_mbit_s_including_drain": 73.2929,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 2.7893,
+            "p95_ms": 3.7118,
+            "p99_ms": 3.8852,
+            "max_ms": 3.8852
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0583,
+            "p95_ms": 0.0685,
+            "p99_ms": 0.1734,
+            "max_ms": 0.1734
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0043,
+            "p95_ms": 0.0059,
+            "p99_ms": 0.0102,
+            "max_ms": 0.0102
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 2.2791,
+            "p95_ms": 2.9616,
+            "p99_ms": 3.0098,
+            "max_ms": 3.0098
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.004191,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 14993.46,
+      "echo_payload_goodput_mbit_s_including_drain": 73.2929
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "gated_fill_plus_15",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 15
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 47,
+        "socket_send_confirmed": 47,
+        "ingress_unique": 47,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 15,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 15
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 47,
+          "socket_send_confirmed": 47,
+          "ingress_unique": 47,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 15,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 15,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 14634.45,
+          "echo_payload_goodput_mbit_s_including_drain": 72.0079,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 2.894,
+            "p95_ms": 3.8089,
+            "p99_ms": 3.9749,
+            "max_ms": 3.9749
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0588,
+            "p95_ms": 0.1208,
+            "p99_ms": 0.166,
+            "max_ms": 0.166
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0043,
+            "p95_ms": 0.0057,
+            "p99_ms": 0.01,
+            "max_ms": 0.01
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 2.3817,
+            "p95_ms": 3.0495,
+            "p99_ms": 3.0944,
+            "max_ms": 3.0944
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.004266,
+      "python_process_cpu_s": 0.015625,
+      "socket_submissions_per_s": 14634.45,
+      "echo_payload_goodput_mbit_s_including_drain": 72.0079
+    },
+    {
+      "trial": 1,
+      "profile": {
+        "name": "gated_fill_plus_35",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 35
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 67,
+        "socket_send_confirmed": 67,
+        "ingress_unique": 67,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 35,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 35
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 67,
+          "socket_send_confirmed": 67,
+          "ingress_unique": 67,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 35,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 35,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 15110.51,
+          "echo_payload_goodput_mbit_s_including_drain": 56.0165,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 4.1264,
+            "p95_ms": 5.0202,
+            "p99_ms": 5.1884,
+            "max_ms": 5.1884
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0583,
+            "p95_ms": 0.0714,
+            "p99_ms": 0.1682,
+            "max_ms": 0.1682
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0044,
+            "p95_ms": 0.0058,
+            "p99_ms": 0.0102,
+            "max_ms": 0.0102
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 3.6149,
+            "p95_ms": 4.2675,
+            "p99_ms": 4.3142,
+            "max_ms": 4.3142
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.005484,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 15110.51,
+      "echo_payload_goodput_mbit_s_including_drain": 56.0165
+    },
+    {
+      "trial": 2,
+      "profile": {
+        "name": "gated_fill_plus_35",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 35
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 67,
+        "socket_send_confirmed": 67,
+        "ingress_unique": 67,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 35,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 35
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 67,
+          "socket_send_confirmed": 67,
+          "ingress_unique": 67,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 35,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 35,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 14974.41,
+          "echo_payload_goodput_mbit_s_including_drain": 55.6018,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 4.1742,
+            "p95_ms": 5.0682,
+            "p99_ms": 5.2362,
+            "max_ms": 5.2362
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0584,
+            "p95_ms": 0.067,
+            "p99_ms": 0.168,
+            "max_ms": 0.168
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0042,
+            "p95_ms": 0.0058,
+            "p99_ms": 0.0102,
+            "max_ms": 0.0102
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 3.6731,
+            "p95_ms": 4.3071,
+            "p99_ms": 4.3542,
+            "max_ms": 4.3542
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.005525,
+      "python_process_cpu_s": 0.0,
+      "socket_submissions_per_s": 14974.41,
+      "echo_payload_goodput_mbit_s_including_drain": 55.6018
+    },
+    {
+      "trial": 3,
+      "profile": {
+        "name": "gated_fill_plus_35",
+        "bulk_rate": 0,
+        "burst": 1,
+        "worker_delay_ms": 0,
+        "tcp_background": false,
+        "gated_excess": 35
+      },
+      "fixture_queue_depth": 32,
+      "peak_queue_depth": 32,
+      "socket_receive_ended_by_deadline": {
+        "forward": false,
+        "return": false
+      },
+      "stage_counts": {
+        "offered": 67,
+        "socket_send_confirmed": 67,
+        "ingress_unique": 67,
+        "queue_accepted": 32,
+        "echo_send_confirmed": 32,
+        "received_unique": 32,
+        "send_errors": 0,
+        "forward_boundary_unexplained": 0,
+        "queue_full": 35,
+        "echo_send_errors": 0,
+        "return_boundary_unexplained": 0,
+        "missing_after_drain": 35
+      },
+      "per_stream": {
+        "interactive": {
+          "offered": 0,
+          "socket_send_confirmed": 0,
+          "ingress_unique": 0,
+          "queue_accepted": 0,
+          "echo_send_confirmed": 0,
+          "received_unique": 0,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 0,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 0,
+          "unique": 0,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 0.0,
+          "echo_payload_goodput_mbit_s_including_drain": 0.0,
+          "rtt": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "received_gap": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "fixture_queue_wait": {
+            "samples": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          }
+        },
+        "background_udp": {
+          "offered": 67,
+          "socket_send_confirmed": 67,
+          "ingress_unique": 67,
+          "queue_accepted": 32,
+          "echo_send_confirmed": 32,
+          "received_unique": 32,
+          "send_errors": 0,
+          "forward_boundary_unexplained": 0,
+          "queue_full": 35,
+          "echo_send_errors": 0,
+          "return_boundary_unexplained": 0,
+          "missing_after_drain": 35,
+          "unique": 32,
+          "duplicates": 0,
+          "out_of_order": 0,
+          "target_packets_per_s": null,
+          "socket_submissions_per_s": 14489.31,
+          "echo_payload_goodput_mbit_s_including_drain": 54.3649,
+          "rtt": {
+            "samples": 32,
+            "p50_ms": 4.2959,
+            "p95_ms": 5.1941,
+            "p99_ms": 5.3622,
+            "max_ms": 5.3622
+          },
+          "rtt_jitter_abs_successive": {
+            "samples": 31,
+            "p50_ms": 0.0585,
+            "p95_ms": 0.1232,
+            "p99_ms": 0.1681,
+            "max_ms": 0.1681
+          },
+          "received_gap": {
+            "samples": 31,
+            "p50_ms": 0.0043,
+            "p95_ms": 0.0056,
+            "p99_ms": 0.0103,
+            "max_ms": 0.0103
+          },
+          "fixture_queue_wait": {
+            "samples": 32,
+            "p50_ms": 3.7994,
+            "p95_ms": 4.4552,
+            "p99_ms": 4.5039,
+            "max_ms": 4.5039
+          }
+        }
+      },
+      "tcp_background": null,
+      "ingress_duplicates": 0,
+      "invalid_or_unexpected_frames": 0,
+      "wall_s_including_drain": 0.005651,
+      "python_process_cpu_s": 0.015625,
+      "socket_submissions_per_s": 14489.31,
+      "echo_payload_goodput_mbit_s_including_drain": 54.3649
+    }
+  ]
+}

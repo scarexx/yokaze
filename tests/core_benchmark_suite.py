@@ -29,6 +29,13 @@ import threading
 import time
 from uuid import UUID, uuid4
 
+# The isolated socket lab does not need psutil, profiles, executable discovery
+# or a foreground service. Dispatch before loading the full benchmark.
+if __name__ == "__main__" and sys.argv[1:2] == ["--net01"]:
+    from net01_udp_lab import main as net01_main
+
+    raise SystemExit(net01_main(sys.argv[2:]))
+
 import psutil
 
 
