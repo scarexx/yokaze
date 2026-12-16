@@ -1,0 +1,76 @@
+name: Windows RC
+on:
+  pull_request:
+    branches: [main, 'codex/integration']
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      RUST_TEST_THREADS: 1
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked
+      - run: python -m unittest discover -s tests -p "test_net01*.py"
+      - run: python -m unittest discover -s packaging
+  package:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/wix"
+      - run: python packaging/release.py --tag "$env:GITHUB_REF_NAME" --wix "$env:RUNNER_TEMP/wix/wix.exe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: [verify, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-x64
+          path: dist
+      - name: Publish checked assets only
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
+            --title "yokaze $GITHUB_REF_NAME" \
+            --notes "Windows x64. Закройте yokaze через трей. Установите MSI или распакуйте portable ZIP в новую папку. После запуска подтвердите обновление службы в приложении. Клиент и установщик без цифровой подписи. Проверка DNS, IPv6 и восстановления на реальной сети требует отдельного стенда." \
+            ./*.msi ./*.zip SHA256SUMS.txt

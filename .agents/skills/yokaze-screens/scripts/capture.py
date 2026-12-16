@@ -139,7 +139,7 @@ def main():
     src = (root / "crates/gui/src/main.rs").read_text(encoding="utf-8")
     if "args.pipe != DEFAULT_PIPE" not in src or "preview_scene" not in src:
         sys.exit("Check this branch's observer contract before capture")
-    exe = root / "target" / ("release" if args.release else "debug") / "yokaze.exe"
+    exe = root / os.environ.get("CARGO_TARGET_DIR","target") / ("release" if args.release else "debug") / "yokaze.exe"
     if not exe.is_file():
         sys.exit("Build the requested GUI first")
     c.windll.user32.SetProcessDpiAwarenessContext(c.c_void_p(-4))
