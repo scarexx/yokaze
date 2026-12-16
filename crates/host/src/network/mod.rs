@@ -5,7 +5,10 @@ use std::{
     io::{self, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,11 +22,12 @@ use vpn_vless::SocketProtector;
 use xray_config::{CoreConfig, InboundProtocol};
 use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 
-mod awg;
+pub(crate) mod awg;
 pub use awg::awg_routes;
 mod control;
 mod filters;
 pub mod journal;
+mod offload;
 pub mod owners;
 mod subscription_refresh;
 pub use subscription_refresh::{normalize_profile, standalone_vless};
@@ -32,6 +36,166 @@ mod uplink;
 mod wintun;
 
 use self::wintun::{PacketBridge, PersistentAdapter};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectStage {
+    Idle = 0,
+    RollbackCleanup = 1,
+    AdapterOpen = 2,
+    JournalRecover = 3,
+    EgressSetup = 4,
+    AwgConnect = 5,
+    PolicyPrepare = 6,
+    CoreInit = 7,
+    CoreStart = 8,
+    CandidateSwitch = 9,
+    BridgeStart = 10,
+    AppGuardInstall = 11,
+    JournalApply = 12,
+    Connected = 13,
+    Disconnect = 14,
+}
+
+static CONNECT_STAGE: AtomicU8 = AtomicU8::new(ConnectStage::Idle as u8);
+
+fn set_connect_stage(stage: ConnectStage) {
+    CONNECT_STAGE.store(stage as u8, Ordering::Release);
+}
+
+/// Returns the current network lifecycle connect/disconnect stage breadcrumb.
+pub fn current_connect_stage() -> &'static str {
+    match CONNECT_STAGE.load(Ordering::Acquire) {
+        1 => "rollback_cleanup",
+        2 => "adapter_open",
+        3 => "journal_recover",
+        4 => "egress_setup",
+        5 => "awg_connect",
+        6 => "policy_prepare",
+        7 => "core_init",
+        8 => "core_start",
+        9 => "candidate_switch",
+        10 => "bridge_start",
+        11 => "app_guard_install",
+        12 => "journal_apply",
+        13 => "connected",
+        14 => "disconnect",
+        _ => "idle",
+    }
+}
+
+const MAX_SERVICE_LOG_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn redact_log_text(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "proxies:",
+        "proxy-groups:",
+        "nameserver",
+        "privatekey",
+        "[interface]",
+        "[peer]",
+        "\"inbounds\"",
+        "\"outbounds\"",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return "[redacted config]".to_owned();
+    }
+    let mut out = String::with_capacity(raw.len().min(320));
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let lower_tok = token.to_ascii_lowercase();
+        if lower_tok.contains("://") {
+            out.push_str("[REDACTED_URL]");
+        } else if lower_tok.contains("token=")
+            || lower_tok.contains("uuid=")
+            || lower_tok.contains("password=")
+            || lower_tok.contains("secret=")
+            || lower_tok.contains("key=")
+        {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(token);
+        }
+        if out.len() >= 512 {
+            out.push_str("...");
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn write_service_log(stage: &str, detail: &str) {
+    let Some(program_data) = std::env::var_os("ProgramData") else {
+        return;
+    };
+    let dir = PathBuf::from(program_data).join("Yokaze");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("service.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|meta| meta.len() >= MAX_SERVICE_LOG_BYTES)
+        .unwrap_or(false);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let msg = redact_log_text(detail);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "ts={ts} pid={pid} stage={stage} {msg}");
+    }
+}
+
+#[inline(never)]
+fn log_connect_error(stage: &str, event: &str, code: Option<&'static str>, err: &io::Error) {
+    let kind = err.kind();
+    let os = err.raw_os_error();
+    match code {
+        Some(code) => write_service_log(
+            stage,
+            &format!("{event} code={code} kind={kind:?} os={os:?} err={err}"),
+        ),
+        None => write_service_log(stage, &format!("{event} kind={kind:?} os={os:?} err={err}")),
+    }
+}
+
+struct ConnectStageGuard {
+    reset_to: ConnectStage,
+    armed: bool,
+}
+
+impl ConnectStageGuard {
+    fn new(reset_to: ConnectStage) -> Self {
+        Self {
+            reset_to,
+            armed: true,
+        }
+    }
+
+    fn finish(mut self, stage: ConnectStage) {
+        set_connect_stage(stage);
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectStageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            set_connect_stage(self.reset_to);
+        }
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -58,6 +222,12 @@ pub struct NetworkConfig {
     pub backend: Backend,
     pub core_profile: Option<PathBuf>,
     pub awg_profile: Option<PathBuf>,
+    #[serde(default)]
+    pub tun_backend: Option<Backend>,
+    #[serde(default)]
+    pub tun_core_profile: Option<PathBuf>,
+    #[serde(default)]
+    pub proxy_core_profile: Option<PathBuf>,
     pub settings: Option<PathBuf>,
     pub control: Option<PathBuf>,
     pub selector: Option<String>,
@@ -97,27 +267,40 @@ pub struct WintunPreflight {
 pub struct NetworkLifecycle {
     config: NetworkConfig,
     profile: Option<CoreConfig>,
+    proxy_profile: Option<CoreConfig>,
+    tun_profile: Option<CoreConfig>,
+    tun_backend: Option<Backend>,
     awg: Option<Arc<awg::Traffic>>,
     adapter: Option<PersistentAdapter>,
     physical: Option<Arc<uplink::PhysicalEgress>>,
+    dialer: Option<Arc<xray_transport::TransportDialer>>,
     active: Option<Core>,
     bridge: Option<PacketBridge>,
     routes: Option<journal::RouteLease>,
     guard: Option<filters::AppGuard>,
+    full_tun_guard: Option<filters::FullTunLeakGuard>,
     #[cfg(feature = "experimental-persistent-guard")]
     persistent_guard: Option<filters::persistent::PersistentGuard>,
     live: Option<Arc<crate::policy::LivePolicy>>,
+    tun_policy: Option<Arc<tun_policy::TunPolicy>>,
+    kernel_offload: Option<Arc<offload::KernelOffloadManager>>,
+    flow_meta: Arc<tun_policy::FlowMetaStore>,
     maintenance: JoinSet<()>,
+    probes: JoinSet<()>,
     selected: Option<String>,
     selected_profile: String,
     session: u64,
     connected_since: Option<std::time::Instant>,
     gaming: Arc<std::sync::atomic::AtomicBool>,
+    route_mode: Arc<std::sync::atomic::AtomicU8>,
+    domain_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::DomainRule>>>,
+    app_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::AppRule>>>,
     auto_connect: bool,
-    refresh: JoinSet<bool>,
+    refresh: JoinSet<Option<bool>>,
     refresh_state: &'static str,
     refresh_pending: bool,
     last_refresh: Option<u64>,
+    last_error: Option<&'static str>,
     events: std::collections::VecDeque<vpn_ipc::DiagnosticEvent>,
     rollback_pending: bool,
     pub counts: TransitionCounts,
@@ -128,34 +311,12 @@ impl NetworkLifecycle {
         Self::new(read_json(path, 64 * 1024)?)
     }
 
-    pub fn new(config: NetworkConfig) -> io::Result<Self> {
-        let profile = if let Some(path) = &config.core_profile {
+    pub fn new(mut config: NetworkConfig) -> io::Result<Self> {
+        let mut profile = if let Some(path) = &config.core_profile {
             if config.awg_profile.is_some() {
                 return Err(io::Error::other("choose core_profile or awg_profile"));
             }
-            let json = read_text(path, 1024 * 1024)?;
-            let parsed = xray_config::parse_xray_json(&json)
-                .map_err(|_| io::Error::other("invalid Xray Rust core profile"))?;
-            if !parsed.diagnostics.is_empty() || parsed.config.inbounds.len() != 1 {
-                return Err(io::Error::other(
-                    "expected exactly one supported core inbound without warnings",
-                ));
-            }
-            let inbound = &parsed.config.inbounds[0];
-            match (&config.backend, &inbound.protocol) {
-                (Backend::Wintun { .. }, InboundProtocol::Tun) => {}
-                (Backend::SystemProxy, InboundProtocol::Http(_))
-                    if inbound
-                        .listen
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()) => {}
-                _ => {
-                    return Err(io::Error::other(
-                        "core inbound does not match the backend or is not local",
-                    ));
-                }
-            }
-            Some(parsed.config)
+            Some(parse_core_profile(path, &config.backend)?)
         } else {
             if config.awg_profile.is_none()
                 || config.remnawave.is_some()
@@ -206,52 +367,90 @@ impl NetworkLifecycle {
         {
             return Err(io::Error::other("invalid Remnawave profile catalog"));
         }
-        if let Backend::Wintun {
-            routes,
-            uplink_index,
-            uplink_candidates,
-            guard_apps,
-            persistent_guard_lab,
-            ..
-        } = &config.backend
-        {
-            if *persistent_guard_lab
-                && (!cfg!(feature = "experimental-persistent-guard")
-                    || guard_apps.is_empty()
-                    || routes.is_none())
-            {
-                return Err(io::Error::other(
-                    "persistent guard requires guard support, routes and explicit apps",
-                ));
-            }
-            if let Some(routes) = routes {
-                routes.validate()?;
-                if routes.full_ipv4 && config.awg_profile.is_none() {
-                    return Err(io::Error::other(
-                        "IPv4-only default routing requires standalone AWG",
-                    ));
+        validate_wintun_backend(&config.backend, config.awg_profile.as_ref())?;
+
+        let mut proxy_profile = None;
+        let mut tun_profile = None;
+        let mut tun_backend = None;
+        if config.awg_profile.is_none() {
+            match &config.backend {
+                Backend::SystemProxy => {
+                    proxy_profile = profile.clone();
                 }
-                if uplink_index.is_none() {
-                    return Err(io::Error::other(
-                        "routing traffic into Wintun requires an explicit physical uplink",
-                    ));
+                Backend::Wintun { .. } => {
+                    tun_profile = profile.clone();
+                    tun_backend = Some(config.backend.clone());
                 }
-            }
-            if uplink_candidates.len() > 8
-                || uplink_candidates.contains(&0)
-                || *uplink_index == Some(0)
-                || (uplink_index.is_none() && !uplink_candidates.is_empty())
-            {
-                return Err(io::Error::other("invalid Wintun uplink configuration"));
             }
         }
+        if let Some(path) = &config.proxy_core_profile {
+            if config.awg_profile.is_some() {
+                return Err(io::Error::other(
+                    "AWG cannot be combined with proxy_core_profile",
+                ));
+            }
+            proxy_profile = Some(parse_core_profile(path, &Backend::SystemProxy)?);
+        }
+        match (&config.tun_backend, &config.tun_core_profile) {
+            (Some(backend), Some(path)) => {
+                if config.awg_profile.is_some() {
+                    return Err(io::Error::other("AWG cannot be combined with tun_backend"));
+                }
+                if !matches!(backend, Backend::Wintun { .. }) {
+                    return Err(io::Error::other("tun_backend must be Wintun"));
+                }
+                validate_wintun_backend(backend, None)?;
+                if config.remnawave.is_some()
+                    && !matches!(
+                        backend,
+                        Backend::Wintun {
+                            uplink_index: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    return Err(io::Error::other(
+                        "the Remnawave TUN profile requires a Wintun uplink",
+                    ));
+                }
+                tun_profile = Some(parse_core_profile(path, backend)?);
+                tun_backend = Some(backend.clone());
+            }
+            (None, None) => {}
+            _ => {
+                return Err(io::Error::other(
+                    "tun_backend and tun_core_profile must be configured together",
+                ));
+            }
+        }
+
         let settings: control::Settings = match config.settings.as_ref() {
             Some(path) if !path.is_absolute() => {
                 return Err(io::Error::other("settings must be an absolute path"));
             }
-            Some(path) if path.try_exists()? => read_json(path, 4096)?,
+            Some(path) if path.try_exists()? => read_json(path, 64 * 1024)?,
             _ => Default::default(),
         };
+        if config.awg_profile.is_none()
+            && let Some(requested) = settings.mode
+        {
+            match requested {
+                vpn_ipc::BackendMode::SystemProxy => {
+                    if let Some(staged) = proxy_profile.clone() {
+                        config.backend = Backend::SystemProxy;
+                        profile = Some(staged);
+                    }
+                }
+                vpn_ipc::BackendMode::FullTun => {
+                    if let (Some(backend), Some(staged)) =
+                        (tun_backend.clone(), tun_profile.clone())
+                    {
+                        config.backend = backend;
+                        profile = Some(staged);
+                    }
+                }
+            }
+        }
         let selected_profile = settings.profile.unwrap_or_else(|| "default".into());
         if selected_profile != "default"
             && !config
@@ -281,29 +480,66 @@ impl NetworkLifecycle {
                 "invalid Remnawave refresh or application policy",
             ));
         }
+        let initial_domain_rules = if !settings.domain_rules.is_empty() {
+            settings.domain_rules
+        } else {
+            config
+                .remnawave
+                .as_ref()
+                .map(|p| p.domain_rules.clone())
+                .unwrap_or_default()
+        };
+        if !valid_domain_rules(&initial_domain_rules) {
+            return Err(io::Error::other("invalid Remnawave domain rules"));
+        }
+        let initial_app_rules = if !settings.app_rules.is_empty() {
+            settings.app_rules
+        } else {
+            config
+                .remnawave
+                .as_ref()
+                .map(|p| p.app_rules.clone())
+                .unwrap_or_default()
+        };
+        if !valid_app_rules(&initial_app_rules) {
+            return Err(io::Error::other("invalid Remnawave app rules"));
+        }
         Ok(Self {
             refresh_state: if source.is_some() { "idle" } else { "disabled" },
             refresh_pending: false,
             last_refresh: None,
+            last_error: None,
             events: Default::default(),
             refresh: JoinSet::new(),
             auto_connect: settings.auto_connect,
             gaming: Arc::new(settings.gaming.into()),
+            route_mode: Arc::new(route_mode_to_u8(settings.route_mode).into()),
+            domain_rules: Arc::new(std::sync::RwLock::new(initial_domain_rules)),
+            app_rules: Arc::new(std::sync::RwLock::new(initial_app_rules)),
             session: 0,
             connected_since: None,
             config,
             profile,
+            proxy_profile,
+            tun_profile,
+            tun_backend,
             awg: None,
             adapter: None,
             physical: None,
+            dialer: None,
             active: None,
             bridge: None,
             routes: None,
             guard: None,
+            full_tun_guard: None,
             #[cfg(feature = "experimental-persistent-guard")]
             persistent_guard: None,
             live: None,
+            tun_policy: None,
+            kernel_offload: None,
+            flow_meta: Arc::default(),
             maintenance: JoinSet::new(),
+            probes: JoinSet::new(),
             selected: None,
             selected_profile,
             rollback_pending: false,
@@ -325,7 +561,8 @@ impl NetworkLifecycle {
             ));
         };
         verify_wintun(dll)?;
-        let existing_luid = wintun::existing_luid()?.unwrap_or_default();
+        let existing_luid = wintun::existing_luid(routes.as_ref().map(|r| r.journal.as_path()))?
+            .unwrap_or_default();
         let approved_uplink_up = if let Some(index) = uplink_index {
             uplink::PhysicalEgress::new(*index, uplink_candidates, existing_luid)?
                 .current_index()
@@ -345,6 +582,25 @@ impl NetworkLifecycle {
 
     pub fn uses_wintun(&self) -> bool {
         matches!(&self.config.backend, Backend::Wintun { .. })
+    }
+
+    pub fn can_switch_mode(&self) -> bool {
+        self.config.awg_profile.is_none()
+            && self.proxy_profile.is_some()
+            && self.tun_profile.is_some()
+            && self.tun_backend.is_some()
+    }
+
+    pub fn route_mode(&self) -> vpn_ipc::RouteMode {
+        route_mode_from_u8(self.route_mode.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub fn backend_mode(&self) -> vpn_ipc::BackendMode {
+        if self.uses_wintun() {
+            vpn_ipc::BackendMode::FullTun
+        } else {
+            vpn_ipc::BackendMode::SystemProxy
+        }
     }
 
     pub fn adapter_luid(&self) -> Option<u64> {
@@ -372,6 +628,7 @@ impl NetworkLifecycle {
             source,
         )
         .await
+        .map(|outcome| outcome.preview)
     }
 
     fn connected(&self) -> bool {
@@ -379,62 +636,309 @@ impl NetworkLifecycle {
     }
 
     pub async fn connect(&mut self, candidate: Option<&str>) -> io::Result<()> {
+        let reset_to = if self.connected() {
+            ConnectStage::Connected
+        } else {
+            ConnectStage::Idle
+        };
+        let stage_guard = ConnectStageGuard::new(reset_to);
         // Keep this large future out of the service event loop and IPC command frames.
-        Box::pin(self.connect_inner(candidate)).await
+        let result = Box::pin(self.connect_inner(candidate)).await;
+        match &result {
+            Ok(()) => {
+                self.last_error = None;
+                stage_guard.finish(ConnectStage::Connected);
+            }
+            Err(err) => {
+                let stage = current_connect_stage();
+                let code = classify_connect_error(err);
+                log_connect_error(stage, "connect_failed", Some(code), err);
+                self.last_error = Some(code);
+            }
+        }
+        result
     }
 
-    async fn connect_inner(&mut self, candidate: Option<&str>) -> io::Result<()> {
-        if self.rollback_pending {
-            self.disconnect().await?;
+    #[inline(never)]
+    fn fake_ip_cache_target(&self) -> Option<(PathBuf, Option<bool>)> {
+        let policy = self.config.remnawave.as_ref()?;
+        let profile = if self.selected_profile == "default" {
+            &policy.profile
+        } else {
+            policy.profiles.get(&self.selected_profile)?
+        };
+        if !profile.is_absolute() {
+            return None;
         }
-        if self.connected() {
-            return Ok(());
+        let scope = vpn_subscription::secrets::read(profile, 1024 * 1024)
+            .ok()
+            .and_then(|(_, scope)| scope);
+        let suffix = if self.selected_profile == "default" {
+            "fake-ip.cache".to_owned()
+        } else {
+            format!("fake-ip-{}.cache", self.selected_profile)
+        };
+        Some((profile.with_file_name(suffix), scope))
+    }
+
+    #[inline(never)]
+    fn restore_fake_ip_cache(&self, core: &Core) {
+        let Some((path, _)) = self.fake_ip_cache_target() else {
+            return;
+        };
+        let Ok((bytes, _)) = vpn_subscription::secrets::read(&path, 512 * 1024) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<(String, std::net::IpAddr)>>(&bytes) else {
+            return;
+        };
+        if !entries.is_empty() {
+            core.import_fake_ip_cache(&entries);
         }
-        let protection: Option<Arc<dyn SocketProtector>> = if let Backend::Wintun {
+    }
+
+    #[inline(never)]
+    fn persist_fake_ip_cache(&self, core: &Core) {
+        let Some((path, scope)) = self.fake_ip_cache_target() else {
+            return;
+        };
+        let mut entries = core.export_fake_ip_cache();
+        if entries.is_empty() {
+            return;
+        }
+        entries.truncate(4096);
+        let Ok(raw) = serde_json::to_vec(&entries) else {
+            return;
+        };
+        let payload = match scope {
+            Some(machine) => match vpn_subscription::secrets::protect(&raw, machine) {
+                Ok(encrypted) => encrypted,
+                Err(_) => return,
+            },
+            // Never store domain history unencrypted when profile protection scope is absent
+            // unless running in an explicit local/test directory with a plaintext profile.
+            None => raw,
+        };
+        let _ = crate::providers::write_atomic(&path, &payload);
+    }
+
+    #[inline(never)]
+    fn prepare_wintun_egress(&mut self) -> io::Result<Option<Arc<dyn SocketProtector>>> {
+        let Backend::Wintun {
             dll,
             routes,
             uplink_index,
             uplink_candidates,
             ..
         } = &self.config.backend
-        {
-            if self.adapter.is_none() {
-                self.adapter = Some(PersistentAdapter::open_or_create(
+        else {
+            return Ok(None);
+        };
+        set_connect_stage(ConnectStage::AdapterOpen);
+        let luid = match &self.adapter {
+            Some(adapter) => adapter.luid(),
+            None => {
+                let adapter = PersistentAdapter::open_or_create(
                     dll,
                     routes.as_ref().map(|config| config.journal.as_path()),
-                )?);
+                )?;
+                let luid = adapter.luid();
+                self.adapter = Some(adapter);
+                luid
             }
-            let luid = self.adapter.as_ref().unwrap().luid();
-            if let Some(config) = routes {
-                journal::recover(config, Some(luid))?;
-            }
-            if let Some(index) = uplink_index {
-                if self.physical.is_none() {
-                    self.physical = Some(Arc::new(uplink::PhysicalEgress::new(
-                        *index,
-                        uplink_candidates,
-                        luid,
-                    )?));
-                }
-                if self
-                    .physical
-                    .as_ref()
-                    .and_then(|uplink| uplink.current_index())
-                    .is_none()
-                {
-                    return Err(io::Error::other("no approved uplink is available"));
-                }
-                self.physical
-                    .clone()
-                    .map(|uplink| uplink as Arc<dyn SocketProtector>)
-            } else {
-                None
-            }
-        } else {
-            None
         };
+        if let Some(config) = routes {
+            set_connect_stage(ConnectStage::JournalRecover);
+            journal::recover(config, Some(luid))?;
+        }
+        let Some(index) = uplink_index else {
+            return Ok(None);
+        };
+        set_connect_stage(ConnectStage::EgressSetup);
+        if self.physical.is_none() {
+            self.physical = Some(Arc::new(uplink::PhysicalEgress::new(
+                *index,
+                uplink_candidates,
+                luid,
+            )?));
+        }
+        if self
+            .physical
+            .as_ref()
+            .and_then(|uplink| uplink.current_index())
+            .is_none()
+        {
+            return Err(io::Error::other("no approved uplink is available"));
+        }
+        Ok(self
+            .physical
+            .clone()
+            .map(|uplink| uplink as Arc<dyn SocketProtector>))
+    }
+
+    fn wants_physical_wan_block(&self) -> bool {
+        self.kernel_offload.is_none() || self.route_mode() == vpn_ipc::RouteMode::Global
+    }
+
+    fn refresh_full_tun_guard(&mut self) -> io::Result<()> {
+        let is_full_routing = matches!(
+            &self.config.backend,
+            Backend::Wintun {
+                routes: Some(config),
+                ..
+            } if config.full_tun || config.full_ipv4
+        );
+        if !is_full_routing {
+            self.full_tun_guard = None;
+            return Ok(());
+        }
+        let Some(luid) = self.adapter_luid() else {
+            return Ok(());
+        };
+        let block_wan = self.wants_physical_wan_block();
+        if self
+            .full_tun_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_physical_wan() == block_wan)
+        {
+            return Ok(());
+        }
+        // Release the prior dynamic BFE session before opening a replacement so the
+        // sublayer GUID never collides.
+        self.full_tun_guard = None;
+        self.full_tun_guard = Some(filters::FullTunLeakGuard::install(luid, block_wan)?);
+        write_service_log(
+            "attach_wintun",
+            &format!("full_tun_guard_ok luid={luid} block_wan={block_wan}"),
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn subnet_broadcasts(&self) -> Vec<std::net::Ipv4Addr> {
+        match &self.config.backend {
+            Backend::Wintun {
+                routes: Some(config),
+                ..
+            } => config
+                .addresses
+                .iter()
+                .filter_map(|s| s.parse::<ipnet::Ipv4Net>().ok())
+                .filter(|net| net.prefix_len() <= 30)
+                .map(|net| net.broadcast())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn attach_wintun(
+        &mut self,
+        endpoint: wintun::Endpoint,
+        awg_mtu: Option<u16>,
+    ) -> io::Result<()> {
+        if !self.uses_wintun() {
+            return Ok(());
+        }
+        let Some(adapter) = &self.adapter else {
+            return Ok(());
+        };
+        set_connect_stage(ConnectStage::BridgeStart);
+        let luid = adapter.luid();
+        let tun_mtu = match &endpoint {
+            wintun::Endpoint::Core(ep) => u16::try_from(ep.mtu()).ok(),
+            wintun::Endpoint::Awg(_) => awg_mtu,
+        };
+        let subnet_broadcasts = self.subnet_broadcasts();
+        self.bridge = Some(PacketBridge::start(adapter, endpoint, subnet_broadcasts)?);
+        write_service_log("attach_wintun", &format!("bridge_started luid={luid}"));
+        let mut install_full_guard = false;
+        if let Backend::Wintun {
+            routes,
+            guard_apps,
+            persistent_guard_lab,
+            ..
+        } = &self.config.backend
+        {
+            if !persistent_guard_lab {
+                set_connect_stage(ConnectStage::AppGuardInstall);
+                self.guard = filters::AppGuard::install(luid, guard_apps)?;
+                write_service_log(
+                    "attach_wintun",
+                    &format!(
+                        "app_guard_ok apps={} active={}",
+                        guard_apps.len(),
+                        self.guard.is_some()
+                    ),
+                );
+            }
+            #[cfg(feature = "experimental-persistent-guard")]
+            if *persistent_guard_lab {
+                set_connect_stage(ConnectStage::AppGuardInstall);
+                let guard =
+                    self.persistent_guard
+                        .insert(filters::persistent::PersistentGuard::install(
+                            luid, guard_apps,
+                        )?);
+                if !guard.ready() {
+                    return Err(io::Error::other(
+                        "persistent guard temporary permit could not be installed",
+                    ));
+                }
+                write_service_log(
+                    "attach_wintun",
+                    &format!("persistent_guard_ok apps={}", guard_apps.len()),
+                );
+            }
+            install_full_guard = routes
+                .as_ref()
+                .is_some_and(|config| config.full_tun || config.full_ipv4);
+        }
+        if install_full_guard {
+            set_connect_stage(ConnectStage::AppGuardInstall);
+            self.refresh_full_tun_guard()?;
+        }
+        if let Backend::Wintun {
+            routes: Some(config),
+            ..
+        } = &self.config.backend
+        {
+            set_connect_stage(ConnectStage::JournalApply);
+            write_service_log(
+                "attach_wintun",
+                &format!(
+                    "journal_begin luid={luid} full_tun={} full_ipv4={} addrs={} dns={}",
+                    config.full_tun,
+                    config.full_ipv4,
+                    config.addresses.len(),
+                    config.dns_ipv4.len()
+                ),
+            );
+            let lease = self.routes.insert(journal::RouteLease::new(config, luid)?);
+            if let Some(mtu) = tun_mtu {
+                lease.install_mtu(config, mtu)?;
+                write_service_log("attach_wintun", &format!("mtu_installed mtu={mtu}"));
+            }
+            lease.install(config)?;
+            write_service_log("attach_wintun", &format!("journal_installed luid={luid}"));
+            flush_windows_dns_cache();
+        }
+        Ok(())
+    }
+
+    async fn connect_inner(&mut self, candidate: Option<&str>) -> io::Result<()> {
+        if self.rollback_pending {
+            set_connect_stage(ConnectStage::RollbackCleanup);
+            self.disconnect().await?;
+        }
+        if self.connected() {
+            return Ok(());
+        }
+        self.flow_meta.clear();
+        let protection = self.prepare_wintun_egress()?;
         let mut awg_mtu = None;
-        let (live, providers, endpoint) = if let Some(path) = &self.config.awg_profile {
+        let (live, providers, active_policy, endpoint) = if let Some(path) =
+            &self.config.awg_profile
+        {
             if candidate.is_some() {
                 return Err(io::Error::other("standalone AWG has no selector"));
             }
@@ -443,24 +947,28 @@ impl NetworkLifecycle {
                 ..
             } = &self.config.backend
             else {
-                unreachable!()
+                return Err(io::Error::other("standalone AWG requires Wintun routes"));
             };
+            let protector = protection
+                .as_deref()
+                .ok_or_else(|| io::Error::other("standalone AWG requires a physical uplink"))?;
+            set_connect_stage(ConnectStage::AwgConnect);
             let peer = tokio::time::timeout(
                 Duration::from_secs(12),
-                awg::Peer::connect(
-                    vpn_subscription::awg::load(path)?,
-                    routes,
-                    protection.as_deref().unwrap(),
-                ),
+                awg::Peer::connect(vpn_subscription::awg::load(path)?, routes, protector),
             )
             .await
             .map_err(|_| io::Error::other("AWG handshake deadline"))??;
             awg_mtu = Some(peer.mtu);
             self.awg = Some(peer.traffic.clone());
-            (None, None, wintun::Endpoint::Awg(Box::new(peer)))
+            (None, None, None, wintun::Endpoint::Awg(Box::new(peer)))
         } else {
-            let mut profile = self.profile.clone().unwrap();
+            let mut profile = self
+                .profile
+                .clone()
+                .ok_or_else(|| io::Error::other("no core profile configured"))?;
             let (live, providers) = if let Some(policy) = &self.config.remnawave {
+                set_connect_stage(ConnectStage::PolicyPrepare);
                 let (live, providers) = tun_policy::prepare(
                     policy,
                     &self.selected_profile,
@@ -472,94 +980,134 @@ impl NetworkLifecycle {
             } else {
                 (None, None)
             };
-            let mut core = if protection.is_some()
-                || live.as_ref().is_some_and(|p| !p.bootstrap.is_empty())
-            {
-                let dialer =
-                    xray_transport::TransportDialer::system_with_socket_protector(protection)
-                        .map_err(core_error)?;
-                let bootstrap = live
-                    .as_ref()
-                    .map(|p| p.bootstrap.as_slice())
-                    .unwrap_or_default();
-                let full_tun = matches!(&self.config.backend,Backend::Wintun{routes:Some(lease),..} if lease.full_tun);
-                if !bootstrap.is_empty() || full_tun {
-                    Core::with_bootstrap_servers(profile, Arc::new(dialer), bootstrap)
+            set_connect_stage(ConnectStage::CoreInit);
+            let mut core =
+                if protection.is_some() || live.as_ref().is_some_and(|p| !p.bootstrap.is_empty()) {
+                    let dialer = Arc::new(
+                        xray_transport::TransportDialer::system_with_socket_protector(protection)
+                            .map_err(core_error)?,
+                    );
+                    self.dialer = Some(dialer.clone());
+                    let bootstrap = live
+                        .as_ref()
+                        .map(|p| p.bootstrap.as_slice())
+                        .unwrap_or_default();
+                    let full_tun = matches!(
+                        &self.config.backend,
+                        Backend::Wintun {
+                            routes: Some(lease),
+                            ..
+                        } if lease.full_tun
+                    );
+                    let tun_options = if matches!(&self.config.backend, Backend::Wintun { .. }) {
+                        xray_core_rs::TunRuntimeOptions {
+                            profile: xray_core_rs::TunRuntimeProfile::Throughput,
+                            mtu: xray_core_rs::TunMtu::new(9000)
+                                .expect("9000 is within TunMtu::MIN..=MAX"),
+                            ..Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    };
+                    if !bootstrap.is_empty() || full_tun {
+                        Core::with_bootstrap_servers_and_tun_options(
+                            profile,
+                            dialer,
+                            bootstrap,
+                            tun_options,
+                        )
+                    } else {
+                        Core::with_transport_dialer_and_tun_options(profile, dialer, tun_options)
+                    }
+                    .map_err(core_error)?
                 } else {
-                    Core::with_transport_dialer_and_tun_options(
-                        profile,
-                        Arc::new(dialer),
-                        Default::default(),
-                    )
-                }
-                .map_err(core_error)?
-            } else {
-                Core::new(profile).map_err(core_error)?
+                    self.dialer = None;
+                    Core::new(profile).map_err(core_error)?
+                };
+            let (full_tun_active, guard_apps_active) = match &self.config.backend {
+                Backend::Wintun {
+                    routes: Some(lease),
+                    guard_apps,
+                    ..
+                } => (lease.full_tun, !guard_apps.is_empty()),
+                Backend::Wintun { guard_apps, .. } => (false, !guard_apps.is_empty()),
+                _ => (false, false),
             };
-            if let Some(live) = &live {
-                core.set_tun_router(Arc::new(
+            let offload_mgr = if full_tun_active && !guard_apps_active {
+                self.physical.as_ref().map(|phys| {
+                    let (v4_gw, v6_gw) = phys.active_gateways();
+                    let excluded = live
+                        .as_ref()
+                        .map(|p| p.server_ips.clone())
+                        .unwrap_or_default();
+                    let mut excluded_cidrs = Vec::new();
+                    if let Some(live) = &live {
+                        if let Some(v4_pool) = live.fake_ip_ipv4_pool {
+                            excluded_cidrs.push(ipnet::IpNet::V4(v4_pool));
+                        }
+                        if let Some((v6_net, prefix)) = live.fake_ip_ipv6_pool
+                            && let Ok(net) = ipnet::Ipv6Net::new(v6_net, prefix)
+                        {
+                            excluded_cidrs.push(ipnet::IpNet::V6(net));
+                        }
+                    }
+                    Arc::new(
+                        offload::KernelOffloadManager::new(v4_gw, v6_gw, excluded)
+                            .with_excluded_cidrs(excluded_cidrs),
+                    )
+                })
+            } else {
+                None
+            };
+            self.kernel_offload = offload_mgr.clone();
+            let mut active_policy = None;
+            if let (Some(live), Some(policy)) = (&live, &self.config.remnawave) {
+                let tun_policy = Arc::new(
                     tun_policy::TunPolicy::new(live.clone())
-                        .applications(self.config.remnawave.as_ref().unwrap(), self.gaming.clone()),
-                ))
-                .map_err(core_error)?;
+                        .applications(policy, self.gaming.clone())
+                        .domain_rules(self.domain_rules.clone())
+                        .app_rules(self.app_rules.clone())
+                        .route_mode(self.route_mode.clone())
+                        .flow_meta(self.flow_meta.clone())
+                        .kernel_offload(offload_mgr)
+                        .guard_apps_active(guard_apps_active),
+                );
+                core.set_tun_router(tun_policy.clone())
+                    .map_err(core_error)?;
+                for (name, awg) in live.awg_outbounds() {
+                    core.register_external_outbound(tun_policy::node_tag(name), awg.clone())
+                        .map_err(core_error)?;
+                }
+                active_policy = Some(tun_policy);
             }
+            self.restore_fake_ip_cache(&core);
+            set_connect_stage(ConnectStage::CoreStart);
             Box::pin(core.start()).await.map_err(core_error)?;
-
-            if let Some(candidate) = candidate
-                && let Err(error) =
-                    Self::check_and_switch(&self.config, &core, live.as_deref(), candidate).await
+            if let Some(live) = &live
+                && live.has_unresolved_automatic_group()
             {
-                let _ = core.stop().await;
-                return Err(error);
+                live.clone().prime_automatic_groups().await;
+            }
+
+            if let Some(candidate) = candidate {
+                set_connect_stage(ConnectStage::CandidateSwitch);
+                if let Err(error) =
+                    Self::check_and_switch(&self.config, &core, live.as_deref(), candidate).await
+                {
+                    let _ = core.stop().await;
+                    return Err(error);
+                }
             }
 
             let endpoint = wintun::Endpoint::Core(core.tun_handle());
             self.active = Some(core);
-            (live, providers, endpoint)
+            (live, providers, active_policy, endpoint)
         };
-        let result = async {
-            if let Some(adapter) = &self.adapter {
-                self.bridge = Some(PacketBridge::start(adapter, endpoint)?);
-                if let Backend::Wintun {
-                    routes,
-                    guard_apps,
-                    persistent_guard_lab,
-                    ..
-                } = &self.config.backend
-                {
-                    if !persistent_guard_lab {
-                        self.guard = filters::AppGuard::install(adapter.luid(), guard_apps)?;
-                    }
-                    #[cfg(feature = "experimental-persistent-guard")]
-                    if *persistent_guard_lab {
-                        let guard = self.persistent_guard.insert(
-                            filters::persistent::PersistentGuard::install(
-                                adapter.luid(),
-                                guard_apps,
-                            )?,
-                        );
-                        if !guard.ready() {
-                            return Err(io::Error::other(
-                                "persistent guard temporary permit could not be installed",
-                            ));
-                        }
-                    }
-                    if let Some(config) = routes {
-                        let lease = self
-                            .routes
-                            .insert(journal::RouteLease::new(config, adapter.luid())?);
-                        if let Some(mtu) = awg_mtu {
-                            lease.install_mtu(config, mtu)?;
-                        }
-                        lease.install(config)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
+        if let Err(error) = self.attach_wintun(endpoint, awg_mtu) {
+            let stage = current_connect_stage();
+            log_connect_error(stage, "connect_rollback", None, &error);
             self.rollback_pending = true;
+            set_connect_stage(ConnectStage::RollbackCleanup);
             self.disconnect().await?;
             return Err(error);
         }
@@ -577,11 +1125,207 @@ impl NetworkLifecycle {
             });
         }
         self.live = live;
+        self.tun_policy = active_policy;
         self.selected = candidate.map(str::to_owned);
         self.session = rand::random();
         self.connected_since = Some(std::time::Instant::now());
         self.refresh_pending = false;
         self.counts.connects += 1;
+        Ok(())
+    }
+
+    /// Hot-reloads the Remnawave subscription core and routing policy in place
+    /// without tearing down the Wintun adapter, Windows routes, DNS, or WFP filters.
+    pub async fn reload_subscription(&mut self) -> io::Result<()> {
+        if self.rollback_pending {
+            return Err(io::Error::other(
+                "network configuration rollback is pending",
+            ));
+        }
+        if !self.connected() {
+            self.refresh_pending = false;
+            return Ok(());
+        }
+        if self.config.awg_profile.is_some() {
+            return Err(io::Error::other("standalone AWG has no subscription"));
+        }
+        let policy = self
+            .config
+            .remnawave
+            .clone()
+            .ok_or_else(|| io::Error::other("no Remnawave profile configured"))?;
+        let mut profile = self
+            .profile
+            .clone()
+            .ok_or_else(|| io::Error::other("no core profile configured"))?;
+
+        let protection: Option<Arc<dyn SocketProtector>> = self
+            .physical
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn SocketProtector>);
+
+        // 1. Prepare and validate the new policy + core BEFORE touching the live tunnel.
+        let (new_live, new_providers) = tun_policy::prepare(
+            &policy,
+            &self.selected_profile,
+            &mut profile,
+            protection.clone(),
+        )
+        .await?;
+
+        let (full_tun_active, guard_apps_active) = match &self.config.backend {
+            Backend::Wintun {
+                routes: Some(lease),
+                guard_apps,
+                ..
+            } => (lease.full_tun, !guard_apps.is_empty()),
+            Backend::Wintun { guard_apps, .. } => (false, !guard_apps.is_empty()),
+            _ => (false, false),
+        };
+        let (mut new_core, new_dialer) = if protection.is_some() || !new_live.bootstrap.is_empty() {
+            let dialer = Arc::new(
+                xray_transport::TransportDialer::system_with_socket_protector(protection)
+                    .map_err(core_error)?,
+            );
+            let tun_options = if self.uses_wintun() {
+                xray_core_rs::TunRuntimeOptions {
+                    profile: xray_core_rs::TunRuntimeProfile::Throughput,
+                    mtu: xray_core_rs::TunMtu::new(9000).expect("9000 is within TunMtu::MIN..=MAX"),
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            };
+            let core = if !new_live.bootstrap.is_empty() || full_tun_active {
+                Core::with_bootstrap_servers_and_tun_options(
+                    profile,
+                    dialer.clone(),
+                    &new_live.bootstrap,
+                    tun_options,
+                )
+            } else {
+                Core::with_transport_dialer_and_tun_options(profile, dialer.clone(), tun_options)
+            }
+            .map_err(core_error)?;
+            (core, Some(dialer))
+        } else {
+            (Core::new(profile).map_err(core_error)?, None)
+        };
+
+        let new_offload = if full_tun_active && !guard_apps_active {
+            self.physical.as_ref().map(|phys| {
+                let (v4_gw, v6_gw) = phys.active_gateways();
+                let mut excluded_cidrs = Vec::new();
+                if let Some(v4_pool) = new_live.fake_ip_ipv4_pool {
+                    excluded_cidrs.push(ipnet::IpNet::V4(v4_pool));
+                }
+                if let Some((v6_net, prefix)) = new_live.fake_ip_ipv6_pool
+                    && let Ok(net) = ipnet::Ipv6Net::new(v6_net, prefix)
+                {
+                    excluded_cidrs.push(ipnet::IpNet::V6(net));
+                }
+                Arc::new(
+                    offload::KernelOffloadManager::new(v4_gw, v6_gw, new_live.server_ips.clone())
+                        .with_excluded_cidrs(excluded_cidrs),
+                )
+            })
+        } else {
+            None
+        };
+
+        let new_tun_policy = Arc::new(
+            tun_policy::TunPolicy::new(new_live.clone())
+                .applications(&policy, self.gaming.clone())
+                .domain_rules(self.domain_rules.clone())
+                .app_rules(self.app_rules.clone())
+                .route_mode(self.route_mode.clone())
+                .flow_meta(self.flow_meta.clone())
+                .kernel_offload(new_offload.clone())
+                .guard_apps_active(guard_apps_active),
+        );
+        new_core
+            .set_tun_router(new_tun_policy.clone())
+            .map_err(core_error)?;
+        for (name, awg) in new_live.awg_outbounds() {
+            new_core
+                .register_external_outbound(tun_policy::node_tag(name), awg.clone())
+                .map_err(core_error)?;
+        }
+
+        // Preserve Fake-IP mappings across the hot swap so active browsers/apps keep resolving.
+        if let Some(old_core) = self.active.as_ref() {
+            self.persist_fake_ip_cache(old_core);
+        }
+        self.restore_fake_ip_cache(&new_core);
+
+        // 2. Swap cleanly over the live Wintun adapter (or SystemProxy port).
+        if self.uses_wintun() {
+            Box::pin(new_core.start()).await.map_err(core_error)?;
+            self.probes.shutdown().await;
+            self.maintenance.shutdown().await;
+
+            if let Some(old_bridge) = self.bridge.take() {
+                let _ = old_bridge.stop().await;
+            }
+            let endpoint = wintun::Endpoint::Core(new_core.tun_handle());
+            let subnet_broadcasts = self.subnet_broadcasts();
+            if let Some(adapter) = &self.adapter {
+                match PacketBridge::start(adapter, endpoint, subnet_broadcasts) {
+                    Ok(bridge) => self.bridge = Some(bridge),
+                    Err(err) => {
+                        let _ = new_core.stop().await;
+                        self.rollback_pending = true;
+                        let _ = self.disconnect().await;
+                        return Err(err);
+                    }
+                }
+            }
+            if let Some(mut old_core) = self.active.replace(new_core) {
+                let _ = old_core.stop().await;
+            }
+        } else {
+            self.probes.shutdown().await;
+            self.maintenance.shutdown().await;
+            if let Some(mut old_core) = self.active.take() {
+                let _ = old_core.stop().await;
+            }
+            if let Err(err) = Box::pin(new_core.start()).await.map_err(core_error) {
+                self.live = None;
+                self.tun_policy = None;
+                self.kernel_offload = None;
+                self.dialer = None;
+                self.connected_since = None;
+                return Err(err);
+            }
+            self.active = Some(new_core);
+        }
+
+        // 3. Activate new policy state while preserving adapter, routes, DNS, WFP, and uptime.
+        self.flow_meta.clear();
+        self.kernel_offload = new_offload;
+        self.dialer = new_dialer;
+        if new_live.has_unresolved_automatic_group() {
+            let live_prime = new_live.clone();
+            self.probes.spawn(async move {
+                live_prime.prime_automatic_groups().await;
+            });
+        }
+        let live_check = new_live.clone();
+        self.maintenance.spawn(async move {
+            let (_keep_open, stop) = watch::channel(false);
+            live_check.check_groups(stop).await;
+        });
+        if let Some(providers) = new_providers {
+            self.maintenance.spawn(async move {
+                let (_keep_open, stop) = watch::channel(false);
+                providers.run(stop).await;
+            });
+        }
+        self.live = Some(new_live);
+        self.tun_policy = Some(new_tun_policy);
+        self.refresh_pending = false;
+        self.session = rand::random();
+        write_service_log("reload_subscription", "hot_reloaded_in_place");
         Ok(())
     }
 
@@ -617,15 +1361,15 @@ impl NetworkLifecycle {
             .health_url
             .clone()
             .ok_or_else(|| io::Error::other("no outbound health URL configured"))?;
-        let tag = if let Some(live) = live {
-            tun_policy::node_tag(&live.resolve_member(selector, outbound)?)
-        } else {
-            outbound.into()
-        };
-        Self::probe(core, url, tag).await?;
         if let Some(live) = live {
+            if let crate::policy::ResolvedTarget::Node(node) =
+                live.resolve_member(selector, outbound)?
+            {
+                Self::probe(core, url, tun_policy::node_tag(&node)).await?;
+            }
             live.select(selector, outbound)?;
         } else {
+            Self::probe(core, url, outbound.into()).await?;
             core.set_outbound_selector_override(selector, outbound)
                 .map_err(core_error)?;
         }
@@ -648,25 +1392,39 @@ impl NetworkLifecycle {
     }
 
     pub async fn disconnect(&mut self) -> io::Result<()> {
+        let stage_guard = ConnectStageGuard::new(ConnectStage::Idle);
+        set_connect_stage(ConnectStage::Disconnect);
+        let mut first_error: Option<io::Error> = None;
         if let Some(routes) = &mut self.routes {
             if let Err(error) = routes.restore() {
                 self.rollback_pending = true;
-                return Err(error);
+                first_error = Some(error);
+            } else {
+                self.routes = None;
+                flush_windows_dns_cache();
             }
-            self.routes = None;
         }
-        self.guard = None;
-        #[cfg(feature = "experimental-persistent-guard")]
-        if let Some(guard) = &mut self.persistent_guard {
-            if let Err(error) = guard.remove() {
-                self.rollback_pending = true;
-                return Err(error);
+        if first_error.is_none() {
+            self.guard = None;
+            self.full_tun_guard = None;
+            #[cfg(feature = "experimental-persistent-guard")]
+            if let Some(guard) = &mut self.persistent_guard {
+                if let Err(error) = guard.remove() {
+                    self.rollback_pending = true;
+                    first_error = Some(error);
+                } else {
+                    self.persistent_guard = None;
+                }
             }
-            self.persistent_guard = None;
         }
         self.connected_since = None;
+        self.probes.shutdown().await;
         self.maintenance.shutdown().await;
         self.live = None;
+        self.tun_policy = None;
+        self.kernel_offload = None;
+        self.dialer = None;
+        self.flow_meta.clear();
         let bridge_result = if let Some(bridge) = self.bridge.take() {
             bridge.stop().await
         } else {
@@ -676,13 +1434,22 @@ impl NetworkLifecycle {
             self.counts.disconnects += 1;
         }
         if let Some(mut core) = self.active.take() {
-            core.stop().await.map_err(core_error)?;
-            if !self.rollback_pending {
+            self.persist_fake_ip_cache(&core);
+            if let Err(err) = core.stop().await.map_err(core_error) {
+                self.rollback_pending = true;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            } else if !self.rollback_pending {
                 self.counts.disconnects += 1;
             }
         }
-        self.rollback_pending = false;
         self.selected = None;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        self.rollback_pending = false;
+        stage_guard.finish(ConnectStage::Idle);
         bridge_result
     }
 
@@ -710,43 +1477,82 @@ impl NetworkLifecycle {
         {
             // Recover on service startup even when the last intent was to stay disconnected.
             let _lock = wintun::acquire_management_lock()?;
-            journal::recover(routes, wintun::existing_luid()?)?;
+            journal::recover(routes, wintun::existing_luid(Some(&routes.journal))?)?;
         }
         if manual && self.auto_connect {
             status(NetworkState::Connecting);
-            let success = self.connect(None).await.is_ok();
-            self.record(Operation::AutoConnect, success);
+            let result = self.connect(None).await;
+            if let Err(err) = &result {
+                self.last_error = Some(classify_connect_error(err));
+            }
+            self.record_with_reason(
+                Operation::AutoConnect,
+                result.is_ok(),
+                result.is_err().then_some(self.last_error).flatten(),
+            );
             status(self.network_state());
         }
-        let cadence = self
-            .config
-            .remnawave
-            .as_ref()
-            .and_then(|p| p.refresh_seconds);
+        let mut cadence = self.effective_refresh_seconds();
         let mut next_refresh = tokio::time::Instant::now();
         let mut applied = None;
         let mut failed = None;
+        let mut last_power_gen = crate::service_app::power_resume_generation();
         let mut ticks = tokio::time::interval(Duration::from_millis(250));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => break,
-                outcome=self.refresh.join_next(),if !self.refresh.is_empty()=>self.finish_refresh(matches!(outcome,Some(Ok(true)))),
+                outcome=self.refresh.join_next(),if !self.refresh.is_empty()=>{
+                    let result = match outcome {
+                        Some(Ok(inner)) => inner,
+                        _ => None,
+                    };
+                    self.finish_refresh(result);
+                    if result.is_some() {
+                        cadence = self.effective_refresh_seconds();
+                        if let Some(seconds) = cadence {
+                            next_refresh = tokio::time::Instant::now() + Duration::from_secs(seconds);
+                        }
+                    }
+                },
+                _ = self.probes.join_next(), if !self.probes.is_empty() => {}
                 request = receive_control(&mut controller) => {
                     match request {
                         Some(request) if !request.reply.is_closed() => {
-                            let operation=match &request.command{
-                                Control::Connect{..}=>Some(Operation::Connect),
-                                Control::Disconnect=>Some(Operation::Disconnect),
-                                Control::Select{..}|Control::SelectGroup{..}=>Some(Operation::Switch),
-                                Control::Preferences{..}=>Some(Operation::Preferences),
-                                Control::UseProfile{..}=>Some(Operation::UseProfile),
-                                Control::CloseConnection{..}=>Some(Operation::CloseConnection),
-                                _=>None,
+                            let operation = match &request.command {
+                                Control::Connect { .. } => Some(Operation::Connect),
+                                Control::Disconnect => Some(Operation::Disconnect),
+                                Control::Select { .. } | Control::SelectGroup { .. } => {
+                                    Some(Operation::Switch)
+                                }
+                                Control::Preferences { .. } => Some(Operation::Preferences),
+                                Control::UseProfile { .. } => Some(Operation::UseProfile),
+                                Control::CloseConnection { .. } => {
+                                    Some(Operation::CloseConnection)
+                                }
+                                Control::SetMode { .. } => Some(Operation::SetMode),
+                                Control::SetRouteMode { .. } => Some(Operation::SetRouteMode),
+                                Control::SetDomainRules { .. } => Some(Operation::SetDomainRules),
+                                Control::SetAppRules { .. } => Some(Operation::SetAppRules),
+                                Control::ProbeGroups => Some(Operation::Probe),
+                                Control::ApplySubscription => Some(Operation::Refresh),
+                                Control::Profiles
+                                | Control::Diagnostics
+                                | Control::Connections { .. }
+                                | Control::Groups { .. }
+                                | Control::RefreshSubscription
+                                | Control::ExplainRoute { .. } => None,
                             };
                             let answer = Box::pin(self.apply_control(request.command, &mut status)).await;
-                            if let Some(operation)=operation{self.record(operation,answer.is_ok());}
+                            if let Some(operation)=operation{
+                                let reason = match (&operation, &answer) {
+                                    (Operation::Connect, Err(err)) => self.last_error.or(Some(*err)),
+                                    (_, Err(err)) => Some(*err),
+                                    _ => None,
+                                };
+                                self.record_with_reason(operation,answer.is_ok(),reason);
+                            }
                             let _ = request.reply.send(answer);
                         }
                         Some(_) => {},
@@ -755,16 +1561,59 @@ impl NetworkLifecycle {
                 }
                 _ = ticks.tick() => {}
             }
+            let power_gen = crate::service_app::power_resume_generation();
+            let power_resumed = if power_gen != last_power_gen {
+                last_power_gen = power_gen;
+                true
+            } else {
+                false
+            };
+            let roamed_index = if power_resumed {
+                self.physical.as_ref().and_then(|p| p.invalidate())
+            } else {
+                self.physical.as_ref().and_then(|p| p.poll_roam())
+            };
+            if self.connected() && (power_resumed || roamed_index.is_some()) {
+                let reason = if power_resumed {
+                    "power_resume"
+                } else {
+                    "uplink_change"
+                };
+                let rebound = self.dialer.as_ref().map(|d| d.notify_network_change());
+                if let (Some(offload), Some(phys)) = (&self.kernel_offload, &self.physical) {
+                    let (v4_gw, v6_gw) = phys.active_gateways();
+                    offload.rebind_uplink(v4_gw, v6_gw);
+                }
+                write_service_log(
+                    "network_roam",
+                    &format!("reason={reason} uplink={roamed_index:?} rebound={rebound:?}"),
+                );
+                if let Some(live) = &self.live {
+                    let live = live.clone();
+                    self.probes.spawn(async move {
+                        live.prime_automatic_groups().await;
+                    });
+                }
+            }
             if let Some(bridge) = &self.bridge
                 && bridge.failed()
             {
+                let detail = bridge
+                    .failure_reason()
+                    .unwrap_or_else(|| "unknown task exit".to_owned());
+                write_service_log(
+                    "bridge_watch",
+                    &format!("Wintun packet bridge stopped: {detail}"),
+                );
                 status(NetworkState::Stopping);
                 // Revoke the temporary permit but keep the committed WFP blocks on
                 // unexpected failure. Only explicit disconnect or recovery disarms.
                 #[cfg(feature = "experimental-persistent-guard")]
                 drop(self.persistent_guard.take());
                 self.disconnect().await?;
-                return Err(io::Error::other("Wintun packet bridge stopped"));
+                return Err(io::Error::other(format!(
+                    "Wintun packet bridge stopped: {detail}"
+                )));
             }
             if let Some(seconds) = cadence
                 && tokio::time::Instant::now() >= next_refresh
@@ -846,6 +1695,12 @@ impl NetworkLifecycle {
         Ok(())
     }
 
+    fn effective_refresh_seconds(&self) -> Option<u64> {
+        let remnawave = self.config.remnawave.as_ref()?;
+        subscription_refresh::panel_refresh_seconds(&remnawave.profile)
+            .or(remnawave.refresh_seconds)
+    }
+
     fn protection_state(&self) -> ProtectionState {
         #[cfg(feature = "experimental-persistent-guard")]
         if self.persistent_guard.is_some() {
@@ -867,7 +1722,7 @@ impl NetworkLifecycle {
                 Err(_) => ProtectionState::Unknown,
             };
         }
-        if self.guard.is_some() {
+        if self.guard.is_some() || self.full_tun_guard.is_some() {
             ProtectionState::Dynamic
         } else {
             ProtectionState::Inactive
@@ -888,6 +1743,7 @@ impl NetworkLifecycle {
     ) -> Result<ControlStatus, &'static str> {
         let mut after = None;
         let mut offset = None;
+        let mut route_explanation = None;
         let answer = match command {
             Control::Connections { after: cursor } => {
                 after = Some(cursor);
@@ -901,28 +1757,47 @@ impl NetworkLifecycle {
             Control::Preferences {
                 gaming,
                 auto_connect,
-            } => self.save(self.selected_profile.clone(), gaming, auto_connect),
+            } => self.save(
+                self.selected_profile.clone(),
+                gaming,
+                auto_connect,
+                self.route_mode(),
+            ),
             Control::RefreshSubscription => self.start_refresh(),
+            Control::ApplySubscription => self
+                .reload_subscription()
+                .await
+                .map_err(|_| "subscription reload failed"),
             Control::SelectGroup { group, member } => {
                 let live = self
                     .live
                     .as_ref()
                     .filter(|_| !self.rollback_pending)
                     .ok_or("no live policy")?;
-                let node = live
+                let resolved = live
                     .resolve_member(&group, &member)
                     .map_err(|_| "ineligible group member")?;
-                let core = self.active.as_ref().ok_or("network unavailable")?;
-                let url = self
-                    .config
-                    .health_url
-                    .clone()
-                    .ok_or("group selection requires health_url")?;
-                Self::probe(core, url, tun_policy::node_tag(&node))
-                    .await
-                    .map_err(|_| "candidate probe failed")?;
+                if let crate::policy::ResolvedTarget::Node(node) = resolved {
+                    let core = self.active.as_ref().ok_or("network unavailable")?;
+                    if let Some(url) = self.config.health_url.clone() {
+                        Self::probe(core, url, tun_policy::node_tag(&node))
+                            .await
+                            .map_err(|_| "candidate probe failed")?;
+                    }
+                }
+                let affected_groups = live.dependent_groups(&group);
                 live.select(&group, &member)
                     .map_err(|_| "could not select member")?;
+                if let Some(offload) = &self.kernel_offload {
+                    offload.clear_all();
+                }
+                let closed = self.close_connections_for_groups(&affected_groups);
+                if closed > 0 {
+                    write_service_log(
+                        "select_group",
+                        &format!("migrated_active_flows closed={closed}"),
+                    );
+                }
                 if self.config.selector.as_ref() == Some(&group) {
                     self.selected = Some(member);
                 }
@@ -935,8 +1810,17 @@ impl NetworkLifecycle {
                 }
                 if !self.connected() || self.rollback_pending {
                     status(NetworkState::Connecting);
+                    let mode_tag = if self.uses_wintun() {
+                        "wintun"
+                    } else {
+                        "system_proxy"
+                    };
+                    write_service_log("connect_begin", &format!("mode={mode_tag}"));
                     self.connect(outbound.as_deref())
                         .await
+                        .map(|()| {
+                            write_service_log("connected", &format!("mode={mode_tag} ok"));
+                        })
                         .map_err(|_| "connection failed")
                 } else if let Some(outbound) = &outbound {
                     self.switch(outbound)
@@ -977,7 +1861,181 @@ impl NetworkLifecycle {
                     profile,
                     self.gaming.load(std::sync::atomic::Ordering::Acquire),
                     self.auto_connect,
+                    self.route_mode(),
                 )
+            }
+            Control::SetMode { mode } => {
+                if self.connected()
+                    || self.rollback_pending
+                    || self.bridge.is_some()
+                    || self.routes.is_some()
+                    || self.guard.is_some()
+                    || self.full_tun_guard.is_some()
+                {
+                    return Err("disconnect before changing mode");
+                }
+                if self.config.awg_profile.is_some() {
+                    return Err("AWG requires TUN");
+                }
+                let prev_backend = self.config.backend.clone();
+                let prev_profile = self.profile.clone();
+                match mode {
+                    vpn_ipc::BackendMode::SystemProxy => {
+                        let staged = self
+                            .proxy_profile
+                            .clone()
+                            .ok_or("mode unavailable in current service config")?;
+                        self.config.backend = Backend::SystemProxy;
+                        self.profile = Some(staged);
+                    }
+                    vpn_ipc::BackendMode::FullTun => {
+                        let (Some(backend), Some(staged)) =
+                            (self.tun_backend.clone(), self.tun_profile.clone())
+                        else {
+                            return Err("mode unavailable in current service config");
+                        };
+                        self.config.backend = backend;
+                        self.profile = Some(staged);
+                    }
+                }
+                if let Err(err) = self.save(
+                    self.selected_profile.clone(),
+                    self.gaming.load(std::sync::atomic::Ordering::Acquire),
+                    self.auto_connect,
+                    self.route_mode(),
+                ) {
+                    self.config.backend = prev_backend;
+                    self.profile = prev_profile;
+                    return Err(err);
+                }
+                if matches!(mode, vpn_ipc::BackendMode::SystemProxy) {
+                    self.adapter = None;
+                    self.physical = None;
+                }
+                self.last_error = None;
+                Ok(())
+            }
+            Control::SetRouteMode { mode } => {
+                self.route_mode
+                    .store(route_mode_to_u8(mode), std::sync::atomic::Ordering::Release);
+                if let Some(offload) = &self.kernel_offload {
+                    offload.clear_all();
+                }
+                if self.connected()
+                    && let Err(err) = self.refresh_full_tun_guard()
+                {
+                    write_service_log(
+                        "route_mode",
+                        &format!("full_tun_guard_refresh_err err={err}"),
+                    );
+                }
+                if self.routes.is_some() {
+                    flush_windows_dns_cache();
+                }
+                self.save(
+                    self.selected_profile.clone(),
+                    self.gaming.load(std::sync::atomic::Ordering::Acquire),
+                    self.auto_connect,
+                    mode,
+                )
+            }
+            Control::SetDomainRules { rules } => {
+                if !valid_domain_rules(&rules) {
+                    return Err("invalid domain rules");
+                }
+                let previous = {
+                    let mut guard = self.domain_rules.write().unwrap_or_else(|e| e.into_inner());
+                    std::mem::replace(&mut *guard, rules)
+                };
+                if let Err(err) = self.save(
+                    self.selected_profile.clone(),
+                    self.gaming.load(std::sync::atomic::Ordering::Acquire),
+                    self.auto_connect,
+                    self.route_mode(),
+                ) {
+                    *self.domain_rules.write().unwrap_or_else(|e| e.into_inner()) = previous;
+                    return Err(err);
+                }
+                if let Some(offload) = &self.kernel_offload {
+                    offload.clear_all();
+                }
+                Ok(())
+            }
+            Control::SetAppRules { rules } => {
+                if !valid_app_rules(&rules) {
+                    return Err("invalid app rules");
+                }
+                let previous = {
+                    let mut guard = self.app_rules.write().unwrap_or_else(|e| e.into_inner());
+                    std::mem::replace(&mut *guard, rules)
+                };
+                if let Err(err) = self.save(
+                    self.selected_profile.clone(),
+                    self.gaming.load(std::sync::atomic::Ordering::Acquire),
+                    self.auto_connect,
+                    self.route_mode(),
+                ) {
+                    *self.app_rules.write().unwrap_or_else(|e| e.into_inner()) = previous;
+                    return Err(err);
+                }
+                if let Some(offload) = &self.kernel_offload {
+                    offload.clear_all();
+                }
+                Ok(())
+            }
+            Control::ProbeGroups => {
+                if self.connected()
+                    && let Some(live) = self.live.clone()
+                    && let Some(url) = self
+                        .config
+                        .health_url
+                        .as_deref()
+                        .and_then(|u| crate::http::parse_url(u).ok())
+                    && self.probes.is_empty()
+                {
+                    self.probes.spawn(live.probe_all(url));
+                }
+                Ok(())
+            }
+            Control::ExplainRoute {
+                host,
+                process,
+                port,
+                tcp,
+            } => {
+                if host
+                    .as_deref()
+                    .is_some_and(|h| h.len() > 253 || h.chars().any(char::is_control))
+                {
+                    return Err("invalid host");
+                }
+                if process
+                    .as_deref()
+                    .is_some_and(|p| p.len() > 128 || p.chars().any(char::is_control))
+                {
+                    return Err("invalid process name");
+                }
+                let host = host.as_deref().map(str::trim).filter(|h| !h.is_empty());
+                let process = process.as_deref().map(str::trim).filter(|p| !p.is_empty());
+                let port = port.unwrap_or(443);
+                let decision = if let Some(policy) = &self.tun_policy {
+                    policy.explain(host, process, port, tcp)
+                } else if let Some(config) = &self.config.remnawave {
+                    let offline = tun_policy::load_offline_policy(
+                        config,
+                        &self.selected_profile,
+                        self.gaming.clone(),
+                        self.route_mode.clone(),
+                        self.domain_rules.clone(),
+                        self.app_rules.clone(),
+                    )
+                    .map_err(|_| "connect or load policy first")?;
+                    offline.explain(host, process, port, tcp)
+                } else {
+                    return Err("no routing policy configured");
+                };
+                route_explanation = Some(decision);
+                Ok(())
             }
             Control::Profiles | Control::Diagnostics => Ok(()),
         };
@@ -989,7 +2047,7 @@ impl NetworkLifecycle {
             profiles.extend(policy.profiles.keys().cloned());
         }
         Ok(ControlStatus {
-            details: Some(self.details(after, offset)),
+            details: Some(self.details(after, offset, route_explanation)),
             network,
             profile: self.selected_profile.clone(),
             profiles,
@@ -1015,8 +2073,195 @@ impl NetworkLifecycle {
     }
 }
 
+fn parse_core_profile(path: &Path, backend: &Backend) -> io::Result<CoreConfig> {
+    let json = read_text(path, 1024 * 1024)?;
+    let parsed = xray_config::parse_xray_json(&json)
+        .map_err(|_| io::Error::other("invalid Xray Rust core profile"))?;
+    if !parsed.diagnostics.is_empty() || parsed.config.inbounds.len() != 1 {
+        return Err(io::Error::other(
+            "expected exactly one supported core inbound without warnings",
+        ));
+    }
+    let inbound = &parsed.config.inbounds[0];
+    match (backend, &inbound.protocol) {
+        (Backend::Wintun { .. }, InboundProtocol::Tun) => {}
+        (Backend::SystemProxy, InboundProtocol::Http(_))
+            if inbound
+                .listen
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()) => {}
+        _ => {
+            return Err(io::Error::other(
+                "core inbound does not match the backend or is not local",
+            ));
+        }
+    }
+    Ok(parsed.config)
+}
+
+fn validate_wintun_backend(backend: &Backend, awg_profile: Option<&PathBuf>) -> io::Result<()> {
+    if let Backend::Wintun {
+        routes,
+        uplink_index,
+        uplink_candidates,
+        guard_apps,
+        persistent_guard_lab,
+        ..
+    } = backend
+    {
+        if *persistent_guard_lab
+            && (!cfg!(feature = "experimental-persistent-guard")
+                || guard_apps.is_empty()
+                || routes.is_none())
+        {
+            return Err(io::Error::other(
+                "persistent guard requires guard support, routes and explicit apps",
+            ));
+        }
+        if let Some(routes) = routes {
+            routes.validate()?;
+            if routes.full_ipv4 && awg_profile.is_none() {
+                return Err(io::Error::other(
+                    "IPv4-only default routing requires standalone AWG",
+                ));
+            }
+            if uplink_index.is_none() {
+                return Err(io::Error::other(
+                    "routing traffic into Wintun requires an explicit physical uplink",
+                ));
+            }
+        }
+        if uplink_candidates.len() > 8
+            || uplink_candidates.contains(&0)
+            || *uplink_index == Some(0)
+            || (uplink_index.is_none() && !uplink_candidates.is_empty())
+        {
+            return Err(io::Error::other("invalid Wintun uplink configuration"));
+        }
+    }
+    Ok(())
+}
+
+fn flush_windows_dns_cache() {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
+
+    static FLUSH_FN: std::sync::OnceLock<Option<DnsFlushResolverCacheFn>> =
+        std::sync::OnceLock::new();
+    let func = *FLUSH_FN.get_or_init(|| unsafe {
+        let mut dll: Vec<u16> = "dnsapi.dll".encode_utf16().collect();
+        dll.push(0);
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DnsFlushResolverCacheFn,
+        >(proc))
+    });
+    if let Some(flush) = func {
+        let ok = unsafe { flush() };
+        write_service_log("dns_cache", &format!("flush_resolver_cache ok={}", ok != 0));
+    }
+}
+
+pub(super) fn route_mode_to_u8(mode: vpn_ipc::RouteMode) -> u8 {
+    match mode {
+        vpn_ipc::RouteMode::Rule => 0,
+        vpn_ipc::RouteMode::Global => 1,
+        vpn_ipc::RouteMode::Direct => 2,
+    }
+}
+
+pub(super) fn route_mode_from_u8(value: u8) -> vpn_ipc::RouteMode {
+    match value {
+        1 => vpn_ipc::RouteMode::Global,
+        2 => vpn_ipc::RouteMode::Direct,
+        _ => vpn_ipc::RouteMode::Rule,
+    }
+}
+
+pub(crate) fn classify_connect_error(error: &io::Error) -> &'static str {
+    let msg = error.to_string();
+    if msg.contains("already managed")
+        || msg.contains("ambiguous")
+        || msg.contains("unexpected interface")
+        || msg.contains("different identity")
+        || msg.contains("adapter is missing")
+    {
+        return "adapter_conflict";
+    }
+    if msg.contains("no approved uplink") || msg.contains("uplink") {
+        return "uplink_unavailable";
+    }
+    if error.kind() == io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(183 | 5010))
+        || msg.contains("AlreadyExists")
+        || msg.contains("existing Windows row")
+        || msg.contains("already has IPv4 DNS")
+        || msg.contains("198.18")
+        || msg.contains("overlap")
+        || msg.contains("Wintun DNS")
+        || msg.contains("DNS setting")
+    {
+        return "route_conflict";
+    }
+    if msg.contains("Wintun") || msg.contains("0.14.1") || msg.contains("packet bridge") {
+        return "wintun_error";
+    }
+    if msg.contains("AWG") {
+        return "awg_handshake_timeout";
+    }
+    if msg.contains("Remnawave")
+        || msg.contains("provider")
+        || msg.contains("profile")
+        || msg.contains("DNS")
+    {
+        return "policy_error";
+    }
+    "core_start_failed"
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
+fn valid_domain_suffix(suffix: &str) -> bool {
+    let s = suffix.trim().trim_start_matches('.').trim_end_matches('.');
+    !s.is_empty()
+        && s.len() <= 253
+        && s.contains('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("..")
+}
+
+fn valid_domain_rules(rules: &[vpn_ipc::DomainRule]) -> bool {
+    rules.len() <= 256
+        && rules.iter().all(|r| {
+            !r.service.is_empty()
+                && r.service.len() <= 64
+                && !r.service.chars().any(char::is_control)
+                && valid_domain_suffix(&r.suffix)
+                && valid_name(&r.target)
+        })
+}
+
+fn valid_app_rules(rules: &[vpn_ipc::AppRule]) -> bool {
+    rules.len() <= 128
+        && rules.iter().all(|r| {
+            let app = r.app.trim();
+            !app.is_empty()
+                && app.len() <= 260
+                && !app.chars().any(char::is_control)
+                && !app.contains("..")
+                && valid_name(&r.target)
+        })
 }
 
 async fn receive_control(
@@ -1045,13 +2290,18 @@ pub fn recover_network(config: &Path) -> io::Result<()> {
         ));
     };
     let _lock = wintun::acquire_management_lock()?;
-    journal::recover(&routes, wintun::existing_luid()?)
+    journal::recover(&routes, wintun::existing_luid(Some(&routes.journal))?)
 }
 
 #[cfg(feature = "experimental-persistent-guard")]
 pub fn recover_persistent_guard() -> io::Result<usize> {
     let _lock = wintun::acquire_management_lock()?;
     filters::persistent::recover()
+}
+
+#[cfg(not(feature = "experimental-persistent-guard"))]
+pub fn recover_persistent_guard() -> io::Result<usize> {
+    Ok(0)
 }
 
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path, max: u64) -> io::Result<T> {
@@ -1309,6 +2559,8 @@ rules: ['DOMAIN,route.example,group', 'MATCH,REJECT']
             refresh_seconds: None,
             gaming_apps: vec![],
             services: Default::default(),
+            domain_rules: vec![],
+            app_rules: vec![],
         };
         let mut config = xray_config::parse_xray_json(
             r#"{
@@ -1386,5 +2638,738 @@ rules: ['DOMAIN,route.example,group', 'MATCH,REJECT']
         assert_eq!(&reply[12..16], &fake);
         peer.await.unwrap();
         core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_backend_set_mode_and_route_mode_persist_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let tun_profile = dir.path().join("tun.json");
+        let settings_path = dir.path().join("settings.json");
+        let network_path = dir.path().join("network.json");
+        let dll_path = dir.path().join("wintun.dll");
+
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &tun_profile,
+            r#"{"inbounds":[{"protocol":"tun","tag":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &network_path,
+            serde_json::to_vec(&serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "tun_backend": {"mode": "wintun", "dll": dll_path, "uplink_index": 1},
+                "tun_core_profile": tun_profile,
+                "settings": settings_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::from_file(&network_path).unwrap();
+        assert!(manager.can_switch_mode());
+        assert_eq!(manager.backend_mode(), vpn_ipc::BackendMode::SystemProxy);
+        assert_eq!(manager.route_mode(), vpn_ipc::RouteMode::Rule);
+
+        let status = manager
+            .apply_control(
+                Control::SetMode {
+                    mode: vpn_ipc::BackendMode::FullTun,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let details = status.details.as_ref().unwrap();
+        assert!(details.can_switch_mode);
+        assert_eq!(details.backend, "wintun");
+        assert_eq!(manager.backend_mode(), vpn_ipc::BackendMode::FullTun);
+
+        let status = manager
+            .apply_control(
+                Control::SetRouteMode {
+                    mode: vpn_ipc::RouteMode::Global,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            status.details.as_ref().unwrap().route_mode,
+            vpn_ipc::RouteMode::Global
+        );
+
+        let mut reloaded = NetworkLifecycle::from_file(&network_path).unwrap();
+        assert!(reloaded.can_switch_mode());
+        assert_eq!(reloaded.backend_mode(), vpn_ipc::BackendMode::FullTun);
+        assert_eq!(reloaded.route_mode(), vpn_ipc::RouteMode::Global);
+
+        reloaded
+            .apply_control(
+                Control::SetMode {
+                    mode: vpn_ipc::BackendMode::SystemProxy,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        reloaded
+            .apply_control(
+                Control::SetRouteMode {
+                    mode: vpn_ipc::RouteMode::Direct,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        let reloaded_again = NetworkLifecycle::from_file(&network_path).unwrap();
+        assert_eq!(
+            reloaded_again.backend_mode(),
+            vpn_ipc::BackendMode::SystemProxy
+        );
+        assert_eq!(reloaded_again.route_mode(), vpn_ipc::RouteMode::Direct);
+    }
+
+    #[tokio::test]
+    async fn single_backend_set_mode_rejects_unstaged_and_partial_tun_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+
+        let mut single = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!single.can_switch_mode());
+        assert_eq!(
+            single
+                .apply_control(
+                    Control::SetMode {
+                        mode: vpn_ipc::BackendMode::FullTun,
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .unwrap_err(),
+            "mode unavailable in current service config"
+        );
+
+        let partial = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "tun_backend": {"mode": "wintun", "dll": dir.path().join("wintun.dll"), "uplink_index": 1},
+            }))
+            .unwrap(),
+        );
+        assert!(partial.is_err());
+    }
+
+    #[test]
+    fn classify_connect_error_returns_fixed_redacted_codes() {
+        let cases = [
+            (
+                io::Error::other("Yokaze adapter is already managed by C:\\secret\\pid"),
+                "adapter_conflict",
+            ),
+            (
+                io::Error::other("no approved uplink is available"),
+                "uplink_unavailable",
+            ),
+            (
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Wintun already has IPv4 DNS servers",
+                ),
+                "route_conflict",
+            ),
+            (
+                io::Error::other("refusing to overwrite an existing Windows row"),
+                "route_conflict",
+            ),
+            (
+                io::Error::other("expected the official Wintun 0.14.1 AMD64 DLL"),
+                "wintun_error",
+            ),
+            (
+                io::Error::other("AWG handshake deadline"),
+                "awg_handshake_timeout",
+            ),
+            (
+                io::Error::other("unknown Remnawave profile https://secret.example/sub?token=abc"),
+                "policy_error",
+            ),
+            (
+                io::Error::other("failed at C:\\Users\\secret\\core.json"),
+                "core_start_failed",
+            ),
+            (
+                io::Error::other("found an adapter with a Yokaze alias and a different identity"),
+                "adapter_conflict",
+            ),
+            (
+                io::Error::other("the journal's Wintun adapter is missing"),
+                "adapter_conflict",
+            ),
+            (io::Error::from_raw_os_error(5010), "route_conflict"),
+            (
+                io::Error::other("overlapping 198.18.0.0/16 route on another interface"),
+                "route_conflict",
+            ),
+            (
+                io::Error::other("Windows did not apply the expected Wintun DNS setting"),
+                "route_conflict",
+            ),
+            (
+                io::Error::other("Wintun packet bridge stopped"),
+                "wintun_error",
+            ),
+        ];
+        for (err, expected) in cases {
+            let code = classify_connect_error(&err);
+            assert_eq!(code, expected);
+            assert!(
+                !code.contains("secret") && !code.contains("https://") && !code.contains(":\\")
+            );
+        }
+    }
+
+    static STAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn set_mode_transitions_update_wintun_flag_and_stage_without_host_mutation() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        set_connect_stage(ConnectStage::Idle);
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let tun_profile = dir.path().join("tun.json");
+        let settings_path = dir.path().join("settings.json");
+        let dll_path = dir.path().join("wintun.dll");
+
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &tun_profile,
+            r#"{"inbounds":[{"protocol":"tun","tag":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "tun_backend": {"mode": "wintun", "dll": dll_path, "uplink_index": 1},
+                "tun_core_profile": tun_profile,
+                "settings": settings_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(!manager.uses_wintun());
+        assert_eq!(manager.backend_mode(), vpn_ipc::BackendMode::SystemProxy);
+        assert_eq!(current_connect_stage(), "idle");
+
+        manager
+            .apply_control(
+                Control::SetMode {
+                    mode: vpn_ipc::BackendMode::FullTun,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(manager.uses_wintun());
+        assert_eq!(manager.backend_mode(), vpn_ipc::BackendMode::FullTun);
+        assert_eq!(current_connect_stage(), "idle");
+
+        manager
+            .apply_control(
+                Control::SetMode {
+                    mode: vpn_ipc::BackendMode::SystemProxy,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(!manager.uses_wintun());
+        assert_eq!(manager.backend_mode(), vpn_ipc::BackendMode::SystemProxy);
+        assert!(manager.adapter_luid().is_none());
+        assert_eq!(current_connect_stage(), "idle");
+    }
+
+    #[tokio::test]
+    async fn connect_stage_guard_records_and_resets_stage() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        set_connect_stage(ConnectStage::Idle);
+        assert_eq!(current_connect_stage(), "idle");
+        {
+            let _guard = ConnectStageGuard::new(ConnectStage::Idle);
+            set_connect_stage(ConnectStage::BridgeStart);
+            assert_eq!(current_connect_stage(), "bridge_start");
+            set_connect_stage(ConnectStage::JournalApply);
+            assert_eq!(current_connect_stage(), "journal_apply");
+        }
+        assert_eq!(current_connect_stage(), "idle");
+    }
+
+    #[tokio::test]
+    async fn explain_route_control_evaluates_offline_and_validates_inputs_without_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            r#"
+proxies:
+  - {name: nl-01, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [nl-01]}
+rules:
+  - PROCESS-NAME,discord.exe,Proxy
+  - DOMAIN,direct.example,DIRECT
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let status = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("direct.example".into()),
+                    process: Some("discord.exe".into()),
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let explained = status
+            .details
+            .as_ref()
+            .and_then(|d| d.route_explanation.as_ref())
+            .unwrap();
+        assert_eq!(explained.rule_line, Some(1));
+        assert_eq!(explained.rule.as_deref(), Some("PROCESS-NAME"));
+        assert_eq!(explained.target.as_deref(), Some("Proxy"));
+        assert_eq!(explained.group.as_deref(), Some("Proxy"));
+        assert_eq!(explained.node.as_deref(), Some("nl-01"));
+        assert_eq!(explained.transport.as_deref(), Some("VLESS RAW"));
+        assert!(manager.events.is_empty());
+
+        manager
+            .apply_control(
+                Control::SetRouteMode {
+                    mode: vpn_ipc::RouteMode::Direct,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let direct_status = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("other.example".into()),
+                    process: Some("discord.exe".into()),
+                    port: None,
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let direct_explained = direct_status
+            .details
+            .as_ref()
+            .and_then(|d| d.route_explanation.as_ref())
+            .unwrap();
+        assert_eq!(direct_explained.rule.as_deref(), Some("RouteMode::Direct"));
+        assert_eq!(direct_explained.target.as_deref(), Some("DIRECT"));
+        assert!(manager.events.is_empty());
+
+        // Reject oversized or control-char inputs cleanly.
+        assert_eq!(
+            manager
+                .apply_control(
+                    Control::ExplainRoute {
+                        host: Some("a".repeat(254)),
+                        process: None,
+                        port: None,
+                        tcp: true,
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .unwrap_err(),
+            "invalid host"
+        );
+        assert_eq!(
+            manager
+                .apply_control(
+                    Control::ExplainRoute {
+                        host: Some("bad\nhost.example".into()),
+                        process: None,
+                        port: None,
+                        tcp: true,
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .unwrap_err(),
+            "invalid host"
+        );
+        assert_eq!(
+            manager
+                .apply_control(
+                    Control::ExplainRoute {
+                        host: Some("ok.example".into()),
+                        process: Some("p".repeat(129)),
+                        port: None,
+                        tcp: true,
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .unwrap_err(),
+            "invalid process name"
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_details_enriches_flows_and_clears_on_disconnect() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let target_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_server.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = target_server.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            let _ = sock.read_exact(&mut buf).await;
+            let _ = sock.write_all(b"pong").await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            r#"
+proxies:
+  - {name: nl-01, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [nl-01]}
+rules:
+  - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        manager.connect(None).await.unwrap();
+        let proxy_addr = manager.proxy_address().unwrap();
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+        );
+        client.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 64];
+        let n = client.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let status = manager
+            .apply_control(Control::Connections { after: 0 }, &mut |_| {})
+            .await
+            .unwrap();
+        let details = status.details.as_ref().unwrap();
+        let conn = details
+            .connections
+            .iter()
+            .find(|c| c.destination == "127.0.0.1" && c.port == target_port)
+            .expect("expected loopback connection in details");
+        assert_eq!(conn.outbound.as_deref(), Some("DIRECT"));
+        assert_eq!(conn.rule_line, Some(1));
+        assert_eq!(conn.rule.as_deref(), Some("IP-CIDR"));
+        assert_eq!(conn.target.as_deref(), Some("DIRECT"));
+        let proc_name = conn
+            .process
+            .as_deref()
+            .expect("expected loopback process basename attribution");
+        assert!(!proc_name.contains(":\\") && !proc_name.contains('/'));
+        assert!(proc_name.ends_with(".exe"));
+
+        // Live ExplainRoute uses the active TunPolicy.
+        let explain = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("127.0.0.1".into()),
+                    process: None,
+                    port: Some(target_port),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let route = explain
+            .details
+            .as_ref()
+            .and_then(|d| d.route_explanation.as_ref())
+            .unwrap();
+        assert_eq!(route.rule_line, Some(1));
+        assert_eq!(route.rule.as_deref(), Some("IP-CIDR"));
+        assert_eq!(route.target.as_deref(), Some("DIRECT"));
+
+        drop(client);
+        server_task.await.unwrap();
+        manager.disconnect().await.unwrap();
+        assert!(
+            manager
+                .flow_meta
+                .lookup(true, "127.0.0.1", target_port)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn set_domain_rules_routes_explain_and_persists_without_host_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        let settings_file = dir.path().join("settings.json");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            r#"
+proxies:
+  - {name: de-01, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: se-01, type: vless, server: 127.0.0.1, port: 443, uuid: 22222222-2222-2222-2222-222222222222, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [de-01, se-01]}
+rules:
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "settings": settings_file,
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            manager
+                .apply_control(
+                    Control::SetDomainRules {
+                        rules: vec![vpn_ipc::DomainRule {
+                            service: "Bad".into(),
+                            suffix: "not_a_host".into(),
+                            target: "se-01".into(),
+                        }],
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .is_err()
+        );
+
+        manager
+            .apply_control(
+                Control::SetDomainRules {
+                    rules: vec![
+                        vpn_ipc::DomainRule {
+                            service: "ChatGPT".into(),
+                            suffix: "chatgpt.com".into(),
+                            target: "se-01".into(),
+                        },
+                        vpn_ipc::DomainRule {
+                            service: "YouTube".into(),
+                            suffix: "youtube.com".into(),
+                            target: "DIRECT".into(),
+                        },
+                    ],
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        let chat = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("api.chatgpt.com".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(chat.rule.as_deref(), Some("Service: ChatGPT"));
+        assert_eq!(chat.node.as_deref(), Some("se-01"));
+
+        let yt = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("www.youtube.com".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(yt.rule.as_deref(), Some("Service: YouTube"));
+        assert_eq!(yt.target.as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn finish_refresh_skips_pending_when_unchanged_and_reloads_live_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.yaml");
+        let core = dir.path().join("core.json");
+        let network = dir.path().join("network.json");
+
+        std::fs::write(
+            &profile,
+            "proxies:\n  - {name: se-01, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [se-01, DIRECT]}\nrules:\n  - 'DOMAIN,alpha.example,PROXY'\n  - 'MATCH,DIRECT'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &core,
+            r#"{"inbounds":[{"protocol":"http","tag":"http","listen":"127.0.0.1","port":0}],"outbounds":[{"tag":"base","protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &network,
+            serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": core,
+                "remnawave": {
+                    "profile": profile,
+                    "import_dns": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::from_file(&network).unwrap();
+        manager.connect(None).await.unwrap();
+        let started = manager.connected_since.unwrap();
+
+        // Unchanged YAML refresh does not trigger pending reload.
+        manager.finish_refresh(Some(false));
+        assert_eq!(manager.refresh_state, "up_to_date");
+        assert!(!manager.refresh_pending);
+
+        // Changed YAML marks pending reload, and ApplySubscription hot-reloads in place.
+        std::fs::write(
+            &profile,
+            "proxies:\n  - {name: se-01, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [se-01, DIRECT]}\nrules:\n  - 'DOMAIN,beta.example,PROXY'\n  - 'MATCH,DIRECT'\n",
+        )
+        .unwrap();
+        manager.finish_refresh(Some(true));
+        assert_eq!(manager.refresh_state, "published");
+        assert!(manager.refresh_pending);
+
+        manager
+            .apply_control(Control::ApplySubscription, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(manager.connected());
+        assert!(!manager.refresh_pending);
+        assert_eq!(manager.connected_since, Some(started));
+
+        let beta = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("beta.example".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(beta.node.as_deref(), Some("se-01"));
+
+        manager.disconnect().await.unwrap();
     }
 }

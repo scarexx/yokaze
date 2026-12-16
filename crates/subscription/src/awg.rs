@@ -31,16 +31,7 @@ pub fn preview_file(path: &Path) -> io::Result<Preview> {
     }
 }
 
-fn mihomo(data: &[u8]) -> io::Result<Preview> {
-    let document = parse(data)?;
-    let mut nodes = document.proxies.into_iter().flatten().filter(|proxy| {
-        proxy.kind == "wireguard" && proxy.config.contains_key("amnezia-wg-option")
-    });
-    let node = nodes
-        .next()
-        .filter(|_| nodes.next().is_none())
-        .ok_or_else(|| invalid("expected one AWG proxy in the local Mihomo file"))?;
-    let fields = node.config;
+fn mihomo_preview_fields(fields: &serde_json::Map<String, Value>) -> io::Result<Preview> {
     let parameter = |key| fields.get(key).and_then(text);
     let options = fields
         .get("amnezia-wg-option")
@@ -58,7 +49,23 @@ fn mihomo(data: &[u8]) -> io::Result<Preview> {
     validate_key(parameter("private-key"))?;
     validate_key(parameter("public-key"))?;
     let pre_shared_key = validate_optional_key(parameter("pre-shared-key"))?;
-    validate_endpoint(parameter("server"), parameter("port"))?;
+    let parsed_ports = parameter("ports")
+        .as_deref()
+        .map(crate::outbound::parse_port_ranges)
+        .transpose()?;
+    if let Some(raw_hop) = fields.get("hop-interval")
+        && !raw_hop.is_null()
+    {
+        let hop = raw_hop
+            .as_u64()
+            .or_else(|| raw_hop.as_str().and_then(|s| s.parse::<u64>().ok()))
+            .filter(|&v| (1..=86_400).contains(&v))
+            .ok_or_else(|| invalid("invalid AWG hop-interval"))?;
+        let _ = hop;
+    }
+    let endpoint_port =
+        parameter("port").or_else(|| parsed_ports.map(|(_, first)| first.to_string()));
+    validate_endpoint(parameter("server"), endpoint_port)?;
     let (ipv4_address, ipv6_address) =
         addresses([parameter("ip"), parameter("ipv6")].into_iter().flatten())?;
     build_preview(
@@ -69,6 +76,18 @@ fn mihomo(data: &[u8]) -> io::Result<Preview> {
         ipv4_address,
         ipv6_address,
     )
+}
+
+fn mihomo(data: &[u8]) -> io::Result<Preview> {
+    let document = parse(data)?;
+    let mut nodes = document.proxies.into_iter().flatten().filter(|proxy| {
+        proxy.kind == "wireguard" && proxy.config.contains_key("amnezia-wg-option")
+    });
+    let node = nodes
+        .next()
+        .filter(|_| nodes.next().is_none())
+        .ok_or_else(|| invalid("expected one AWG proxy in the local Mihomo file"))?;
+    mihomo_preview_fields(&node.config)
 }
 
 fn native(data: &[u8]) -> io::Result<Preview> {
@@ -220,6 +239,17 @@ fn build_preview(
             signature_fields += 1;
         }
     }
+    if let Some(ports_opt) = options.remove("ports").filter(|s| !s.is_empty()) {
+        crate::outbound::parse_port_ranges(&ports_opt)?;
+    }
+    for hop_key in ["hop-interval", "hopinterval"] {
+        if let Some(hop_opt) = options.remove(hop_key).filter(|s| !s.is_empty()) {
+            let hop: u64 = hop_opt.parse().map_err(|_| bad_value())?;
+            if !(1..=86_400).contains(&hop) {
+                return Err(bad_value());
+            }
+        }
+    }
     if !options.is_empty() {
         return Err(invalid("unsupported AWG option"));
     }
@@ -304,6 +334,7 @@ fn sections(data: &[u8]) -> io::Result<(Fields, Fields)> {
 
 // I1-I5 describe independent pre-handshake packets. Input to the
 // optional data tags is empty, as in amneziawg-go/device/send.go.
+#[derive(Clone)]
 pub enum Field {
     Literal(Vec<u8>),
     Timestamp,
@@ -380,6 +411,7 @@ fn signature(spec: &str) -> io::Result<Vec<Field>> {
 }
 
 // Deliberately neither Debug nor Serialize.
+#[derive(Clone)]
 pub struct Standalone {
     pub private: [u8; 32],
     pub public: [u8; 32],
@@ -394,6 +426,7 @@ pub struct Standalone {
     pub padding: [u16; 4],
     pub junk: [u16; 3],
     pub dns: Vec<IpAddr>,
+    pub remote_dns_resolve: bool,
     pub signatures: Vec<Vec<Field>>,
 }
 
@@ -401,10 +434,137 @@ pub fn load(path: &Path) -> io::Result<Standalone> {
     from_bytes(&read_file(path)?)
 }
 
-/// Accepts native single-peer .conf and Mihomo regardless of storage suffix.
+pub(crate) fn from_mihomo_proxy(proxy: &crate::Proxy) -> io::Result<Standalone> {
+    if proxy.kind != "wireguard" || !proxy.config.contains_key("amnezia-wg-option") {
+        return Err(invalid("expected an inline Mihomo AmneziaWG proxy"));
+    }
+    if crate::outbound::extract_raw_dialer_proxy(proxy)?.is_some() {
+        return Err(invalid("AmneziaWG does not support dialer-proxy chaining"));
+    }
+    from_mihomo_fields(&proxy.config)
+}
+
+fn from_mihomo_fields(fields: &serde_json::Map<String, Value>) -> io::Result<Standalone> {
+    let bad = || invalid("invalid or unsupported single-peer AWG setting");
+    mihomo_preview_fields(fields)?;
+    for key in fields.keys() {
+        if !matches!(
+            key.as_str(),
+            "server"
+                | "port"
+                | "ports"
+                | "hop-interval"
+                | "ip"
+                | "ipv6"
+                | "private-key"
+                | "public-key"
+                | "pre-shared-key"
+                | "allowed-ips"
+                | "persistent-keepalive"
+                | "mtu"
+                | "udp"
+                | "remote-dns-resolve"
+                | "dns"
+                | "amnezia-wg-option"
+                | "dialer-proxy"
+                | "detour"
+                | "tfo"
+                | "mptcp"
+                | "ip-version"
+        ) {
+            return Err(bad());
+        }
+    }
+    for detour_key in ["dialer-proxy", "detour"] {
+        if let Some(val) = fields.get(detour_key)
+            && !val.is_null()
+        {
+            let s = val.as_str().ok_or_else(bad)?;
+            if s.trim().is_empty() {
+                return Err(invalid("invalid dialer-proxy target"));
+            }
+            return Err(invalid("AmneziaWG does not support dialer-proxy chaining"));
+        }
+    }
+    if fields.get("udp").is_some_and(|v| !v.is_boolean())
+        || fields
+            .get("remote-dns-resolve")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(bad());
+    }
+    let remote_dns_resolve = fields
+        .get("remote-dns-resolve")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let get = |key| fields.get(key).and_then(text);
+    let mut local: Fields = fields["amnezia-wg-option"]
+        .as_object()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|(k, v)| Ok((k.to_ascii_lowercase(), text(v).ok_or_else(bad)?)))
+        .collect::<io::Result<_>>()?;
+    let mut remote = Fields::new();
+    local.insert("privatekey".into(), get("private-key").ok_or_else(bad)?);
+    local.insert(
+        "address".into(),
+        [get("ip"), get("ipv6")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    if let Some(mtu) = get("mtu") {
+        local.insert("mtu".into(), mtu);
+    }
+    let server = get("server").ok_or_else(bad)?;
+    let server = if server.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{server}]")
+    } else {
+        server
+    };
+    let parsed_ports = get("ports")
+        .as_deref()
+        .map(crate::outbound::parse_port_ranges)
+        .transpose()?;
+    let port = get("port")
+        .or_else(|| parsed_ports.map(|(_, first)| first.to_string()))
+        .ok_or_else(bad)?;
+    remote.insert("endpoint".into(), format!("{server}:{port}"));
+    remote.insert("publickey".into(), get("public-key").ok_or_else(bad)?);
+    if let Some(psk) = get("pre-shared-key") {
+        remote.insert("presharedkey".into(), psk);
+    }
+    if let Some(n) = get("persistent-keepalive") {
+        remote.insert("persistentkeepalive".into(), n);
+    }
+    let list = |key| -> io::Result<Option<String>> {
+        fields
+            .get(key)
+            .map(|v| {
+                Ok(v.as_array()
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|v| v.as_str().ok_or_else(bad))
+                    .collect::<io::Result<Vec<_>>>()?
+                    .join(","))
+            })
+            .transpose()
+    };
+    if let Some(dns) = list("dns")? {
+        local.insert("dns".into(), dns);
+    }
+    remote.insert(
+        "allowedips".into(),
+        list("allowed-ips")?.unwrap_or_else(|| "0.0.0.0/0,::/0".into()),
+    );
+    compile_standalone(local, remote, remote_dns_resolve)
+}
+
+/// Accepts native single-peer .conf and standalone Mihomo AWG files regardless of storage suffix.
 pub fn from_bytes(bytes: &[u8]) -> io::Result<Standalone> {
     let bad = || invalid("invalid or unsupported single-peer AWG setting");
-    let (mut local, mut remote) = if std::str::from_utf8(bytes)
+    if std::str::from_utf8(bytes)
         .map_err(|_| bad())?
         .trim_start_matches('\u{feff}')
         .lines()
@@ -413,78 +573,24 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Standalone> {
         == Some("[Interface]")
     {
         native(bytes)?;
-        sections(bytes)?
+        let (local, remote) = sections(bytes)?;
+        compile_standalone(local, remote, false)
     } else {
-        mihomo(bytes)?;
-        let fields = parse(bytes)?
-            .proxies
-            .into_iter()
-            .flatten()
-            .find(|p| p.kind == "wireguard" && p.config.contains_key("amnezia-wg-option"))
-            .ok_or_else(bad)?
-            .config;
-        let get = |key| fields.get(key).and_then(text);
-        let mut local: Fields = fields["amnezia-wg-option"]
-            .as_object()
-            .ok_or_else(bad)?
-            .iter()
-            .map(|(k, v)| Ok((k.to_ascii_lowercase(), text(v).ok_or_else(bad)?)))
-            .collect::<io::Result<_>>()?;
-        let mut remote = Fields::new();
-        local.insert("privatekey".into(), get("private-key").ok_or_else(bad)?);
-        local.insert(
-            "address".into(),
-            [get("ip"), get("ipv6")]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        if let Some(mtu) = get("mtu") {
-            local.insert("mtu".into(), mtu);
-        }
-        let server = get("server").ok_or_else(bad)?;
-        let server = if server.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{server}]")
-        } else {
-            server
-        };
-        remote.insert(
-            "endpoint".into(),
-            format!("{}:{}", server, get("port").ok_or_else(bad)?),
-        );
-        remote.insert("publickey".into(), get("public-key").ok_or_else(bad)?);
-        if let Some(psk) = get("pre-shared-key") {
-            remote.insert("presharedkey".into(), psk);
-        }
-        if let Some(n) = get("persistent-keepalive") {
-            remote.insert("persistentkeepalive".into(), n);
-        }
-        let list = |key| -> io::Result<Option<String>> {
-            fields
-                .get(key)
-                .map(|v| {
-                    Ok(v.as_array()
-                        .ok_or_else(bad)?
-                        .iter()
-                        .map(|v| v.as_str().ok_or_else(bad))
-                        .collect::<io::Result<Vec<_>>>()?
-                        .join(","))
-                })
-                .transpose()
-        };
-        if let Some(dns) = list("dns")? {
-            local.insert("dns".into(), dns);
-        }
-        remote.insert(
-            "allowedips".into(),
-            list("allowed-ips")?.unwrap_or_else(|| "0.0.0.0/0,::/0".into()),
-        );
-        if fields.contains_key("reserved") || fields.contains_key("peers") {
+        let document = parse(bytes)?;
+        let proxies = document.proxies.unwrap_or_default();
+        if !document.rules.is_empty() || !document.proxy_groups.is_empty() || proxies.len() != 1 {
             return Err(bad());
         }
-        (local, remote)
-    };
+        from_mihomo_proxy(&proxies[0])
+    }
+}
+
+fn compile_standalone(
+    mut local: Fields,
+    mut remote: Fields,
+    remote_dns_resolve: bool,
+) -> io::Result<Standalone> {
+    let bad = || invalid("invalid or unsupported single-peer AWG setting");
     let key = |s: String| -> io::Result<[u8; 32]> {
         let mut k = [0; 32];
         if STANDARD.decode_slice(s, &mut k) != Ok(32) || k == [0; 32] {
@@ -569,6 +675,17 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Standalone> {
         .filter(|s| !s.is_empty())
         .map(|s| signature(&s))
         .collect::<io::Result<_>>()?;
+    if let Some(ports_opt) = local.remove("ports").filter(|s| !s.is_empty()) {
+        crate::outbound::parse_port_ranges(&ports_opt)?;
+    }
+    for hop_key in ["hop-interval", "hopinterval"] {
+        if let Some(hop_opt) = local.remove(hop_key).filter(|s| !s.is_empty()) {
+            let hop: u64 = hop_opt.parse().map_err(|_| bad())?;
+            if !(1..=86_400).contains(&hop) {
+                return Err(bad());
+            }
+        }
+    }
     if local.values().any(|s| !s.is_empty()) {
         return Err(invalid("unsupported AWG signature fields"));
     }
@@ -587,6 +704,7 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Standalone> {
         junk,
         signatures,
         dns,
+        remote_dns_resolve,
     })
 }
 #[cfg(test)]
@@ -637,5 +755,66 @@ mod tests {
             native(overlapping.as_bytes()).unwrap_err().to_string(),
             "overlapping AWG header ranges"
         );
+    }
+
+    #[test]
+    fn accepts_mihomo_awg_port_hopping_mtu_and_rejects_dialer_proxy() {
+        let key = STANDARD.encode([7; 32]);
+        let yaml = serde_json::json!({
+            "proxies": [{
+                "name": "awg-hop",
+                "type": "wireguard",
+                "server": "fixture.test",
+                "ports": "20000-30000,51820",
+                "hop-interval": 30,
+                "mtu": 1380,
+                "ip": "192.0.2.10/32",
+                "private-key": key,
+                "public-key": key,
+                "amnezia-wg-option": {
+                    "jc": 4,
+                    "jmin": 40,
+                    "jmax": 80,
+                    "version": 2
+                }
+            }]
+        })
+        .to_string();
+        let preview = mihomo(yaml.as_bytes()).unwrap();
+        assert_eq!(preview.mtu, Some(1380));
+        let standalone = from_bytes(yaml.as_bytes()).unwrap();
+        assert_eq!(standalone.endpoint, "fixture.test:20000");
+        assert_eq!(standalone.mtu, 1380);
+
+        for field in ["dialer-proxy", "detour"] {
+            let chained = serde_json::json!({
+                "proxies": [{
+                    "name": "awg-hop",
+                    "type": "wireguard",
+                    "server": "fixture.test",
+                    "ports": "20000-30000,51820",
+                    "hop-interval": 30,
+                    "mtu": 1380,
+                    field: "entry-relay",
+                    "ip": "192.0.2.10/32",
+                    "private-key": key,
+                    "public-key": key,
+                    "amnezia-wg-option": {
+                        "jc": 4,
+                        "jmin": 40,
+                        "jmax": 80,
+                        "version": 2
+                    }
+                }]
+            })
+            .to_string();
+            let err = from_bytes(chained.as_bytes()).err().unwrap().to_string();
+            assert!(err.contains("dialer-proxy"), "unexpected error: {err}");
+            assert!(!err.contains(&key));
+        }
+
+        let bad_ports = yaml.replace("20000-30000,51820", "40000-20000");
+        let err = from_bytes(bad_ports.as_bytes()).err().unwrap().to_string();
+        assert!(!err.contains(&key));
     }
 }

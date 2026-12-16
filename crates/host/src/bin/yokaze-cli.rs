@@ -84,6 +84,15 @@ enum Action {
         #[arg(long,action=clap::ArgAction::Set)]
         auto_connect: bool,
     },
+    SetMode {
+        #[arg(value_enum)]
+        mode: CliBackendMode,
+    },
+    RouteMode {
+        #[arg(value_enum)]
+        mode: CliRouteMode,
+    },
+    Probe,
     /// Summarize an existing network journal without editing network settings.
     JournalStatus {
         file: PathBuf,
@@ -179,6 +188,40 @@ enum FlowNetwork {
     Udp,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliBackendMode {
+    #[value(alias = "system_proxy")]
+    SystemProxy,
+    #[value(alias = "full_tun")]
+    FullTun,
+}
+
+impl From<CliBackendMode> for vpn_ipc::BackendMode {
+    fn from(mode: CliBackendMode) -> Self {
+        match mode {
+            CliBackendMode::SystemProxy => Self::SystemProxy,
+            CliBackendMode::FullTun => Self::FullTun,
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliRouteMode {
+    Rule,
+    Global,
+    Direct,
+}
+
+impl From<CliRouteMode> for vpn_ipc::RouteMode {
+    fn from(mode: CliRouteMode) -> Self {
+        match mode {
+            CliRouteMode::Rule => Self::Rule,
+            CliRouteMode::Global => Self::Global,
+            CliRouteMode::Direct => Self::Direct,
+        }
+    }
+}
+
 fn parse_provider(value: &str) -> Result<(String, PathBuf), &'static str> {
     let (name, path) = value.split_once('=').ok_or("expected NAME=PATH")?;
     if name.is_empty() || path.is_empty() {
@@ -207,6 +250,7 @@ fn explain(options: ExplainRoute) -> Result<(), Box<dyn std::error::Error>> {
             FlowNetwork::Udp => vpn_subscription::rules::Network::Udp,
         }),
         destination_port: options.destination_port,
+        process_resolved: false,
     });
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
@@ -323,6 +367,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Action::Profiles => Control::Profiles,
                 Action::UseProfile { profile } => Control::UseProfile { profile },
                 Action::Diagnostics => Control::Diagnostics,
+                Action::SetMode { mode } => Control::SetMode { mode: mode.into() },
+                Action::RouteMode { mode } => Control::SetRouteMode { mode: mode.into() },
+                Action::Probe => Control::ProbeGroups,
                 _ => unreachable!(),
             };
             let pid = match server_pid {

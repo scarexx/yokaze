@@ -10,10 +10,27 @@ pub(super) struct Settings {
     pub profile: Option<String>,
     pub gaming: bool,
     pub auto_connect: bool,
+    #[serde(default)]
+    pub mode: Option<vpn_ipc::BackendMode>,
+    #[serde(default)]
+    pub route_mode: vpn_ipc::RouteMode,
+    #[serde(default)]
+    pub domain_rules: Vec<vpn_ipc::DomainRule>,
+    #[serde(default)]
+    pub app_rules: Vec<vpn_ipc::AppRule>,
 }
 
 impl NetworkLifecycle {
     pub(super) fn record(&mut self, operation: Operation, success: bool) {
+        self.record_with_reason(operation, success, None);
+    }
+
+    pub(super) fn record_with_reason(
+        &mut self,
+        operation: Operation,
+        success: bool,
+        reason: Option<&'static str>,
+    ) {
         if self.events.len() == 64 {
             self.events.pop_front();
         }
@@ -26,13 +43,16 @@ impl NetworkLifecycle {
             success,
             network: self.network_state(),
             rollback_pending: self.rollback_pending,
+            reason: reason.map(str::to_owned),
         });
     }
+
     pub(super) fn save(
         &mut self,
         profile: String,
         gaming: bool,
         auto_connect: bool,
+        route_mode: vpn_ipc::RouteMode,
     ) -> Result<(), &'static str> {
         if gaming
             && self.uses_wintun()
@@ -48,6 +68,18 @@ impl NetworkLifecycle {
             profile: Some(profile.clone()),
             gaming,
             auto_connect,
+            mode: self.can_switch_mode().then(|| self.backend_mode()),
+            route_mode,
+            domain_rules: self
+                .domain_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            app_rules: self
+                .app_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         };
         if let Some(path) = &self.config.settings {
             crate::providers::write_atomic(
@@ -59,6 +91,8 @@ impl NetworkLifecycle {
         self.selected_profile = profile;
         self.gaming.store(gaming, Ordering::Release);
         self.auto_connect = auto_connect;
+        self.route_mode
+            .store(route_mode_to_u8(route_mode), Ordering::Release);
         Ok(())
     }
 
@@ -78,21 +112,38 @@ impl NetworkLifecycle {
                 subscription_refresh::refresh(&options, profile, &source),
             )
             .await
-            .is_ok_and(|v| v.is_ok())
+            .ok()
+            .and_then(|v| v.ok())
+            .map(|outcome| outcome.changed)
         });
         self.refresh_state = "running";
         Ok(())
     }
 
-    pub(super) fn finish_refresh(&mut self, success: bool) {
+    pub(super) fn finish_refresh(&mut self, outcome: Option<bool>) {
+        let success = outcome.is_some();
         self.record(Operation::Refresh, success);
-        self.refresh_state = if success { "published" } else { "failed" };
-        if success {
-            self.last_refresh = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs());
-            self.refresh_pending = self.connected() && self.selected_profile == "default";
+        match outcome {
+            Some(true) => {
+                self.refresh_state = "published";
+                self.last_refresh = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs());
+                if self.connected() && self.selected_profile == "default" {
+                    self.refresh_pending = true;
+                }
+            }
+            Some(false) => {
+                self.refresh_state = "up_to_date";
+                self.last_refresh = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs());
+            }
+            None => {
+                self.refresh_state = "failed";
+            }
         }
     }
 
@@ -109,7 +160,73 @@ impl NetworkLifecycle {
             .map_err(|_| "connection no longer active")
     }
 
-    pub(super) fn details(&self, after: Option<u64>, offset: Option<usize>) -> Box<Details> {
+    /// Selectively closes active connections whose matched routing target belongs to one
+    /// of `affected_groups`, so switching a proxy group migrates its traffic immediately
+    /// without dropping unrelated games, voice calls, or direct flows.
+    pub(super) fn close_connections_for_groups(
+        &self,
+        affected_groups: &std::collections::BTreeSet<String>,
+    ) -> usize {
+        if affected_groups.is_empty() {
+            return 0;
+        }
+        let Some(core) = self.active.as_ref() else {
+            return 0;
+        };
+        let mut cursor = 0u64;
+        let mut to_close = Vec::new();
+        let mut active_ids = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let page = core.connection_page(cursor, 64);
+            if page.connections.is_empty() {
+                break;
+            }
+            for conn in &page.connections {
+                cursor = cursor.max(conn.id.get());
+                if conn.state != ConnectionState::Active {
+                    continue;
+                }
+                active_ids.insert(conn.id.get());
+                let tcp = conn.network == Network::Tcp;
+                let destination = match &conn.target.addr {
+                    TargetAddr::Ip(ip) => ip.to_string(),
+                    TargetAddr::Domain(host) => host.chars().take(253).collect(),
+                };
+                if let Some(meta) = self.flow_meta.lookup_or_pin(
+                    conn.id.get(),
+                    true,
+                    tcp,
+                    &destination,
+                    conn.target.port,
+                    conn.started_unix_ms,
+                ) && meta
+                    .target
+                    .as_deref()
+                    .is_some_and(|t| affected_groups.contains(t))
+                {
+                    to_close.push(conn.id);
+                }
+            }
+            if page.connections.len() < 64 {
+                break;
+            }
+        }
+        self.flow_meta.retain_pinned_ids(&active_ids);
+        let mut closed = 0usize;
+        for id in to_close {
+            if core.close_connection(id).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    pub(super) fn details(
+        &self,
+        after: Option<u64>,
+        offset: Option<usize>,
+        route_explanation: Option<vpn_ipc::RouteDecision>,
+    ) -> Box<Details> {
         let mut metrics = Metrics {
             connects: self.counts.connects,
             disconnects: self.counts.disconnects,
@@ -136,19 +253,37 @@ impl NetworkLifecycle {
                     .connection_page(after, 17)
                     .connections
                     .into_iter()
-                    .map(|c| Connection {
-                        id: c.id.get(),
-                        active: c.state == ConnectionState::Active,
-                        tcp: c.network == Network::Tcp,
-                        destination: match c.target.addr {
+                    .map(|c| {
+                        let tcp = c.network == Network::Tcp;
+                        let destination = match c.target.addr {
                             TargetAddr::Ip(ip) => ip.to_string(),
                             TargetAddr::Domain(host) => host.chars().take(253).collect(),
-                        },
-                        port: c.target.port,
-                        outbound: c.outbound_tag.map(|s| s.chars().take(256).collect()),
-                        started_unix_ms: c.started_unix_ms,
-                        sent: c.sent,
-                        received: c.received,
+                        };
+                        let port = c.target.port;
+                        let active = c.state == ConnectionState::Active;
+                        let meta = self.flow_meta.lookup_or_pin(
+                            c.id.get(),
+                            active,
+                            tcp,
+                            &destination,
+                            port,
+                            c.started_unix_ms,
+                        );
+                        Connection {
+                            id: c.id.get(),
+                            active,
+                            tcp,
+                            destination,
+                            port,
+                            outbound: tun_policy::clean_outbound_tag(c.outbound_tag),
+                            process: meta.as_ref().and_then(|m| m.process.clone()),
+                            rule_line: meta.as_ref().and_then(|m| m.rule_line),
+                            rule: meta.as_ref().and_then(|m| m.rule.clone()),
+                            target: meta.as_ref().and_then(|m| m.target.clone()),
+                            started_unix_ms: c.started_unix_ms,
+                            sent: c.sent,
+                            received: c.received,
+                        }
                     })
                     .collect();
             }
@@ -195,6 +330,17 @@ impl NetworkLifecycle {
             subscription: self.refresh_state.into(),
             last_refresh_unix: self.last_refresh,
             refresh_pending_reconnect: self.refresh_pending,
+            can_switch_mode: self.can_switch_mode(),
+            route_mode: self.route_mode(),
+            last_error: self.last_error.map(str::to_owned),
+            import_dns: self.config.remnawave.as_ref().is_some_and(|p| p.import_dns),
+            route_explanation,
+            app_rules: self
+                .app_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            kernel_offload_routes: self.kernel_offload.as_ref().map_or(0, |o| o.count()),
             metrics,
             connections,
             members,

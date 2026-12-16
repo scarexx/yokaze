@@ -1,7 +1,14 @@
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::Digest;
 use tokio::sync::Semaphore;
 use vpn_subscription::groups::RoutingSource;
 use vpn_vless::SocketProtector;
@@ -9,7 +16,9 @@ use xray_config::CoreConfig;
 use xray_core_rs::{TunFlowRouter, TunRouteAction, TunRouteInput};
 use xray_routing::Network;
 
-use super::owners::{Attribution, lookup_tcp, lookup_udp};
+use super::owners::{
+    Attribution, lookup_tcp_cached, lookup_tcp_fast_hit, lookup_udp_cached, lookup_udp_fast_hit,
+};
 use crate::{
     identity::ProcessIdentity,
     policy::{Egress, FlowPolicy, LivePolicy},
@@ -18,6 +27,208 @@ use crate::{
 
 const DIRECT: &str = "yokaze-direct";
 const NODE_PREFIX: &str = "yokaze-node:";
+const DNS_TAG_PREFIX: &str = "yokaze-dns:";
+const FLOW_META_CAPACITY: usize = 4096;
+const FLOW_META_PINNED_CAPACITY: usize = 8192;
+
+fn is_non_routable_destination(ip: IpAddr, has_domain: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
+                || (!has_domain && v4.octets()[0] == 0)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (!has_domain && v6.is_unspecified())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlowMeta {
+    pub process: Option<String>,
+    pub rule_line: Option<usize>,
+    pub rule: Option<String>,
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FlowMetaEntry {
+    tcp: bool,
+    dest_lower: String,
+    port: u16,
+    recorded_unix_ms: u64,
+    meta: FlowMeta,
+}
+
+#[derive(Default)]
+pub(crate) struct FlowMetaStore {
+    entries: Mutex<VecDeque<FlowMetaEntry>>,
+    pinned: Mutex<std::collections::HashMap<u64, FlowMeta>>,
+}
+
+impl FlowMetaStore {
+    pub(crate) fn record(&self, tcp: bool, dest: &str, port: u16, mut meta: FlowMeta) {
+        let dest_lower = normalize_dest(dest);
+        if dest_lower.is_empty() {
+            return;
+        }
+        meta.process = sanitize_process_name(meta.process.as_deref());
+        meta.rule = sanitize_label(meta.rule.as_deref(), 256);
+        meta.target = sanitize_label(meta.target.as_deref(), 256);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        while entries.len() >= FLOW_META_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(FlowMetaEntry {
+            tcp,
+            dest_lower,
+            port,
+            recorded_unix_ms: now_unix_ms(),
+            meta,
+        });
+    }
+
+    pub(crate) fn lookup(&self, tcp: bool, dest: &str, port: u16) -> Option<FlowMeta> {
+        let key = normalize_dest(dest);
+        if key.is_empty() {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.tcp == tcp && entry.port == port && entry.dest_lower == key)
+            .map(|entry| entry.meta.clone())
+    }
+
+    pub(crate) fn lookup_for_started(
+        &self,
+        tcp: bool,
+        dest: &str,
+        port: u16,
+        started_unix_ms: u64,
+    ) -> Option<FlowMeta> {
+        if started_unix_ms == 0 {
+            return self.lookup(tcp, dest, port);
+        }
+        let key = normalize_dest(dest);
+        if key.is_empty() {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(u64, &FlowMetaEntry)> = None;
+        for entry in entries.iter().rev() {
+            if entry.tcp == tcp && entry.port == port && entry.dest_lower == key {
+                let delta = entry.recorded_unix_ms.abs_diff(started_unix_ms);
+                if best.is_none_or(|(best_delta, _)| delta < best_delta) {
+                    best = Some((delta, entry));
+                }
+            }
+        }
+        best.map(|(_, entry)| entry.meta.clone())
+    }
+
+    /// Resolves metadata for a tracked connection `id`, pinning it while the connection
+    /// remains active so long-lived flows (Discord, Telegram, ChatGPT, games) never lose
+    /// their process/rule attribution when the short-term ring buffer rolls over.
+    pub(crate) fn lookup_or_pin(
+        &self,
+        conn_id: u64,
+        active: bool,
+        tcp: bool,
+        dest: &str,
+        port: u16,
+        started_unix_ms: u64,
+    ) -> Option<FlowMeta> {
+        {
+            let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = if active {
+                pinned.get(&conn_id).cloned()
+            } else {
+                pinned.remove(&conn_id)
+            } {
+                return Some(meta);
+            }
+        }
+        let found = self.lookup_for_started(tcp, dest, port, started_unix_ms)?;
+        if active {
+            let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            if pinned.len() < FLOW_META_PINNED_CAPACITY {
+                pinned.insert(conn_id, found.clone());
+            }
+        }
+        Some(found)
+    }
+
+    /// Removes pinned entries for connection IDs that are no longer active.
+    pub(crate) fn retain_pinned_ids(&self, active_ids: &std::collections::HashSet<u64>) {
+        let mut pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        pinned.retain(|id, _| active_ids.contains(id));
+    }
+
+    pub(crate) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+pub(crate) fn clean_outbound_tag(tag: Option<String>) -> Option<String> {
+    let raw = tag?;
+    let mapped = if raw == DIRECT {
+        "DIRECT"
+    } else if let Some(node) = raw.strip_prefix(NODE_PREFIX) {
+        node
+    } else {
+        raw.as_str()
+    };
+    sanitize_label(Some(mapped), 256)
+}
+
+fn normalize_dest(dest: &str) -> String {
+    dest.trim()
+        .trim_end_matches('.')
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(253)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn sanitize_process_name(name: Option<&str>) -> Option<String> {
+    let raw = name?.trim();
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+    sanitize_label(Some(base), 128)
+}
+
+fn sanitize_label(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +248,164 @@ pub struct TunPolicyConfig {
     pub gaming_apps: Vec<PathBuf>,
     #[serde(default)]
     pub services: BTreeMap<String, String>,
+    #[serde(default)]
+    pub domain_rules: Vec<vpn_ipc::DomainRule>,
+    #[serde(default)]
+    pub app_rules: Vec<vpn_ipc::AppRule>,
+}
+
+pub(crate) fn is_folder_app_rule(rule_app: &str) -> bool {
+    let trimmed = rule_app.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.ends_with(['\\', '/'])
+        || (trimmed.contains(['\\', '/']) && !trimmed.to_ascii_lowercase().ends_with(".exe"))
+}
+
+fn folder_rule_matches_path(folder_rule: &str, process_path: &str) -> bool {
+    let folder_norm = folder_rule
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_owned();
+    if folder_norm.is_empty() {
+        return false;
+    }
+    let path_norm = process_path.trim().replace('/', "\\");
+    path_norm.len() > folder_norm.len()
+        && path_norm.as_bytes()[folder_norm.len()] == b'\\'
+        && path_norm[..folder_norm.len()].eq_ignore_ascii_case(&folder_norm)
+}
+
+fn format_app_rule_label(rule_app: &str) -> String {
+    if is_folder_app_rule(rule_app) {
+        let trimmed = rule_app.trim().trim_end_matches(['\\', '/']);
+        let parts: Vec<&str> = trimmed
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let short = if parts.len() >= 2 {
+            format!("{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            trimmed.to_owned()
+        };
+        format!("Folder: {short}")
+    } else {
+        let short = rule_app.rsplit(['\\', '/']).next().unwrap_or(rule_app);
+        format!("App: {short}")
+    }
+}
+
+fn is_shared_root_directory(dir_lower: &str) -> bool {
+    let trimmed = dir_lower.trim_end_matches('\\');
+    let parts: Vec<&str> = trimmed.split('\\').filter(|p| !p.is_empty()).collect();
+    // Drive root (`c:`) or single top-level directory (`c:\windows`, `c:\program files`, `c:\tools`).
+    if parts.len() < 3 {
+        return true;
+    }
+    let last = *parts.last().unwrap_or(&"");
+    if matches!(
+        last,
+        "windows"
+            | "system32"
+            | "syswow64"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "programs"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "locallow"
+            | "downloads"
+            | "desktop"
+            | "documents"
+            | "temp"
+            | "tmp"
+            | "users"
+    ) {
+        return true;
+    }
+    // Reject `c:\windows\...` subtrees (system binaries must always match strictly).
+    if parts.get(1).is_some_and(|&p| p == "windows") {
+        return true;
+    }
+    // Reject direct user home root (`c:\users\<name>`).
+    if parts.len() == 3 && parts[1] == "users" {
+        return true;
+    }
+    false
+}
+
+/// For an `.exe` rule located inside an isolated application directory (e.g.
+/// `...\Programs\antigravity\Antigravity.exe` or `...\Steam\steam.exe`), matches
+/// nested child helper binaries inside subdirectories of that app folder (such as
+/// `...\antigravity\resources\bin\language_server.exe` or
+/// `...\Steam\bin\cef\cef.win7x64\steamwebhelper.exe`), without ever matching sibling
+/// executables in the same directory or binaries under shared OS/user folders.
+fn exe_rule_matches_nested_helper(rule_exe: &str, process_path: &str) -> bool {
+    let rule_norm = rule_exe.trim().replace('/', "\\");
+    let Some((dir, _file)) = rule_norm.rsplit_once('\\') else {
+        return false;
+    };
+    let dir_lower = dir.trim_end_matches('\\').to_ascii_lowercase();
+    if dir_lower.is_empty() || is_shared_root_directory(&dir_lower) {
+        return false;
+    }
+    let path_norm = process_path.trim().replace('/', "\\");
+    if path_norm.len() <= dir_lower.len() + 1 {
+        return false;
+    }
+    if path_norm.as_bytes()[dir_lower.len()] != b'\\'
+        || !path_norm[..dir_lower.len()].eq_ignore_ascii_case(&dir_lower)
+    {
+        return false;
+    }
+    // Require at least one nested subdirectory segment (`dir\<sub>\helper.exe`) so
+    // unrelated sibling executables in the same flat folder are never matched.
+    let relative = &path_norm[dir_lower.len() + 1..];
+    relative.contains('\\')
+}
+
+pub(crate) fn app_rule_matches(rule_app: &str, name: Option<&str>, path: Option<&str>) -> bool {
+    let pattern = rule_app.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if is_folder_app_rule(pattern) {
+        return path.is_some_and(|full| folder_rule_matches_path(pattern, full));
+    }
+    if pattern.contains(['\\', '/']) {
+        if let Some(full) = path
+            && (full.eq_ignore_ascii_case(pattern) || exe_rule_matches_nested_helper(pattern, full))
+        {
+            return true;
+        }
+        let pat_base = pattern.rsplit(['\\', '/']).next().unwrap_or(pattern);
+        name.is_some_and(|n| n.eq_ignore_ascii_case(pat_base))
+    } else {
+        if let Some(n) = name
+            && n.eq_ignore_ascii_case(pattern)
+        {
+            return true;
+        }
+        path.and_then(|p| p.rsplit(['\\', '/']).next())
+            .is_some_and(|base| base.eq_ignore_ascii_case(pattern))
+    }
+}
+
+pub(crate) fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
+    let d = domain.trim().trim_end_matches('.');
+    let s = suffix.trim().trim_start_matches('.').trim_end_matches('.');
+    if d.is_empty() || s.is_empty() || d.len() < s.len() {
+        return false;
+    }
+    if d.len() == s.len() {
+        return d.eq_ignore_ascii_case(s);
+    }
+    let split = d.len() - s.len();
+    d.as_bytes()[split - 1] == b'.' && d[split..].eq_ignore_ascii_case(s)
 }
 
 pub(crate) struct TunPolicy {
@@ -44,7 +413,13 @@ pub(crate) struct TunPolicy {
     gaming: Arc<std::sync::atomic::AtomicBool>,
     apps: Vec<PathBuf>,
     services: Arc<BTreeMap<String, String>>,
+    domain_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::DomainRule>>>,
+    app_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::AppRule>>>,
     owner_lookups: Arc<Semaphore>,
+    route_mode: Arc<std::sync::atomic::AtomicU8>,
+    flow_meta: Option<Arc<FlowMetaStore>>,
+    offload: Option<Arc<super::offload::KernelOffloadManager>>,
+    guard_apps_active: bool,
 }
 
 impl TunPolicy {
@@ -59,21 +434,716 @@ impl TunPolicy {
         self
     }
 
+    pub fn domain_rules(mut self, rules: Arc<std::sync::RwLock<Vec<vpn_ipc::DomainRule>>>) -> Self {
+        self.domain_rules = rules;
+        self
+    }
+
+    pub fn app_rules(mut self, rules: Arc<std::sync::RwLock<Vec<vpn_ipc::AppRule>>>) -> Self {
+        self.app_rules = rules;
+        self
+    }
+
+    pub fn route_mode(mut self, mode: Arc<std::sync::atomic::AtomicU8>) -> Self {
+        self.route_mode = mode;
+        self
+    }
+
+    pub(crate) fn flow_meta(mut self, store: Arc<FlowMetaStore>) -> Self {
+        self.flow_meta = Some(store);
+        self
+    }
+
+    pub(crate) fn kernel_offload(
+        mut self,
+        offload: Option<Arc<super::offload::KernelOffloadManager>>,
+    ) -> Self {
+        self.offload = offload;
+        self
+    }
+
+    pub(crate) fn guard_apps_active(mut self, active: bool) -> Self {
+        self.guard_apps_active = active;
+        self
+    }
+
     pub(crate) fn new(live: Arc<LivePolicy>) -> Self {
         Self {
             policy: FlowPolicy::Live(live),
             gaming: Arc::default(),
             apps: vec![],
             services: Arc::default(),
+            domain_rules: Arc::default(),
+            app_rules: Arc::default(),
             owner_lookups: Arc::new(Semaphore::new(8)),
+            route_mode: Arc::default(),
+            flow_meta: None,
+            offload: None,
+            guard_apps_active: false,
         }
     }
+
+    fn maybe_offload_direct(&self, flow: &TunRouteInput<'_>) {
+        let Some(mgr) = &self.offload else {
+            return;
+        };
+        if self.guard_apps_active {
+            return;
+        }
+        let mut candidates = [flow.destination.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED)];
+        let mut len = 1usize;
+        if let Some(resolved) = flow.ip
+            && resolved != candidates[0]
+        {
+            candidates[1] = resolved;
+            len = 2;
+        }
+        let _ = mgr.offload_ips(&candidates[..len]);
+    }
+
+    fn match_domain_rule(&self, domain: Option<&str>) -> Option<vpn_ipc::DomainRule> {
+        let host = domain?;
+        let rules = self.domain_rules.read().unwrap_or_else(|e| e.into_inner());
+        rules
+            .iter()
+            .find(|r| domain_matches_suffix(host, &r.suffix))
+            .cloned()
+    }
+
+    fn has_app_rules(&self) -> bool {
+        !self
+            .app_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn has_non_direct_app_rules(&self) -> bool {
+        self.app_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| !r.target.eq_ignore_ascii_case("DIRECT"))
+    }
+
+    fn has_direct_app_bypass(&self) -> bool {
+        let gaming =
+            self.gaming.load(std::sync::atomic::Ordering::Acquire) && !self.apps.is_empty();
+        gaming
+            || self
+                .app_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.target.eq_ignore_ascii_case("DIRECT"))
+    }
+
+    fn has_non_direct_service_rules(&self) -> bool {
+        self.services
+            .values()
+            .any(|target| !target.eq_ignore_ascii_case("DIRECT"))
+    }
+
+    /// Pure destination-IP `DIRECT` rules (`IP-CIDR`, `IP-CIDR6`, `GEOIP`, `IP-ASN`,
+    /// `RULE-SET` with `behavior: ipcidr`) can safely install global `/32` / `/128` host
+    /// offload routes whenever no kill-switch `guard_apps` or non-`DIRECT` per-app/service
+    /// rules could conflict with direct delivery. `DIRECT`-only app rules (e.g. `steam.exe`)
+    /// and Gaming Mode never conflict with `DIRECT` offload.
+    fn can_offload_pure_ip_direct(&self) -> bool {
+        !self.guard_apps_active
+            && !self.has_non_direct_app_rules()
+            && !self.has_non_direct_service_rules()
+    }
+
+    fn has_non_direct_game_launcher_app_rule(&self) -> bool {
+        const LAUNCHERS: &[&str] = &[
+            "steam",
+            "epicgames",
+            "epicwebhelper",
+            "battle.net",
+            "blizzard",
+            "agent.exe",
+            "eadesktop",
+            "eabackgroundservice",
+            "origin",
+            "xbox",
+            "galaxyclient",
+            "riotclient",
+            "ubisoft",
+            "upc.exe",
+        ];
+        self.app_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|r| !r.target.eq_ignore_ascii_case("DIRECT"))
+            .any(|r| {
+                let lower = r.app.to_ascii_lowercase();
+                LAUNCHERS.iter().any(|k| lower.contains(k))
+            })
+    }
+
+    fn can_offload_bulk_cdn_policy(&self) -> bool {
+        !self.guard_apps_active
+            && !self.has_non_direct_service_rules()
+            && !self.has_non_direct_game_launcher_app_rule()
+    }
+
+    /// Dedicated bulk game-download CDNs (e.g. `*.steamcontent.com`, Valve/Epic/Blizzard/EA/
+    /// Xbox/GOG/Riot content depots) can safely install `/32` / `/128` offload routes when
+    /// routed `DIRECT`, PROVIDED:
+    /// 1. No `guard_apps` kill-switch, non-`DIRECT` service rule, or non-`DIRECT` game-launcher
+    ///    app rule is active (unrelated VPN app rules such as `Antigravity.exe -> NL` do not
+    ///    block dedicated game download CDNs).
+    /// 2. The resolved IP is NOT a shared multi-tenant Anycast CDN IP (Cloudflare/Google/Fastly).
+    /// 3. Evaluating the subscription policy by IP alone does NOT route that IP to a proxy/reject.
+    fn can_offload_bulk_cdn_direct(
+        &self,
+        flow: &TunRouteInput<'_>,
+        rule_network: vpn_subscription::rules::Network,
+    ) -> bool {
+        if !self.can_offload_bulk_cdn_policy() {
+            return false;
+        }
+        let Some(domain) = flow.domain else {
+            return false;
+        };
+        if !is_bulk_game_cdn_domain(domain) {
+            return false;
+        }
+        let ip = flow.ip.unwrap_or_else(|| flow.destination.ip());
+        if is_shared_anycast_cdn_ip(ip) {
+            return false;
+        }
+        let ip_plan = self.policy.plan_resolved(
+            SocketAddr::new(ip, flow.destination.port()),
+            rule_network,
+            None,
+            Some(ip),
+            None,
+            None,
+            true,
+        );
+        !matches!(ip_plan.egress, Egress::Vless(_) | Egress::Reject(_))
+    }
+
+    fn match_app_rule(&self, name: Option<&str>, path: Option<&str>) -> Option<vpn_ipc::AppRule> {
+        if name.is_none() && path.is_none() {
+            return None;
+        }
+        let rules = self.app_rules.read().unwrap_or_else(|e| e.into_inner());
+        rules
+            .iter()
+            .find(|r| app_rule_matches(&r.app, name, path))
+            .cloned()
+    }
+
+    pub(crate) fn explain(
+        &self,
+        host: Option<&str>,
+        process: Option<&str>,
+        port: u16,
+        tcp: bool,
+    ) -> vpn_ipc::RouteDecision {
+        let revision = match &self.policy {
+            FlowPolicy::Live(live) => live.revision().unwrap_or(0),
+            FlowPolicy::Fixed(_, _) => 1,
+        };
+        match self.route_mode.load(std::sync::atomic::Ordering::Acquire) {
+            2 => {
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some("RouteMode::Direct".into()),
+                    provider: None,
+                    target: Some("DIRECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("DIRECT".into()),
+                };
+            }
+            1 => {
+                if let FlowPolicy::Live(live) = &self.policy {
+                    if let Some(node) = live.primary_node(!tcp) {
+                        let transport = live.transport_of(&node).map(str::to_owned);
+                        return vpn_ipc::RouteDecision {
+                            revision,
+                            rule_line: None,
+                            rule: Some("RouteMode::Global".into()),
+                            provider: None,
+                            target: Some(node.clone()),
+                            group: primary_group_name(live),
+                            node: Some(node),
+                            transport,
+                        };
+                    }
+                    return vpn_ipc::RouteDecision {
+                        revision,
+                        rule_line: None,
+                        rule: Some("RouteMode::Global".into()),
+                        provider: None,
+                        target: Some("REJECT".into()),
+                        group: primary_group_name(live),
+                        node: None,
+                        transport: Some("REJECT".into()),
+                    };
+                }
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some("RouteMode::Global".into()),
+                    provider: None,
+                    target: Some("REJECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("REJECT".into()),
+                };
+            }
+            _ => {}
+        }
+
+        let cleaned_host = host
+            .map(|h| h.trim().trim_end_matches('.'))
+            .filter(|h| !h.is_empty());
+        let parsed_ip = cleaned_host.and_then(|h| h.parse::<IpAddr>().ok());
+        let domain = if parsed_ip.is_some() {
+            None
+        } else {
+            cleaned_host
+        };
+        let destination =
+            SocketAddr::new(parsed_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), port);
+        let cleaned_process = process.map(str::trim).filter(|p| !p.is_empty());
+        let (process_name, process_path) = match cleaned_process {
+            Some(raw) if raw.contains(['\\', '/']) => (
+                raw.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()),
+                Some(raw),
+            ),
+            Some(raw) => (Some(raw), None),
+            None => (None, None),
+        };
+        let rule_network = if tcp {
+            vpn_subscription::rules::Network::Tcp
+        } else {
+            vpn_subscription::rules::Network::Udp
+        };
+
+        // Priority 01: User per-application rules (highest priority inside Rule mode).
+        if let Some(matched) = self.match_app_rule(process_name, process_path) {
+            let label = format_app_rule_label(&matched.app);
+            if matched.target.eq_ignore_ascii_case("DIRECT") {
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some(label),
+                    provider: None,
+                    target: Some("DIRECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("DIRECT".into()),
+                };
+            }
+            if matched.target.eq_ignore_ascii_case("REJECT") {
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some(label),
+                    provider: None,
+                    target: Some("REJECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("REJECT".into()),
+                };
+            }
+            if let FlowPolicy::Live(live) = &self.policy {
+                let resolved = if matched.target.eq_ignore_ascii_case("AUTO")
+                    || matched.target.eq_ignore_ascii_case("PROXY")
+                {
+                    live.primary_node(!tcp)
+                } else {
+                    live.resolve_target(&matched.target, !tcp)
+                        .or_else(|| live.primary_node(!tcp))
+                };
+                if let Some(node) = resolved {
+                    let transport = live.transport_of(&node).map(str::to_owned);
+                    return vpn_ipc::RouteDecision {
+                        revision,
+                        rule_line: None,
+                        rule: Some(label),
+                        provider: None,
+                        target: Some(matched.target),
+                        group: primary_group_name(live),
+                        node: Some(node),
+                        transport,
+                    };
+                }
+            }
+        }
+
+        // Priority 02: User service / domain overrides.
+        if let Some(matched) = self.match_domain_rule(domain) {
+            let label = format!("Service: {}", matched.service);
+            if matched.target.eq_ignore_ascii_case("DIRECT") {
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some(label),
+                    provider: None,
+                    target: Some("DIRECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("DIRECT".into()),
+                };
+            }
+            if matched.target.eq_ignore_ascii_case("REJECT") {
+                return vpn_ipc::RouteDecision {
+                    revision,
+                    rule_line: None,
+                    rule: Some(label),
+                    provider: None,
+                    target: Some("REJECT".into()),
+                    group: None,
+                    node: None,
+                    transport: Some("REJECT".into()),
+                };
+            }
+            if let FlowPolicy::Live(live) = &self.policy {
+                let resolved = if matched.target.eq_ignore_ascii_case("AUTO")
+                    || matched.target.eq_ignore_ascii_case("PROXY")
+                {
+                    live.primary_node(!tcp)
+                } else {
+                    live.resolve_target(&matched.target, !tcp)
+                        .or_else(|| live.primary_node(!tcp))
+                };
+                if let Some(node) = resolved {
+                    let transport = live.transport_of(&node).map(str::to_owned);
+                    return vpn_ipc::RouteDecision {
+                        revision,
+                        rule_line: None,
+                        rule: Some(label),
+                        provider: None,
+                        target: Some(matched.target),
+                        group: primary_group_name(live),
+                        node: Some(node),
+                        transport,
+                    };
+                }
+            }
+        }
+
+        let mut plan = self.policy.plan(
+            destination,
+            rule_network,
+            domain,
+            parsed_ip,
+            process_name,
+            process_path,
+        );
+        let gaming =
+            self.gaming.load(std::sync::atomic::Ordering::Acquire) && !self.apps.is_empty();
+        // An explicit rejection always wins, including over a gaming exception.
+        if gaming
+            && !matches!(plan.egress, Egress::Reject(_))
+            && cleaned_process.is_some_and(|proc_input| self.matches_gaming_input(proc_input))
+        {
+            return vpn_ipc::RouteDecision {
+                revision: plan.decision.revision,
+                rule_line: None,
+                rule: Some("Gaming Mode".into()),
+                provider: None,
+                target: Some("DIRECT".into()),
+                group: None,
+                node: None,
+                transport: Some("DIRECT".into()),
+            };
+        }
+
+        match plan.egress {
+            Egress::Direct | Egress::Dns(_) => plan.decision,
+            Egress::Vless(_) => {
+                if !tcp
+                    && matches!(
+                        &self.policy,
+                        FlowPolicy::Live(live)
+                            if plan
+                                .decision
+                                .node
+                                .as_deref()
+                                .is_some_and(|node| live.udp_disabled(node))
+                    )
+                {
+                    plan.decision.node = None;
+                    plan.decision.transport = Some("udp_disabled".into());
+                }
+                plan.decision
+            }
+            Egress::Reject(reason) => {
+                if plan.decision.rule.is_none() {
+                    plan.decision.rule = Some(reason.into());
+                }
+                plan.decision
+            }
+        }
+    }
+
+    fn matches_gaming_path(&self, image: &str) -> bool {
+        self.apps.iter().any(|app| {
+            app.to_str()
+                .is_some_and(|path| path.eq_ignore_ascii_case(image))
+        })
+    }
+
+    fn matches_gaming_input(&self, input: &str) -> bool {
+        if input.contains(['\\', '/']) {
+            self.matches_gaming_path(input)
+        } else {
+            self.apps.iter().any(|app| {
+                app.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(input))
+            })
+        }
+    }
+
+    fn record_flow_meta(&self, flow: &TunRouteInput<'_>, meta: FlowMeta) {
+        let Some(store) = &self.flow_meta else {
+            return;
+        };
+        let tcp = flow.network == Network::Tcp;
+        let port = flow.destination.port();
+        if let Some(domain) = flow.domain {
+            store.record(tcp, domain, port, meta.clone());
+        }
+        let dest_ip = flow.destination.ip();
+        if !dest_ip.is_unspecified() || flow.domain.is_none() {
+            store.record(tcp, &dest_ip.to_string(), port, meta.clone());
+        }
+        if let Some(resolved_ip) = flow.ip
+            && !resolved_ip.is_unspecified()
+            && resolved_ip != dest_ip
+        {
+            store.record(tcp, &resolved_ip.to_string(), port, meta);
+        }
+    }
+
+    async fn lookup_owner(
+        &self,
+        flow: &TunRouteInput<'_>,
+        required: bool,
+        lookup_services: bool,
+    ) -> Option<(ProcessIdentity, Option<String>)> {
+        let Some(source) = flow.source else {
+            return if required {
+                None
+            } else {
+                Some(Default::default())
+            };
+        };
+        let destination = flow.listener.unwrap_or(flow.destination);
+        let network = flow.network;
+        let cache_ttl = if required {
+            std::time::Duration::from_millis(5)
+        } else {
+            std::time::Duration::from_millis(20)
+        };
+        // Zero-syscall synchronous fast path: when a recent coalesced socket snapshot
+        // already has this exact 4-tuple (or UDP socket) AND the PID image is warm,
+        // avoid `spawn_blocking`, semaphore contention, and Win32 calls completely.
+        if !lookup_services && !required {
+            let fast = match network {
+                Network::Tcp => lookup_tcp_fast_hit(source, destination, cache_ttl),
+                Network::Udp => lookup_udp_fast_hit(source, cache_ttl),
+            };
+            if let Some(owner) = fast {
+                match owner {
+                    Attribution::Known { pid } => {
+                        if let Some(id) = ProcessIdentity::image_from_pid_cached_fast(pid.into()) {
+                            return Some((id, None));
+                        }
+                    }
+                    Attribution::Missing | Attribution::Ambiguous => {
+                        return Some(Default::default());
+                    }
+                }
+            }
+        }
+        let Ok(permit) = self.owner_lookups.clone().try_acquire_owned() else {
+            return if required {
+                None
+            } else {
+                Some(Default::default())
+            };
+        };
+        let services = lookup_services.then(|| self.services.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let owner = match network {
+                Network::Tcp => lookup_tcp_cached(source, destination, cache_ttl),
+                Network::Udp => lookup_udp_cached(source, cache_ttl),
+            };
+            match owner {
+                Ok(Attribution::Known { pid }) => {
+                    let identity = if required {
+                        ProcessIdentity::image_from_pid(pid.into())
+                    } else {
+                        ProcessIdentity::image_from_pid_fast(pid.into())
+                    };
+                    (
+                        identity,
+                        services.as_deref().and_then(|map| service_target(pid, map)),
+                    )
+                }
+                _ => Default::default(),
+            }
+        })
+        .await
+        .unwrap_or_default();
+        Some(result)
+    }
+}
+
+const BULK_GAME_CDN_SUFFIXES: &[&str] = &[
+    // Valve / Steam dedicated content depots & static media caches
+    "steamcontent.com",
+    "steamstatic.com",
+    // Epic Games dedicated content download hosts
+    "epicgames-download1.akamaized.net",
+    "download.epicgames.com",
+    "download2.epicgames.com",
+    "download3.epicgames.com",
+    "download4.epicgames.com",
+    // Blizzard / Battle.net dedicated patch & game download CDNs
+    "blzddist1-a.akamaihd.net",
+    "blzddist2-a.akamaihd.net",
+    "blzddist3-a.akamaihd.net",
+    "level3.blizzard.com",
+    "cdn.blz-contentstack.com",
+    // EA / Origin dedicated content download CDNs
+    "origin-a.akamaihd.net",
+    "ssl-lvlt.cdn.ea.com",
+    "lvlt.cdn.ea.com",
+    // Xbox / Microsoft Store game download CDNs
+    "assets1.xboxlive.com",
+    "assets2.xboxlive.com",
+    "dlassets.xboxlive.com",
+    "dlassets2.xboxlive.com",
+    "xvcf1.xboxlive.com",
+    "xvcf2.xboxlive.com",
+    // GOG dedicated content download CDNs
+    "gog-cdn-l3.gog.com",
+    "cdn-hw.gog.com",
+    // Riot Games dedicated patcher CDNs
+    "lol.secure.dyn.riotcdn.net",
+    "valorant.secure.dyn.riotcdn.net",
+    "ks-foundation.dyn.riotcdn.net",
+];
+
+fn is_bulk_game_cdn_domain(domain: &str) -> bool {
+    let host = domain.trim().trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    BULK_GAME_CDN_SUFFIXES.iter().any(|suffix| {
+        host.eq_ignore_ascii_case(suffix)
+            || (host.len() > suffix.len()
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+    })
+}
+
+/// Returns `true` for shared multi-tenant Anycast CDN ranges (Cloudflare, Google, Fastly)
+/// where co-hosted blocked sites or Discord/ChatGPT may share the exact same IPv4/IPv6 edge
+/// as a game download host (e.g. `cloudflare.steamcontent.com`). Global `/32` offload must
+/// never install a direct host route for these ranges on domain-based CDN matches.
+fn is_shared_anycast_cdn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            // Cloudflare IPv4 prefixes (https://www.cloudflare.com/ips-v4/)
+            (a == 104 && (16..=31).contains(&b))
+                || (a == 172 && (64..=71).contains(&b))
+                || (a == 162 && (158..=159).contains(&b))
+                || (a == 188 && b == 114 && (96..=99).contains(&c))
+                || (a == 198 && b == 41 && c >= 128)
+                || (a == 190 && b == 93 && (240..=255).contains(&c))
+                || (a == 197 && b == 234 && (240..=243).contains(&c))
+                || (a == 103 && b == 21 && (244..=247).contains(&c))
+                || (a == 103 && b == 22 && (200..=203).contains(&c))
+                || (a == 103 && b == 31 && (4..=7).contains(&c))
+                || (a == 141 && b == 101 && (64..=127).contains(&c))
+                || (a == 108 && b == 162 && (192..=255).contains(&c))
+                || (a == 131 && b == 0 && (72..=75).contains(&c))
+                || (a == 173 && b == 245 && (48..=63).contains(&c))
+                // Google global edge prefixes
+                || (a == 142 && (250..=251).contains(&b))
+                || (a == 172 && b == 217)
+                || (a == 216 && b == 58 && (192..=223).contains(&c))
+                || (a == 74 && b == 125)
+                // Fastly shared Anycast prefixes
+                || (a == 151 && b == 101)
+                || (a == 199 && b == 232)
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, ..] = v6.segments();
+            // Cloudflare IPv6 prefixes
+            (s0 == 0x2606 && s1 == 0x4700)
+                || (s0 == 0x2803 && s1 == 0xf800)
+                || (s0 == 0x2400 && s1 == 0xcb00)
+                || (s0 == 0x2405 && (s1 == 0xb500 || s1 == 0x8100))
+                || (s0 == 0x2a06 && (s1 & 0xfff8) == 0x98c0)
+                || (s0 == 0x2c0f && s1 == 0xf248)
+                // Google IPv6 prefixes
+                || (s0 == 0x2607 && s1 == 0xf8b0)
+                || (s0 == 0x2a00 && s1 == 0x1450)
+                // Fastly IPv6 prefixes
+                || (s0 == 0x2a04 && (s1 == 0x4e40 || s1 == 0x4e42))
+        }
+    }
+}
+
+fn primary_group_name(live: &LivePolicy) -> Option<String> {
+    let mut first_group = None;
+    let mut offset = 0;
+    loop {
+        let page = live.members(offset);
+        let more = page.len() > 16;
+        for row in page.into_iter().take(16) {
+            if first_group.is_none() {
+                first_group = Some(row.group.clone());
+            }
+            if row.kind == "select" {
+                return Some(row.group);
+            }
+        }
+        if !more {
+            break;
+        }
+        offset += 16;
+    }
+    first_group
 }
 
 #[async_trait::async_trait]
 impl TunFlowRouter for TunPolicy {
     fn real_dns(&self, domain: &str) -> bool {
-        matches!(&self.policy,FlowPolicy::Live(p) if p.real_dns(domain))
+        match self.route_mode.load(std::sync::atomic::Ordering::Acquire) {
+            2 => return true,
+            1 => return false,
+            _ => {}
+        }
+        if let Some(matched) = self.match_domain_rule(Some(domain)) {
+            return matched.target.eq_ignore_ascii_case("DIRECT");
+        }
+        if is_bulk_game_cdn_domain(domain)
+            && self.can_offload_bulk_cdn_policy()
+            && (self.policy.is_direct_for_bulk_cdn(domain)
+                || (self.has_direct_app_bypass()
+                    && !self.policy.explicitly_non_direct_domain(domain)))
+        {
+            return true;
+        }
+        matches!(&self.policy, FlowPolicy::Live(p) if p.real_dns(domain))
     }
     fn dns_policy(&self, domain: &str) -> Option<usize> {
         match &self.policy {
@@ -87,11 +1157,205 @@ impl TunFlowRouter for TunPolicy {
             _ => &[],
         }
     }
+    fn dns_rcode(&self, domain: &str) -> Option<u8> {
+        match &self.policy {
+            FlowPolicy::Live(p) => p.dns_rcode(domain),
+            _ => None,
+        }
+    }
+    fn dns_outbound_tag(&self, dns_tag: &str) -> Option<String> {
+        let target = dns_tag.strip_prefix(DNS_TAG_PREFIX)?;
+        if target == "DIRECT" {
+            return Some(DIRECT.into());
+        }
+        match &self.policy {
+            FlowPolicy::Live(p) => match p.resolve_dns_target(target)? {
+                crate::policy::ResolvedTarget::Direct => Some(DIRECT.into()),
+                crate::policy::ResolvedTarget::Node(node) => Some(node_tag(&node)),
+            },
+            _ => None,
+        }
+    }
+    fn fake_ip_ipv6_pool(&self) -> Option<(std::net::Ipv6Addr, u8)> {
+        match &self.policy {
+            FlowPolicy::Live(p) => p.fake_ip_ipv6_pool,
+            _ => None,
+        }
+    }
+    fn disable_ipv6_dns(&self) -> bool {
+        match &self.policy {
+            FlowPolicy::Live(p) => !p.filter.ipv6_enabled,
+            _ => false,
+        }
+    }
     async fn route(&self, flow: TunRouteInput<'_>) -> TunRouteAction {
+        if is_non_routable_destination(flow.destination.ip(), flow.domain.is_some()) {
+            return TunRouteAction::Reject;
+        }
+        match self.route_mode.load(std::sync::atomic::Ordering::Acquire) {
+            2 => {
+                if self.flow_meta.is_some() {
+                    let process = if flow.source.is_some() {
+                        self.lookup_owner(&flow, false, false)
+                            .await
+                            .and_then(|(id, _)| sanitize_process_name(id.name()))
+                    } else {
+                        None
+                    };
+                    self.record_flow_meta(
+                        &flow,
+                        FlowMeta {
+                            process,
+                            rule_line: None,
+                            rule: Some("RouteMode::Direct".into()),
+                            target: Some("DIRECT".into()),
+                        },
+                    );
+                }
+                self.maybe_offload_direct(&flow);
+                return TunRouteAction::Outbound(DIRECT.into());
+            }
+            1 => {
+                if let FlowPolicy::Live(live) = &self.policy
+                    && let Some(node) = live.primary_node(flow.network == Network::Udp)
+                {
+                    if self.flow_meta.is_some() {
+                        let process = if flow.source.is_some() {
+                            self.lookup_owner(&flow, false, false)
+                                .await
+                                .and_then(|(id, _)| sanitize_process_name(id.name()))
+                        } else {
+                            None
+                        };
+                        self.record_flow_meta(
+                            &flow,
+                            FlowMeta {
+                                process,
+                                rule_line: None,
+                                rule: Some("RouteMode::Global".into()),
+                                target: Some(node.clone()),
+                            },
+                        );
+                    }
+                    return TunRouteAction::Outbound(node_tag(&node));
+                }
+                // Fail closed in Global mode when no eligible proxy node is available
+                // instead of falling through to DIRECT rules.
+                return TunRouteAction::Reject;
+            }
+            _ => {}
+        }
         let rule_network = match flow.network {
             Network::Tcp => vpn_subscription::rules::Network::Tcp,
             Network::Udp => vpn_subscription::rules::Network::Udp,
         };
+        let mut cached_owner: Option<(ProcessIdentity, Option<String>)> = None;
+        // Priority 01: User per-application rules (instant IPC split-tunneling).
+        if self.has_app_rules()
+            && flow.source.is_some()
+            && let Some((identity, svc)) = self.lookup_owner(&flow, false, false).await
+        {
+            if let Some(matched) = self.match_app_rule(identity.name(), identity.image.as_deref()) {
+                let rule_label = format_app_rule_label(&matched.app);
+                let process = sanitize_process_name(identity.name());
+                if matched.target.eq_ignore_ascii_case("DIRECT") {
+                    if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                        self.maybe_offload_direct(&flow);
+                    }
+                    self.record_flow_meta(
+                        &flow,
+                        FlowMeta {
+                            process,
+                            rule_line: None,
+                            rule: Some(rule_label),
+                            target: Some("DIRECT".into()),
+                        },
+                    );
+                    return TunRouteAction::Outbound(DIRECT.into());
+                }
+                if matched.target.eq_ignore_ascii_case("REJECT") {
+                    return TunRouteAction::Reject;
+                }
+                if let FlowPolicy::Live(live) = &self.policy {
+                    let udp = flow.network == Network::Udp;
+                    let node = if matched.target.eq_ignore_ascii_case("AUTO")
+                        || matched.target.eq_ignore_ascii_case("PROXY")
+                    {
+                        live.primary_node(udp)
+                    } else {
+                        live.resolve_target(&matched.target, udp)
+                            .or_else(|| live.primary_node(udp))
+                    };
+                    if let Some(node) = node {
+                        self.record_flow_meta(
+                            &flow,
+                            FlowMeta {
+                                process,
+                                rule_line: None,
+                                rule: Some(rule_label),
+                                target: Some(node.clone()),
+                            },
+                        );
+                        return TunRouteAction::Outbound(node_tag(&node));
+                    }
+                }
+            }
+            cached_owner = Some((identity, svc));
+        }
+        // Priority 02: User service / domain overrides.
+        if let Some(matched) = self.match_domain_rule(flow.domain) {
+            let rule_label = format!("Service: {}", matched.service);
+            let process = if let Some((id, _)) = &cached_owner {
+                sanitize_process_name(id.name())
+            } else if self.flow_meta.is_some() && flow.source.is_some() {
+                self.lookup_owner(&flow, false, false)
+                    .await
+                    .and_then(|(id, _)| sanitize_process_name(id.name()))
+            } else {
+                None
+            };
+            if matched.target.eq_ignore_ascii_case("DIRECT") {
+                if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                    self.maybe_offload_direct(&flow);
+                }
+                self.record_flow_meta(
+                    &flow,
+                    FlowMeta {
+                        process,
+                        rule_line: None,
+                        rule: Some(rule_label),
+                        target: Some("DIRECT".into()),
+                    },
+                );
+                return TunRouteAction::Outbound(DIRECT.into());
+            }
+            if matched.target.eq_ignore_ascii_case("REJECT") {
+                return TunRouteAction::Reject;
+            }
+            if let FlowPolicy::Live(live) = &self.policy {
+                let udp = flow.network == Network::Udp;
+                let node = if matched.target.eq_ignore_ascii_case("AUTO")
+                    || matched.target.eq_ignore_ascii_case("PROXY")
+                {
+                    live.primary_node(udp)
+                } else {
+                    live.resolve_target(&matched.target, udp)
+                        .or_else(|| live.primary_node(udp))
+                };
+                if let Some(node) = node {
+                    self.record_flow_meta(
+                        &flow,
+                        FlowMeta {
+                            process,
+                            rule_line: None,
+                            rule: Some(rule_label),
+                            target: Some(node.clone()),
+                        },
+                    );
+                    return TunRouteAction::Outbound(node_tag(&node));
+                }
+            }
+        }
         let mut plan = self.policy.plan(
             flow.destination,
             rule_network,
@@ -102,71 +1366,100 @@ impl TunFlowRouter for TunPolicy {
         );
         let gaming =
             self.gaming.load(std::sync::atomic::Ordering::Acquire) && !self.apps.is_empty();
-        if gaming
+        let needs_process_for_policy = gaming
             || !self.services.is_empty()
-            || matches!(plan.egress, Egress::Reject("rule_needs_process"))
-        {
-            let Some(source) = flow.source else {
-                return TunRouteAction::Reject;
+            || matches!(plan.egress, Egress::Reject("rule_needs_process"));
+        let mut process = None;
+        if needs_process_for_policy {
+            let strict_owner = gaming || !self.services.is_empty();
+            let (identity, service) = match self
+                .lookup_owner(&flow, strict_owner, !self.services.is_empty())
+                .await
+            {
+                Some(pair) => pair,
+                None if strict_owner => return TunRouteAction::Reject,
+                None => Default::default(),
             };
-            let Ok(permit) = self.owner_lookups.clone().try_acquire_owned() else {
-                return TunRouteAction::Reject;
-            };
-            let destination = flow.listener.unwrap_or(flow.destination);
-            let network = flow.network;
-            let services = self.services.clone();
-            let (identity, service) = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let owner = match network {
-                    Network::Tcp => lookup_tcp(source, destination),
-                    Network::Udp => lookup_udp(source),
-                };
-                match owner {
-                    Ok(Attribution::Known { pid }) => (
-                        ProcessIdentity::from_pid(pid.into()),
-                        service_target(pid, &services),
-                    ),
-                    _ => Default::default(),
-                }
-            })
-            .await
-            .unwrap_or_default();
-            plan = self.policy.plan(
+            process = sanitize_process_name(identity.name());
+            plan = self.policy.plan_resolved(
                 flow.destination,
                 rule_network,
                 flow.domain,
                 flow.ip,
                 identity.name(),
                 identity.image.as_deref(),
+                true,
             );
             // An explicit rejection always wins, including over a gaming exception.
             if !matches!(plan.egress, Egress::Reject(_)) {
                 if let Some(target) = service {
                     if target == "DIRECT" {
+                        self.record_flow_meta(
+                            &flow,
+                            FlowMeta {
+                                process,
+                                rule_line: None,
+                                rule: Some("ServiceOverride".into()),
+                                target: Some(target),
+                            },
+                        );
                         return TunRouteAction::Outbound(DIRECT.into());
                     }
                     if let FlowPolicy::Live(live) = &self.policy
                         && let Some(node) =
                             live.resolve_target(&target, flow.network == Network::Udp)
                     {
+                        self.record_flow_meta(
+                            &flow,
+                            FlowMeta {
+                                process,
+                                rule_line: None,
+                                rule: Some("ServiceOverride".into()),
+                                target: Some(target),
+                            },
+                        );
                         return TunRouteAction::Outbound(node_tag(&node));
                     }
                     return TunRouteAction::Reject;
                 }
                 if gaming
-                    && identity.image.as_ref().is_some_and(|image| {
-                        self.apps.iter().any(|app| {
-                            app.to_str()
-                                .is_some_and(|path| path.eq_ignore_ascii_case(image))
-                        })
-                    })
+                    && identity
+                        .image
+                        .as_deref()
+                        .is_some_and(|image| self.matches_gaming_path(image))
                 {
+                    if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                        self.maybe_offload_direct(&flow);
+                    }
+                    self.record_flow_meta(
+                        &flow,
+                        FlowMeta {
+                            process,
+                            rule_line: None,
+                            rule: Some("Gaming Mode".into()),
+                            target: Some("DIRECT".into()),
+                        },
+                    );
                     return TunRouteAction::Outbound(DIRECT.into());
                 }
             }
         }
-        match plan.egress {
-            Egress::Direct => TunRouteAction::Outbound(DIRECT.into()),
+        let action = match plan.egress {
+            Egress::Direct => {
+                // Install global `/32` / `/128` host offload routes only for:
+                // 1. Pure destination-IP rules (`IP-CIDR`, `IP-CIDR6`, `GEOIP`, `IP-ASN`,
+                //    `RULE-SET` with `behavior: ipcidr`) when no `guard_apps` or non-`DIRECT`
+                //    per-app/service rules could conflict.
+                // 2. Dedicated bulk game-download CDNs (`*.steamcontent.com`, etc.) whose
+                //    resolved IP is NOT a shared Anycast CDN and NOT proxied by IP policy.
+                if (plan.pure_ip_rule && self.can_offload_pure_ip_direct())
+                    || self.can_offload_bulk_cdn_direct(&flow, rule_network)
+                {
+                    self.maybe_offload_direct(&flow);
+                }
+                TunRouteAction::Outbound(DIRECT.into())
+            }
+            Egress::Dns(node) => TunRouteAction::Outbound(node_tag(&node)),
             Egress::Vless(_) => plan
                 .decision
                 .node
@@ -177,8 +1470,75 @@ impl TunFlowRouter for TunPolicy {
                 }),
             Egress::Reject("rule_needs_ip") => TunRouteAction::Resolve,
             Egress::Reject(_) => TunRouteAction::Reject,
+        };
+        if matches!(action, TunRouteAction::Outbound(_)) && self.flow_meta.is_some() {
+            if !needs_process_for_policy && flow.source.is_some() {
+                process = self
+                    .lookup_owner(&flow, false, false)
+                    .await
+                    .and_then(|(id, _)| sanitize_process_name(id.name()));
+            }
+            self.record_flow_meta(
+                &flow,
+                FlowMeta {
+                    process,
+                    rule_line: plan.decision.rule_line,
+                    rule: plan.decision.rule.clone(),
+                    target: plan.decision.target.clone(),
+                },
+            );
+        }
+        action
+    }
+}
+
+pub(crate) fn load_offline_policy(
+    options: &TunPolicyConfig,
+    selected_profile: &str,
+    gaming: Arc<std::sync::atomic::AtomicBool>,
+    route_mode: Arc<std::sync::atomic::AtomicU8>,
+    domain_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::DomainRule>>>,
+    app_rules: Arc<std::sync::RwLock<Vec<vpn_ipc::AppRule>>>,
+) -> io::Result<TunPolicy> {
+    let profile = if selected_profile == "default" {
+        &options.profile
+    } else {
+        options
+            .profiles
+            .get(selected_profile)
+            .ok_or_else(|| io::Error::other("unknown Remnawave profile"))?
+    };
+    let source = RoutingSource::open(profile)?;
+    let mut paths = options.mrs.clone();
+    if let Some(cache) = &options.provider_cache {
+        for spec in source.remote_providers()? {
+            if paths.contains_key(&spec.name) {
+                continue;
+            }
+            let identity = serde_json::to_vec(&(&spec.name, &spec.url, &spec.proxy))?;
+            let path = cache.join(format!(
+                "{:x}.{}",
+                sha2::Sha256::digest(identity),
+                spec.format.extension()
+            ));
+            if path.is_file() {
+                paths.insert(spec.name, path);
+            }
         }
     }
+    let live = Arc::new(LivePolicy::from_compiled(
+        source.compiled_outbounds()?,
+        options.selections.as_deref(),
+        false,
+        None,
+        source.udp_disabled_nodes(),
+    )?);
+    live.publish(source.rules(&paths)?, 1);
+    Ok(TunPolicy::new(live)
+        .applications(options, gaming)
+        .domain_rules(domain_rules)
+        .app_rules(app_rules)
+        .route_mode(route_mode))
 }
 
 pub(crate) async fn prepare(
@@ -204,7 +1564,49 @@ pub(super) async fn prepare_source(
     core: &mut CoreConfig,
     protection: Option<Arc<dyn SocketProtector>>,
 ) -> io::Result<(Arc<LivePolicy>, Option<ProviderManager>)> {
-    let outbounds = source.outbounds()?;
+    let mut excluded_builder = xray_config::DomainMatcherSet::builder();
+    for entry in source.sniffer_skip_domains() {
+        let matcher = match entry {
+            vpn_subscription::SnifferSkipDomain::Suffix(domain) => {
+                xray_config::DomainMatcher::Suffix(domain)
+            }
+            vpn_subscription::SnifferSkipDomain::Full(domain) => {
+                xray_config::DomainMatcher::Full(domain)
+            }
+        };
+        excluded_builder.insert(&matcher, xray_config::DomainNameMode::Routing);
+    }
+    let domains_excluded = excluded_builder.build().unwrap_or_default();
+    for inbound in &mut core.inbounds {
+        if inbound.sniffing.is_none() {
+            inbound.sniffing = Some(xray_config::InboundSniffingConfig {
+                enabled: true,
+                dest_override: vec![
+                    xray_config::SniffingDestination::Http,
+                    xray_config::SniffingDestination::Tls,
+                    xray_config::SniffingDestination::Quic,
+                ],
+                metadata_only: false,
+                route_only: true,
+                domains_excluded: domains_excluded.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    let compiled = source.compiled_outbounds()?;
+    let initial_selections = options
+        .selections
+        .as_deref()
+        .and_then(|path| {
+            path.try_exists()
+                .ok()
+                .filter(|exists| *exists)
+                .map(|_| path)
+        })
+        .and_then(|path| crate::policy::read_selections(path).ok())
+        .unwrap_or_default();
+    let empty_health = Default::default();
+    let empty_auto = Default::default();
     let mut generated = vec![json!({"tag": DIRECT, "protocol": "freedom"})];
     if core.outbounds.iter().any(|value| {
         value
@@ -216,10 +1618,42 @@ pub(super) async fn prepare_source(
             "core profile uses a reserved Yokaze outbound tag",
         ));
     }
-    for (name, value) in &outbounds.1 {
+    for (name, value) in &compiled.xray_nodes {
         let mut outbound = value.clone();
         outbound["tag"] = json!(node_tag(name));
+        if let Some(raw_detour) = outbound
+            .pointer("/streamSettings/sockopt/dialerProxy")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            let resolved_tag = if raw_detour.eq_ignore_ascii_case("DIRECT")
+                || compiled.direct_nodes.contains(&raw_detour)
+            {
+                DIRECT.to_owned()
+            } else if compiled.xray_nodes.contains_key(&raw_detour)
+                || compiled.awg_nodes.contains_key(&raw_detour)
+            {
+                node_tag(&raw_detour)
+            } else if let Some(member) = compiled.groups.resolve(
+                &raw_detour,
+                &initial_selections,
+                &empty_health,
+                &empty_auto,
+            ) {
+                if member == "DIRECT" || compiled.direct_nodes.contains(member) {
+                    DIRECT.to_owned()
+                } else {
+                    node_tag(member)
+                }
+            } else {
+                node_tag(&raw_detour)
+            };
+            outbound["streamSettings"]["sockopt"]["dialerProxy"] = json!(resolved_tag);
+        }
         generated.push(outbound);
+    }
+    for name in &compiled.dns_nodes {
+        generated.push(json!({"tag": node_tag(name), "protocol": "dns"}));
     }
     let mut config = json!({"outbounds": generated});
     if options.import_dns {
@@ -242,9 +1676,12 @@ pub(super) async fn prepare_source(
     core.outbounds.extend(parsed.config.outbounds);
     if options.import_dns {
         core.dns = parsed.config.dns;
+        core.dns.enable_parallel_query = true;
+        core.dns.serve_stale = true;
+        core.dns.serve_expired_ttl = 3600;
     }
-    let mut live = LivePolicy::from_nodes(
-        outbounds,
+    let mut live = LivePolicy::from_compiled(
+        compiled,
         options.selections.as_deref(),
         false,
         protection,
@@ -253,31 +1690,55 @@ pub(super) async fn prepare_source(
     if options.import_dns {
         live.filter = source.import_dns()?;
         let dns = source.dns().unwrap();
-        let stage = |servers: &Value| -> io::Result<xray_config::DnsConfig> {
+        if dns.get("enhanced-mode").and_then(Value::as_str) == Some("fake-ip") {
+            let pool = normalize_fake_ip_range(
+                dns.get("fake-ip-range")
+                    .and_then(Value::as_str)
+                    .unwrap_or("198.18.0.0/16"),
+            );
+            live.fake_ip_ipv4_pool = pool.parse::<ipnet::Ipv4Net>().ok();
+        }
+        live.fake_ip_ipv6_pool = parse_fake_ip_ipv6_pool(dns)?;
+        let query_strategy = if dns.get("ipv6") == Some(&Value::Bool(false)) {
+            "UseIPv4"
+        } else {
+            "UseIP"
+        };
+        let stage = |servers: &Value, bootstrap: bool| -> io::Result<xray_config::DnsConfig> {
             let invalid = || io::Error::other("invalid DNS resolver stage");
-            if servers
+            let list = servers
                 .as_array()
-                .is_none_or(|v| v.is_empty() || v.iter().any(|s| !s.is_string()))
-            {
-                return Err(invalid());
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?;
+            let mut translated = Vec::with_capacity(list.len());
+            for entry in list {
+                let raw = entry.as_str().ok_or_else(invalid)?;
+                translated.push(compile_dns_server(raw, bootstrap)?);
             }
-            let raw = json!({"dns":{"servers":servers,"queryStrategy":if dns.get("ipv6")==Some(&Value::Bool(false)){"UseIPv4"}else{"UseIP"}},"outbounds":[{"protocol":"freedom"}]});
+            let raw = json!({
+                "dns": {"servers": translated, "queryStrategy": query_strategy},
+                "outbounds": [{"protocol": "freedom"}]
+            });
             let parsed = xray_config::parse_xray_json(&raw.to_string()).map_err(|_| invalid())?;
             if !parsed.diagnostics.is_empty() {
                 return Err(invalid());
             }
-            Ok(parsed.config.dns)
+            let mut dns_cfg = parsed.config.dns;
+            dns_cfg.enable_parallel_query = true;
+            dns_cfg.serve_stale = true;
+            dns_cfg.serve_expired_ttl = 3600;
+            Ok(dns_cfg)
         };
         for key in ["default-nameserver", "proxy-server-nameserver"] {
             if let Some(servers) = dns.get(key) {
-                live.bootstrap.push(stage(servers)?);
+                live.bootstrap.push(stage(servers, true)?);
             }
         }
         if live.filter.policies.len() > 128 {
             return Err(io::Error::other("too many DNS policies"));
         }
         for (_, addresses) in &live.filter.policies {
-            live.resolvers.push(stage(&json!(addresses))?);
+            live.resolvers.push(stage(&json!(addresses), false)?);
         }
     }
     if !live.bootstrap.is_empty() {
@@ -304,6 +1765,101 @@ pub(crate) fn node_tag(node: &str) -> String {
     format!("{NODE_PREFIX}{node}")
 }
 
+fn compile_dns_server(raw: &str, bootstrap: bool) -> io::Result<Value> {
+    let parsed = vpn_subscription::dns::parse_upstream(raw)
+        .map_err(|_| io::Error::other("invalid Mihomo DNS server entry"))?;
+    if parsed.is_system {
+        return Ok(json!("localhost"));
+    }
+    let addr = parsed.address;
+    let is_direct = bootstrap || parsed.proxy.as_deref() == Some("DIRECT");
+    if is_direct {
+        if let Some(rest) = addr.strip_prefix("https://") {
+            return Ok(json!(format!("https+local://{rest}")));
+        }
+        if let Some(rest) = addr.strip_prefix("h3://") {
+            return Ok(json!(format!("h3+local://{rest}")));
+        }
+        if let Some(rest) = addr.strip_prefix("tls://") {
+            return Ok(json!(format!("tls+local://{rest}")));
+        }
+        if let Some(rest) = addr.strip_prefix("tcp://") {
+            return Ok(json!(format!("tcp+local://{rest}")));
+        }
+        if let Some(rest) = addr.strip_prefix("quic://") {
+            return Ok(json!(format!("quic+local://{rest}")));
+        }
+        if bootstrap {
+            return Ok(json!(addr));
+        }
+        return Ok(dns_server_object_with_tag(&addr, "DIRECT"));
+    }
+    if let Some(proxy) = parsed.proxy {
+        return Ok(dns_server_object_with_tag(&addr, &proxy));
+    }
+    Ok(json!(addr))
+}
+
+fn dns_server_object_with_tag(addr: &str, target: &str) -> Value {
+    let tag = format!("{DNS_TAG_PREFIX}{target}");
+    if addr.contains("://") {
+        return json!({"address": addr, "tag": tag});
+    }
+    if let Ok(socket) = addr.parse::<SocketAddr>() {
+        return json!({
+            "address": socket.ip().to_string(),
+            "port": socket.port(),
+            "tag": tag,
+        });
+    }
+    if let Some((host, port)) = addr.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port.parse::<u16>()
+        && port != 0
+    {
+        return json!({
+            "address": host,
+            "port": port,
+            "tag": tag,
+        });
+    }
+    json!({"address": addr, "tag": tag})
+}
+
+fn normalize_fake_ip_range(raw: &str) -> String {
+    if let Ok(net) = raw.trim().parse::<ipnet::Ipv4Net>() {
+        return net.trunc().to_string();
+    }
+    raw.trim().to_owned()
+}
+
+fn parse_fake_ip_ipv6_pool(
+    dns: &Map<String, Value>,
+) -> io::Result<Option<(std::net::Ipv6Addr, u8)>> {
+    if dns.get("enhanced-mode").and_then(Value::as_str) != Some("fake-ip") {
+        return Ok(None);
+    }
+    let ipv6_enabled = dns.get("ipv6").and_then(Value::as_bool).unwrap_or(true);
+    if !ipv6_enabled {
+        return Ok(None);
+    }
+    if let Some(raw) = dns.get("fake-ip-range6").and_then(Value::as_str) {
+        let net: ipnet::Ipv6Net = raw
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other("invalid fake-ip-range6 CIDR"))?;
+        if net.prefix_len() > 96 {
+            return Err(io::Error::other("fake-ip-range6 prefix must be <= 96"));
+        }
+        return Ok(Some((net.network(), net.prefix_len())));
+    }
+    // Standard Clash/Mihomo IPv6 Fake-IP pool (`fc00::/18`) when ipv6 is enabled.
+    Ok(Some((
+        std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0),
+        18,
+    )))
+}
+
 fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
     let invalid = || {
         io::Error::other(
@@ -320,6 +1876,7 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
                 | "ipv6"
                 | "enhanced-mode"
                 | "fake-ip-range"
+                | "fake-ip-range6"
                 | "fake-ip-ttl"
                 | "nameserver"
                 | "nameserver-policy"
@@ -327,6 +1884,15 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
                 | "fake-ip-filter-mode"
                 | "default-nameserver"
                 | "proxy-server-nameserver"
+                | "direct-nameserver"
+                | "prefer-h3"
+                | "use-hosts"
+                | "use-system-hosts"
+                | "respect-rules"
+                | "fallback"
+                | "fallback-filter"
+                | "cache-algorithm"
+                | "listen"
         )
     }) {
         return Err(invalid());
@@ -342,15 +1908,28 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
             .get("fake-ip-range")
             .is_some_and(|value| !value.is_string())
         || dns
+            .get("fake-ip-range6")
+            .is_some_and(|value| !value.is_string())
+        || dns
             .get("fake-ip-ttl")
             .is_some_and(|value| value.as_u64().is_none())
     {
         return Err(invalid());
     }
+    let _ = parse_fake_ip_ipv6_pool(dns).map_err(|_| invalid())?;
     let mut config = json!({"queryStrategy": if dns.get("ipv6").and_then(Value::as_bool) == Some(false) { "UseIPv4" } else { "UseIP" }});
     match dns.get("enhanced-mode").and_then(Value::as_str) {
         Some("fake-ip") => {
-            config["fakeIp"] = json!({"enabled": true, "ipv4Pool": dns.get("fake-ip-range").and_then(Value::as_str).unwrap_or("198.18.0.0/16"), "ttl": dns.get("fake-ip-ttl").and_then(Value::as_u64).unwrap_or(60)});
+            let pool = normalize_fake_ip_range(
+                dns.get("fake-ip-range")
+                    .and_then(Value::as_str)
+                    .unwrap_or("198.18.0.0/16"),
+            );
+            config["fakeIp"] = json!({
+                "enabled": true,
+                "ipv4Pool": pool,
+                "ttl": dns.get("fake-ip-ttl").and_then(Value::as_u64).unwrap_or(60),
+            });
         }
         None | Some("redir-host") => {}
         _ => return Err(invalid()),
@@ -362,7 +1941,12 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
     if default.is_empty() || default.iter().any(|value| !value.is_string()) {
         return Err(invalid());
     }
-    config["servers"] = json!(default);
+    let mut servers = Vec::with_capacity(default.len());
+    for entry in default {
+        let raw = entry.as_str().ok_or_else(invalid)?;
+        servers.push(compile_dns_server(raw, false)?);
+    }
+    config["servers"] = Value::Array(servers);
     Ok(config)
 }
 
@@ -387,4 +1971,1205 @@ fn service_target(pid: u32, services: &BTreeMap<String, String>) -> Option<Strin
             && status.service_type.contains(ServiceType::OWN_PROCESS))
         .then(|| target.clone())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[tokio::test]
+    async fn tun_policy_routes_rule_global_and_direct_modes() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: node-b, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: false}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a, node-b]}
+rules:
+  - DOMAIN,direct.example,DIRECT
+  - DOMAIN,blocked.example,REJECT
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let policy = TunPolicy::new(live.clone()).route_mode(route_mode.clone());
+        let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+
+        let flow = |network, domain| TunRouteInput {
+            network,
+            destination: dest,
+            domain: Some(domain),
+            ip: None,
+            source: None,
+            listener: None,
+        };
+        let label = |action| match action {
+            TunRouteAction::Outbound(tag) => format!("outbound:{tag}"),
+            TunRouteAction::Reject => "reject".into(),
+            TunRouteAction::Resolve => "resolve".into(),
+        };
+
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "direct.example")).await),
+            format!("outbound:{DIRECT}")
+        );
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "blocked.example")).await),
+            "reject"
+        );
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "other.example")).await),
+            format!("outbound:{}", node_tag("node-a"))
+        );
+
+        route_mode.store(2, Ordering::Release);
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "blocked.example")).await),
+            format!("outbound:{DIRECT}")
+        );
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "other.example")).await),
+            format!("outbound:{DIRECT}")
+        );
+
+        route_mode.store(1, Ordering::Release);
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "direct.example")).await),
+            format!("outbound:{}", node_tag("node-a"))
+        );
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "blocked.example")).await),
+            format!("outbound:{}", node_tag("node-a"))
+        );
+
+        live.select("Proxy", "node-b").unwrap();
+        assert_eq!(
+            label(policy.route(flow(Network::Tcp, "direct.example")).await),
+            format!("outbound:{}", node_tag("node-b"))
+        );
+        // Global mode fails closed (Reject) when the selected node cannot carry UDP,
+        // rather than falling through to DIRECT rules.
+        assert_eq!(
+            label(policy.route(flow(Network::Udp, "direct.example")).await),
+            "reject"
+        );
+    }
+
+    #[test]
+    fn flow_meta_store_records_looks_up_evicts_and_clears() {
+        let store = FlowMetaStore::default();
+        store.record(
+            true,
+            "Discord.COM.",
+            443,
+            FlowMeta {
+                process: Some(r"C:\Users\alice\AppData\Local\Discord\discord.exe".into()),
+                rule_line: Some(4),
+                rule: Some("DOMAIN-SUFFIX".into()),
+                target: Some("Proxy".into()),
+            },
+        );
+        let found = store.lookup(true, "discord.com", 443).unwrap();
+        assert_eq!(found.process.as_deref(), Some("discord.exe"));
+        assert!(!found.process.as_deref().unwrap().contains(":\\"));
+        assert_eq!(found.rule_line, Some(4));
+        assert_eq!(found.rule.as_deref(), Some("DOMAIN-SUFFIX"));
+        assert_eq!(found.target.as_deref(), Some("Proxy"));
+
+        // Separate protocol and port keys do not collide.
+        assert!(store.lookup(false, "discord.com", 443).is_none());
+        assert!(store.lookup(true, "discord.com", 8443).is_none());
+
+        // Newest-first wins for duplicate keys.
+        store.record(
+            true,
+            "discord.com",
+            443,
+            FlowMeta {
+                process: Some("chrome.exe".into()),
+                rule_line: Some(9),
+                rule: Some("MATCH".into()),
+                target: Some("DIRECT".into()),
+            },
+        );
+        let newest = store.lookup(true, "DISCORD.COM", 443).unwrap();
+        assert_eq!(newest.process.as_deref(), Some("chrome.exe"));
+        assert_eq!(newest.rule_line, Some(9));
+
+        // Bounded capacity evicts the oldest entries beyond 512.
+        store.clear();
+        assert!(store.lookup(true, "discord.com", 443).is_none());
+        for i in 0..(FLOW_META_CAPACITY + 8) {
+            store.record(
+                true,
+                &format!("host-{i}.example"),
+                443,
+                FlowMeta {
+                    process: Some(format!("app-{i}.exe")),
+                    rule_line: Some(i + 1),
+                    rule: Some("DOMAIN".into()),
+                    target: Some("Proxy".into()),
+                },
+            );
+        }
+        assert!(store.lookup(true, "host-0.example", 443).is_none());
+        assert!(store.lookup(true, "host-7.example", 443).is_none());
+        let retained_oldest = store.lookup(true, "host-8.example", 443).unwrap();
+        assert_eq!(retained_oldest.process.as_deref(), Some("app-8.exe"));
+        let retained_newest = store
+            .lookup(
+                true,
+                &format!("host-{}.example", FLOW_META_CAPACITY + 7),
+                443,
+            )
+            .unwrap();
+        assert_eq!(
+            retained_newest.process.as_deref(),
+            Some(format!("app-{}.exe", FLOW_META_CAPACITY + 7).as_str())
+        );
+
+        store.clear();
+        assert!(
+            store
+                .lookup(
+                    true,
+                    &format!("host-{}.example", FLOW_META_CAPACITY + 7),
+                    443
+                )
+                .is_none()
+        );
+
+        // Pinned active connection survives ring-buffer rollover and unpins when closed.
+        store.record(
+            true,
+            "149.154.167.41",
+            443,
+            FlowMeta {
+                process: Some("AyuGram.exe".into()),
+                rule_line: Some(106),
+                rule: Some("RULE-SET".into()),
+                target: Some("Telegram".into()),
+            },
+        );
+        let pinned = store
+            .lookup_or_pin(42, true, true, "149.154.167.41", 443, 0)
+            .unwrap();
+        assert_eq!(pinned.process.as_deref(), Some("AyuGram.exe"));
+        for i in 0..(FLOW_META_CAPACITY + 32) {
+            store.record(
+                true,
+                &format!("churn-{i}.example"),
+                443,
+                FlowMeta {
+                    process: Some("browser.exe".into()),
+                    rule_line: Some(1),
+                    rule: Some("MATCH".into()),
+                    target: Some("DIRECT".into()),
+                },
+            );
+        }
+        assert!(store.lookup(true, "149.154.167.41", 443).is_none());
+        let still_pinned = store
+            .lookup_or_pin(42, true, true, "149.154.167.41", 443, 0)
+            .unwrap();
+        assert_eq!(still_pinned.process.as_deref(), Some("AyuGram.exe"));
+        assert_eq!(still_pinned.target.as_deref(), Some("Telegram"));
+        let final_on_close = store
+            .lookup_or_pin(42, false, true, "149.154.167.41", 443, 0)
+            .unwrap();
+        assert_eq!(final_on_close.process.as_deref(), Some("AyuGram.exe"));
+        assert!(
+            store
+                .lookup_or_pin(42, false, true, "149.154.167.41", 443, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn clean_outbound_tag_maps_direct_strips_node_prefix_and_truncates() {
+        assert_eq!(clean_outbound_tag(None), None);
+        assert_eq!(
+            clean_outbound_tag(Some(DIRECT.into())),
+            Some("DIRECT".into())
+        );
+        assert_eq!(
+            clean_outbound_tag(Some(node_tag("NL-01"))),
+            Some("NL-01".into())
+        );
+        assert_eq!(clean_outbound_tag(Some(NODE_PREFIX.into())), None);
+        assert_eq!(
+            clean_outbound_tag(Some("custom-outbound".into())),
+            Some("custom-outbound".into())
+        );
+        let long_node = "n".repeat(300);
+        let cleaned = clean_outbound_tag(Some(node_tag(&long_node))).unwrap();
+        assert_eq!(cleaned.len(), 256);
+        assert_eq!(
+            clean_outbound_tag(Some("yokaze-node:clean\nname".into())),
+            Some("cleanname".into())
+        );
+    }
+
+    #[test]
+    fn tun_policy_explain_covers_rule_global_direct_gaming_and_process_rules() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: node-b, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: false}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a, node-b]}
+rules:
+  - PROCESS-NAME,discord.exe,Proxy
+  - DOMAIN,direct.example,DIRECT
+  - DOMAIN,blocked.example,REJECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 7);
+
+        let gaming = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let config = TunPolicyConfig {
+            profile: PathBuf::from("unused.yaml"),
+            profiles: BTreeMap::new(),
+            selections: None,
+            provider_cache: None,
+            mrs: BTreeMap::new(),
+            import_dns: false,
+            subscription_source: None,
+            refresh_seconds: None,
+            gaming_apps: vec![PathBuf::from(r"C:\Games\CS2\cs2.exe")],
+            services: BTreeMap::new(),
+            domain_rules: vec![],
+            app_rules: vec![],
+        };
+        let policy = TunPolicy::new(live.clone())
+            .applications(&config, gaming.clone())
+            .route_mode(route_mode.clone());
+
+        // PROCESS-NAME rule matches with process input.
+        let discord = policy.explain(Some("direct.example"), Some("discord.exe"), 443, true);
+        assert_eq!(discord.revision, 7);
+        assert_eq!(discord.rule_line, Some(1));
+        assert_eq!(discord.rule.as_deref(), Some("PROCESS-NAME"));
+        assert_eq!(discord.target.as_deref(), Some("Proxy"));
+        assert_eq!(discord.group.as_deref(), Some("Proxy"));
+        assert_eq!(discord.node.as_deref(), Some("node-a"));
+        assert_eq!(discord.transport.as_deref(), Some("VLESS RAW"));
+
+        // Missing process stops at PROCESS-NAME with rule_needs_process.
+        let needs_proc = policy.explain(Some("direct.example"), None, 443, true);
+        assert_eq!(needs_proc.rule_line, Some(1));
+        assert_eq!(needs_proc.rule.as_deref(), Some("rule_needs_process"));
+
+        // Non-matching process evaluates subsequent rules.
+        let direct = policy.explain(Some("direct.example"), Some("curl.exe"), 443, true);
+        assert_eq!(direct.rule_line, Some(2));
+        assert_eq!(direct.rule.as_deref(), Some("DOMAIN"));
+        assert_eq!(direct.target.as_deref(), Some("DIRECT"));
+        assert_eq!(direct.transport.as_deref(), Some("DIRECT"));
+
+        let cidr = policy.explain(Some("10.1.2.3"), Some("curl.exe"), 443, true);
+        assert_eq!(cidr.rule_line, Some(4));
+        assert_eq!(cidr.rule.as_deref(), Some("IP-CIDR"));
+        assert_eq!(cidr.target.as_deref(), Some("DIRECT"));
+
+        let matched = policy.explain(Some("other.example"), Some("curl.exe"), 443, true);
+        assert_eq!(matched.rule_line, Some(5));
+        assert_eq!(matched.rule.as_deref(), Some("MATCH"));
+        assert_eq!(matched.group.as_deref(), Some("Proxy"));
+        assert_eq!(matched.node.as_deref(), Some("node-a"));
+
+        // Gaming Mode overrides non-rejected flows by basename or full path.
+        gaming.store(true, Ordering::Release);
+        let game_by_name = policy.explain(Some("other.example"), Some("CS2.exe"), 27015, false);
+        assert_eq!(game_by_name.rule.as_deref(), Some("Gaming Mode"));
+        assert_eq!(game_by_name.target.as_deref(), Some("DIRECT"));
+        assert_eq!(game_by_name.transport.as_deref(), Some("DIRECT"));
+
+        let game_by_path = policy.explain(
+            Some("other.example"),
+            Some(r"c:\games\cs2\cs2.exe"),
+            27015,
+            false,
+        );
+        assert_eq!(game_by_path.rule.as_deref(), Some("Gaming Mode"));
+        assert_eq!(game_by_path.target.as_deref(), Some("DIRECT"));
+
+        let wrong_path = policy.explain(
+            Some("other.example"),
+            Some(r"D:\Other\cs2.exe"),
+            27015,
+            false,
+        );
+        assert_eq!(wrong_path.rule.as_deref(), Some("MATCH"));
+        assert_eq!(wrong_path.node.as_deref(), Some("node-a"));
+
+        // Explicit rejection always wins over Gaming Mode.
+        let blocked_game = policy.explain(Some("blocked.example"), Some("cs2.exe"), 443, true);
+        assert_eq!(blocked_game.rule.as_deref(), Some("DOMAIN"));
+        assert_eq!(blocked_game.target.as_deref(), Some("REJECT"));
+        assert_eq!(blocked_game.node, None);
+
+        // Global mode resolves primary node and transport.
+        route_mode.store(1, Ordering::Release);
+        let global = policy.explain(Some("direct.example"), Some("cs2.exe"), 443, true);
+        assert_eq!(global.rule.as_deref(), Some("RouteMode::Global"));
+        assert_eq!(global.target.as_deref(), Some("node-a"));
+        assert_eq!(global.group.as_deref(), Some("Proxy"));
+        assert_eq!(global.node.as_deref(), Some("node-a"));
+        assert_eq!(global.transport.as_deref(), Some("VLESS RAW"));
+
+        live.select("Proxy", "node-b").unwrap();
+        let global_udp_reject =
+            policy.explain(Some("direct.example"), Some("curl.exe"), 443, false);
+        assert_eq!(global_udp_reject.rule.as_deref(), Some("RouteMode::Global"));
+        assert_eq!(global_udp_reject.target.as_deref(), Some("REJECT"));
+        assert_eq!(global_udp_reject.node, None);
+
+        // Direct mode overrides everything.
+        route_mode.store(2, Ordering::Release);
+        let direct_mode = policy.explain(Some("blocked.example"), Some("discord.exe"), 443, true);
+        assert_eq!(direct_mode.rule.as_deref(), Some("RouteMode::Direct"));
+        assert_eq!(direct_mode.target.as_deref(), Some("DIRECT"));
+        assert_eq!(direct_mode.transport.as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn tun_policy_route_records_flow_meta_and_never_rejects_when_opportunistic_lookup_busy() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+rules:
+  - DOMAIN,direct.example,DIRECT
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let store = Arc::new(FlowMetaStore::default());
+        let policy = TunPolicy::new(live)
+            .route_mode(route_mode.clone())
+            .flow_meta(store.clone());
+        let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+
+        // Exhaust all 8 owner lookup permits to verify opportunistic attribution does not reject.
+        let _permits = policy
+            .owner_lookups
+            .clone()
+            .acquire_many_owned(8)
+            .await
+            .unwrap();
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("other.example"),
+                ip: None,
+                source: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55555)),
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+
+        let by_domain = store.lookup(true, "other.example", 443).unwrap();
+        assert_eq!(by_domain.process, None);
+        assert_eq!(by_domain.rule_line, Some(2));
+        assert_eq!(by_domain.rule.as_deref(), Some("MATCH"));
+        assert_eq!(by_domain.target.as_deref(), Some("Proxy"));
+        let by_ip = store.lookup(true, "93.184.216.34", 443).unwrap();
+        assert_eq!(by_ip, by_domain);
+
+        route_mode.store(1, Ordering::Release);
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("direct.example"),
+                ip: None,
+                source: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55556)),
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+        let global_meta = store.lookup(true, "direct.example", 443).unwrap();
+        assert_eq!(global_meta.rule.as_deref(), Some("RouteMode::Global"));
+        assert_eq!(global_meta.target.as_deref(), Some("node-a"));
+
+        route_mode.store(2, Ordering::Release);
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("direct.example"),
+                ip: None,
+                source: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55557)),
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        let direct_meta = store.lookup(true, "direct.example", 443).unwrap();
+        assert_eq!(direct_meta.rule.as_deref(), Some("RouteMode::Direct"));
+        assert_eq!(direct_meta.target.as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn tun_policy_handles_rcode_routed_dns_needs_process_and_dns_out() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: direct-node, type: direct}
+  - {name: dns-node, type: dns}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a, direct-node]}
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - https://dns.google/dns-query#Proxy
+    - system
+  nameserver-policy:
+    "ads.example,+.tracker.example": rcode://success
+    "ru.example": https://dns.yandex.net/dns-query#DIRECT
+rules:
+  - DST-PORT,53,dns-node
+  - PROCESS-NAME,game.exe,direct-node
+  - DOMAIN-SUFFIX,example.com,Proxy
+  - MATCH,Proxy
+"#;
+        let mut source = RoutingSource::from_bytes(yaml).unwrap();
+        let mut live = LivePolicy::bootstrap(&source, None).unwrap();
+        live.filter = source.import_dns().unwrap();
+        let live = Arc::new(live);
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let policy = TunPolicy::new(live.clone());
+
+        // 1. rcode://success returns NOERROR (0) and bypasses Fake-IP.
+        assert_eq!(policy.dns_rcode("ads.example"), Some(0));
+        assert_eq!(policy.dns_rcode("sub.tracker.example"), Some(0));
+        assert_eq!(policy.dns_rcode("ok.example"), None);
+        assert!(policy.real_dns("ads.example"));
+        assert!(policy.real_dns("sub.tracker.example"));
+
+        // 2. #<group> DNS tags resolve through live group selection / DIRECT.
+        assert_eq!(
+            policy.dns_outbound_tag("yokaze-dns:Proxy").as_deref(),
+            Some(node_tag("node-a").as_str())
+        );
+        assert_eq!(
+            policy.dns_outbound_tag("yokaze-dns:DIRECT").as_deref(),
+            Some(DIRECT)
+        );
+        live.select("Proxy", "direct-node").unwrap();
+        assert_eq!(
+            policy.dns_outbound_tag("yokaze-dns:Proxy").as_deref(),
+            Some(DIRECT)
+        );
+        live.select("Proxy", "node-a").unwrap();
+
+        // 3. DST-PORT,53 -> dns proxy node routes to the registered dns outbound tag.
+        let dns_dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dns_dest,
+                domain: None,
+                ip: Some(dns_dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == node_tag("dns-node")));
+
+        // 4. PROCESS-NAME rule with unattributed flow falls through instead of rejecting.
+        let web_dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: web_dest,
+                domain: Some("app.example.com"),
+                ip: None,
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+
+        // 5. DNS compiler normalizes fake-ip-range 198.18.0.1/16 -> 198.18.0.0/16 and system -> localhost.
+        let compiled = compile_dns(source.dns()).unwrap();
+        assert_eq!(compiled["fakeIp"]["ipv4Pool"], "198.18.0.0/16");
+        let servers = compiled["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["tag"], "yokaze-dns:Proxy");
+        assert_eq!(servers[1], "localhost");
+        assert_eq!(
+            parse_fake_ip_ipv6_pool(source.dns().unwrap()).unwrap(),
+            None
+        );
+
+        // 6. Dual-stack Fake-IP parses explicit fake-ip-range6 and defaults to fc00::/18 when ipv6: true.
+        let dual_default: Map<String, Value> = serde_json::from_value(json!({
+            "enable": true,
+            "ipv6": true,
+            "enhanced-mode": "fake-ip",
+            "nameserver": ["https://dns.google/dns-query"]
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_fake_ip_ipv6_pool(&dual_default).unwrap(),
+            Some((std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 18))
+        );
+        let dual_custom: Map<String, Value> = serde_json::from_value(json!({
+            "enable": true,
+            "ipv6": true,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-range6": "fdfe:dcba:9876::1/64",
+            "nameserver": ["https://dns.google/dns-query"]
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_fake_ip_ipv6_pool(&dual_custom).unwrap(),
+            Some(("fdfe:dcba:9876::".parse().unwrap(), 64))
+        );
+        assert!(compile_dns(Some(&dual_custom)).is_ok());
+        assert_eq!(
+            compile_dns_server("tls://1.1.1.1:853", true).unwrap(),
+            json!("tls+local://1.1.1.1:853")
+        );
+        assert_eq!(
+            compile_dns_server("h3://dns.google/dns-query#DIRECT", false).unwrap(),
+            json!("h3+local://dns.google/dns-query")
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_cascade_evaluates_app_then_service_then_panel_rules() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: node-b, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a, node-b]}
+rules:
+  - DOMAIN-SUFFIX,bank.ru,DIRECT
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let domain_rules = Arc::new(std::sync::RwLock::new(vec![vpn_ipc::DomainRule {
+            service: "YouTube".into(),
+            suffix: "youtube.com".into(),
+            target: "node-b".into(),
+        }]));
+        let app_rules = Arc::new(std::sync::RwLock::new(vec![
+            vpn_ipc::AppRule {
+                app: "cs2.exe".into(),
+                target: "DIRECT".into(),
+            },
+            vpn_ipc::AppRule {
+                app: "chrome.exe".into(),
+                target: "node-a".into(),
+            },
+            vpn_ipc::AppRule {
+                app: "telemetry.exe".into(),
+                target: "REJECT".into(),
+            },
+        ]));
+        let policy = TunPolicy::new(live)
+            .domain_rules(domain_rules)
+            .app_rules(app_rules);
+
+        // 01 App rule DIRECT beats 02 Service rule (youtube.com -> node-b) and 03 Panel (MATCH -> Proxy).
+        let d1 = policy.explain(Some("www.youtube.com"), Some("cs2.exe"), 443, true);
+        assert_eq!(d1.rule.as_deref(), Some("App: cs2.exe"));
+        assert_eq!(d1.target.as_deref(), Some("DIRECT"));
+
+        // 01 App rule node-a beats 03 Panel DIRECT (bank.ru -> DIRECT).
+        let d2 = policy.explain(Some("online.bank.ru"), Some("chrome.exe"), 443, true);
+        assert_eq!(d2.rule.as_deref(), Some("App: chrome.exe"));
+        assert_eq!(d2.node.as_deref(), Some("node-a"));
+
+        // 01 App rule REJECT blocks cleanly.
+        let d3 = policy.explain(Some("api.example.com"), Some("telemetry.exe"), 443, true);
+        assert_eq!(d3.rule.as_deref(), Some("App: telemetry.exe"));
+        assert_eq!(d3.target.as_deref(), Some("REJECT"));
+
+        // 02 Service rule beats 03 Panel when app has no rule.
+        let d4 = policy.explain(Some("m.youtube.com"), Some("firefox.exe"), 443, true);
+        assert_eq!(d4.rule.as_deref(), Some("Service: YouTube"));
+        assert_eq!(d4.node.as_deref(), Some("node-b"));
+
+        // 03 Panel rules decide when neither app nor service override matches.
+        let d5 = policy.explain(Some("online.bank.ru"), Some("firefox.exe"), 443, true);
+        assert_eq!(d5.target.as_deref(), Some("DIRECT"));
+        let d6 = policy.explain(Some("docs.rust-lang.org"), Some("firefox.exe"), 443, true);
+        assert_eq!(d6.node.as_deref(), Some("node-a"));
+    }
+
+    #[test]
+    fn app_rule_matches_game_library_folder_prefixes_with_strict_boundary() {
+        let folder = r"D:\SteamLibrary\steamapps\common\";
+        assert!(super::is_folder_app_rule(folder));
+        assert!(super::is_folder_app_rule(r"C:\Riot Games"));
+        assert!(!super::is_folder_app_rule("cs2.exe"));
+        assert!(!super::is_folder_app_rule(r"C:\Games\cs2.exe"));
+
+        assert!(super::app_rule_matches(
+            folder,
+            Some("cs2.exe"),
+            Some(
+                r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"
+            ),
+        ));
+        assert!(!super::app_rule_matches(
+            folder,
+            Some("foo.exe"),
+            Some(r"D:\SteamLibrary\steamapps\common_backup\foo.exe"),
+        ));
+        assert!(!super::app_rule_matches(folder, Some("cs2.exe"), None));
+    }
+
+    #[tokio::test]
+    async fn tun_policy_rejects_multicast_broadcast_and_link_local_in_all_route_modes() {
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+rules:
+  - MATCH,DIRECT
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let policy = TunPolicy::new(live).route_mode(route_mode.clone());
+
+        let blocked_targets: [SocketAddr; 6] = [
+            "224.0.0.251:5353".parse().unwrap(),
+            "224.0.0.252:5355".parse().unwrap(),
+            "239.255.255.250:1900".parse().unwrap(),
+            "255.255.255.255:67".parse().unwrap(),
+            "169.254.1.1:80".parse().unwrap(),
+            "[ff02::1:3]:5355".parse().unwrap(),
+        ];
+
+        for mode in [0u8, 1, 2] {
+            route_mode.store(mode, Ordering::Release);
+            for destination in blocked_targets {
+                let action = policy
+                    .route(TunRouteInput {
+                        network: Network::Udp,
+                        destination,
+                        domain: None,
+                        ip: Some(destination.ip()),
+                        source: None,
+                        listener: None,
+                    })
+                    .await;
+                assert!(
+                    matches!(action, TunRouteAction::Reject),
+                    "mode {mode} must reject non-routable {destination}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_offload_skips_domain_port_and_app_direct_rules_but_allows_pure_ip_and_direct_mode()
+     {
+        use crate::network::offload::{KernelOffloadManager, MockOffloadBackend};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+rules:
+  - DOMAIN,panel-direct.example,DIRECT
+  - DST-PORT,8443,DIRECT
+  - IP-CIDR,155.133.248.0/24,DIRECT,no-resolve
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock.clone(),
+            Some((10, "192.168.1.1".parse().unwrap())),
+            None,
+            std::collections::HashSet::new(),
+        ));
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let domain_rules = Arc::new(std::sync::RwLock::new(vec![vpn_ipc::DomainRule {
+            service: "CustomDirect".into(),
+            suffix: "user-direct.example".into(),
+            target: "DIRECT".into(),
+        }]));
+        let app_rules = Arc::new(std::sync::RwLock::new(Vec::<vpn_ipc::AppRule>::new()));
+
+        let policy = TunPolicy::new(live.clone())
+            .route_mode(route_mode.clone())
+            .domain_rules(domain_rules)
+            .app_rules(app_rules.clone())
+            .kernel_offload(Some(mgr.clone()));
+
+        let domain_ip: IpAddr = "155.133.248.10".parse().unwrap();
+        let port_ip: IpAddr = "155.133.248.11".parse().unwrap();
+        let user_domain_ip: IpAddr = "155.133.248.12".parse().unwrap();
+        let cidr_ip: IpAddr = "155.133.248.13".parse().unwrap();
+        let direct_mode_ip: IpAddr = "155.133.248.14".parse().unwrap();
+
+        // 1. User DomainRule DIRECT must NOT install global /32 offload route.
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(user_domain_ip, 443),
+                domain: Some("cdn.user-direct.example"),
+                ip: Some(user_domain_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(user_domain_ip));
+
+        // 2. Panel DOMAIN DIRECT must NOT install global /32 offload route.
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(domain_ip, 443),
+                domain: Some("panel-direct.example"),
+                ip: Some(domain_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(domain_ip));
+
+        // 3. Panel DST-PORT DIRECT must NOT install global /32 offload route.
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(port_ip, 8443),
+                domain: None,
+                ip: Some(port_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(port_ip));
+
+        // 4. Pure IP-CIDR DIRECT DOES offload when no app_rules or guard_apps are active.
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(cidr_ip, 443),
+                domain: None,
+                ip: Some(cidr_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(cidr_ip));
+
+        // 5. DIRECT-only AppRules (e.g. steam.exe -> DIRECT) MUST still allow pure IP offload,
+        //    while non-DIRECT AppRules (e.g. discord.exe -> Proxy) disable global /32 routes.
+        mgr.clear_all();
+        app_rules.write().unwrap().push(vpn_ipc::AppRule {
+            app: "steam.exe".into(),
+            target: "DIRECT".into(),
+        });
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(cidr_ip, 443),
+                domain: None,
+                ip: Some(cidr_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(cidr_ip));
+
+        mgr.clear_all();
+        app_rules.write().unwrap().push(vpn_ipc::AppRule {
+            app: "discord.exe".into(),
+            target: "Proxy".into(),
+        });
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(cidr_ip, 443),
+                domain: None,
+                ip: Some(cidr_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(cidr_ip));
+
+        // 6. RouteMode::Direct offloads when guard_apps are inactive, but skips when active.
+        route_mode.store(2, Ordering::Release);
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(direct_mode_ip, 443),
+                domain: None,
+                ip: Some(direct_mode_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(direct_mode_ip));
+
+        mgr.clear_all();
+        let guarded_policy = TunPolicy::new(live)
+            .route_mode(route_mode)
+            .kernel_offload(Some(mgr.clone()))
+            .guard_apps_active(true);
+        let action = guarded_policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(direct_mode_ip, 443),
+                domain: None,
+                ip: Some(direct_mode_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(direct_mode_ip));
+    }
+
+    #[tokio::test]
+    async fn kernel_offload_supports_ipcidr_rule_sets_and_safe_bulk_game_cdns() {
+        use crate::network::offload::{KernelOffloadManager, MockOffloadBackend};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+  - {name: DirectGroup, type: select, proxies: [DIRECT, node-a]}
+rule-providers:
+  geoip-for-ru:
+    type: inline
+    behavior: ipcidr
+    payload:
+      - 77.88.55.0/24
+  discord-voice-ips:
+    type: inline
+    behavior: ipcidr
+    payload:
+      - 66.22.196.0/24
+rules:
+  - RULE-SET,discord-voice-ips,Proxy
+  - RULE-SET,geoip-for-ru,DirectGroup
+  - MATCH,DirectGroup
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock,
+            Some((10, "192.168.1.1".parse().unwrap())),
+            None,
+            std::collections::HashSet::new(),
+        ));
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let app_rules = Arc::new(std::sync::RwLock::new(vec![vpn_ipc::AppRule {
+            app: "steam.exe".into(),
+            target: "DIRECT".into(),
+        }]));
+        let policy = TunPolicy::new(live)
+            .route_mode(route_mode.clone())
+            .app_rules(app_rules.clone())
+            .kernel_offload(Some(mgr.clone()));
+
+        // 1. RULE-SET with behavior: ipcidr (geoip-for-ru) offloads /32 even with steam.exe -> DIRECT.
+        let ru_ip: IpAddr = "77.88.55.80".parse().unwrap();
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(ru_ip, 443),
+                domain: Some("yandex.ru"),
+                ip: Some(ru_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(ru_ip));
+
+        // 2. Steam dedicated depot CDN gets Real-IP DNS AND safe /32 offload on Valve IP.
+        assert!(policy.real_dns("cache1-ams1.steamcontent.com"));
+        let valve_ip: IpAddr = "155.133.248.34".parse().unwrap();
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(valve_ip, 443),
+                domain: Some("cache1-ams1.steamcontent.com"),
+                ip: Some(valve_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(valve_ip));
+
+        // 3. Steam CDN edge backed by Cloudflare shared Anycast MUST NOT install global /32 offload.
+        let cf_ip: IpAddr = "104.16.132.229".parse().unwrap();
+        let action = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(cf_ip, 443),
+                domain: Some("cloudflare.steamcontent.com"),
+                ip: Some(cf_ip),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(cf_ip));
+
+        // 4. Unrelated VPN app rule (e.g. Antigravity.exe -> node-a) blocks generic pure-IP
+        //    offload (zero leak risk) while STILL allowing dedicated game CDN /32 offload.
+        {
+            let mut rules = app_rules.write().unwrap();
+            rules.clear();
+            rules.push(vpn_ipc::AppRule {
+                app: r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe".into(),
+                target: "node-a".into(),
+            });
+        }
+        mgr.clear_all();
+        let ru_ip2: IpAddr = "77.88.55.81".parse().unwrap();
+        let _ = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(ru_ip2, 443),
+                domain: Some("yandex.ru"),
+                ip: Some(ru_ip2),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(!mgr.contains(ru_ip2));
+        assert!(policy.real_dns("cache2-ams1.steamcontent.com"));
+        let valve_ip2: IpAddr = "155.133.248.35".parse().unwrap();
+        let _ = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(valve_ip2, 443),
+                domain: Some("cache2-ams1.steamcontent.com"),
+                ip: Some(valve_ip2),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(mgr.contains(valve_ip2));
+
+        // 5. Explicitly routing Steam itself through VPN blocks Steam CDN offload.
+        {
+            let mut rules = app_rules.write().unwrap();
+            rules.push(vpn_ipc::AppRule {
+                app: "steam.exe".into(),
+                target: "node-a".into(),
+            });
+        }
+        mgr.clear_all();
+        assert!(!policy.real_dns("cache3-ams1.steamcontent.com"));
+        let valve_ip3: IpAddr = "155.133.248.36".parse().unwrap();
+        let _ = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: SocketAddr::new(valve_ip3, 443),
+                domain: Some("cache3-ams1.steamcontent.com"),
+                ip: Some(valve_ip3),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(!mgr.contains(valve_ip3));
+
+        // 6. In Global mode, bulk game CDN MUST NOT leak via Real-IP DNS.
+        app_rules.write().unwrap().clear();
+        route_mode.store(1, Ordering::Release);
+        assert!(!policy.real_dns("cache1-ams1.steamcontent.com"));
+    }
+
+    #[test]
+    fn exe_app_rule_matches_nested_helpers_inside_isolated_app_dirs_only() {
+        // Antigravity Electron shell + nested language_server.exe
+        let agy = r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe";
+        assert!(app_rule_matches(
+            agy,
+            Some("language_server.exe"),
+            Some(
+                r"C:\Users\scare\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"
+            ),
+        ));
+        // Steam + nested steamwebhelper.exe
+        let steam = r"C:\Program Files (x86)\Steam\steam.exe";
+        assert!(app_rule_matches(
+            steam,
+            Some("steamwebhelper.exe"),
+            Some(r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe"),
+        ));
+        // Unrelated sibling in same folder must NOT match
+        assert!(!app_rule_matches(
+            r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe",
+            Some("other.exe"),
+            Some(r"C:\Users\scare\AppData\Local\Programs\antigravity\other.exe"),
+        ));
+        // Shared roots (Windows, System32, Downloads, Program Files root, shallow C:\Tools) must NOT match nested binaries
+        assert!(!app_rule_matches(
+            r"C:\Windows\System32\cmd.exe",
+            Some("helper.exe"),
+            Some(r"C:\Windows\System32\drivers\helper.exe"),
+        ));
+        assert!(!app_rule_matches(
+            r"C:\Users\scare\Downloads\app.exe",
+            Some("other.exe"),
+            Some(r"C:\Users\scare\Downloads\sub\other.exe"),
+        ));
+        assert!(!app_rule_matches(
+            r"C:\Program Files\launcher.exe",
+            Some("bar.exe"),
+            Some(r"C:\Program Files\OtherApp\bar.exe"),
+        ));
+        assert!(!app_rule_matches(
+            r"C:\Tools\a.exe",
+            Some("b.exe"),
+            Some(r"C:\Tools\sub\b.exe"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn parallel_dns_puts_repeatedly_hanging_server_into_cooldown_and_falls_back() {
+        use std::sync::Mutex as StdMutex;
+        use xray_routing::DomainHostIndex;
+        use xray_transport::{
+            ConfiguredDnsResolver, DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport,
+            DnsQueryTransportKind, DnsResolver as _, NameServer, NameServerPolicy,
+        };
+
+        struct RaceTransport {
+            dead_server: NameServer,
+            healthy_fails: std::sync::atomic::AtomicBool,
+            asked: StdMutex<Vec<NameServer>>,
+        }
+
+        fn build_a_response(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
+            // Find the end of the single Question record (skip labels until 0x00, then +4 bytes QTYPE/QCLASS).
+            let mut pos = 12usize;
+            while pos < query.len() {
+                let len = usize::from(query[pos]);
+                pos += 1;
+                if len == 0 {
+                    break;
+                }
+                pos += len;
+            }
+            let question_end = (pos + 4).min(query.len());
+            let mut resp = Vec::with_capacity(question_end + 16);
+            resp.extend_from_slice(&query[..2]);
+            resp.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0]);
+            resp.extend_from_slice(&query[12..question_end]);
+            resp.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, ip[0], ip[1], ip[2],
+                ip[3],
+            ]);
+            resp
+        }
+
+        #[async_trait::async_trait]
+        impl DnsQueryTransport for RaceTransport {
+            async fn exchange(
+                &self,
+                server: &NameServer,
+                _transport: DnsQueryTransportKind,
+                _metadata: DnsQueryMetadata<'_>,
+                query: &[u8],
+            ) -> io::Result<Vec<u8>> {
+                self.asked.lock().unwrap().push(server.clone());
+                if *server == self.dead_server {
+                    if self.healthy_fails.load(Ordering::Acquire) {
+                        return Ok(build_a_response(query, [198, 51, 100, 11]));
+                    }
+                    std::future::pending::<()>().await;
+                }
+                if self.healthy_fails.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "healthy server down",
+                    ));
+                }
+                Ok(build_a_response(query, [198, 51, 100, 22]))
+            }
+        }
+
+        let dead = NameServer::Socket("192.0.2.1:53".parse().unwrap());
+        let healthy = NameServer::Socket("192.0.2.2:53".parse().unwrap());
+        let transport = Arc::new(RaceTransport {
+            dead_server: dead.clone(),
+            healthy_fails: std::sync::atomic::AtomicBool::new(false),
+            asked: StdMutex::new(Vec::new()),
+        });
+        let mut p1 = NameServerPolicy::new(dead.clone());
+        p1.policy_id = 1;
+        let mut p2 = NameServerPolicy::new(healthy.clone());
+        p2.policy_id = 1;
+        let resolver = ConfiguredDnsResolver::new(
+            DomainHostIndex::default(),
+            Vec::new(),
+            Arc::new(xray_transport::SystemDnsResolver),
+        )
+        .with_name_server_policies(vec![p1, p2])
+        .with_query_transport(transport.clone())
+        .with_query_strategy(DnsQueryStrategy::UseIpv4)
+        .with_parallel_query(true);
+
+        // First 4 lookups race both servers; healthy wins 4x -> dead enters 120s cooldown.
+        for _ in 0..4 {
+            let addr = resolver.resolve("example.test", 443).await.unwrap();
+            assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22)));
+        }
+        transport.asked.lock().unwrap().clear();
+
+        // 5th lookup must skip cooled-down dead server and query ONLY healthy!
+        let addr = resolver.resolve("example.test", 443).await.unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22)));
+        assert_eq!(*transport.asked.lock().unwrap(), vec![healthy.clone()]);
+
+        // If healthy subsequently fails, fallback must still try the cooled-down server!
+        transport.asked.lock().unwrap().clear();
+        transport.healthy_fails.store(true, Ordering::Release);
+        let addr = resolver.resolve("example.test", 443).await.unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)));
+        assert_eq!(*transport.asked.lock().unwrap(), vec![healthy, dead]);
+    }
 }

@@ -7,7 +7,7 @@ pub mod pipe;
 
 pub const VERSION: u16 = 1;
 pub const CONTROL_VERSION: u16 = 2;
-pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_FRAME: usize = 1024 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,21 +83,98 @@ pub enum Command {
     Subscribe,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    #[default]
+    SystemProxy,
+    FullTun,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainRule {
+    pub service: String,
+    pub suffix: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    pub app: String,
+    pub target: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
-    Connect { outbound: Option<String> },
+    Connect {
+        outbound: Option<String>,
+    },
     Disconnect,
-    Select { outbound: String },
+    Select {
+        outbound: String,
+    },
     Profiles,
-    UseProfile { profile: String },
+    UseProfile {
+        profile: String,
+    },
     Diagnostics,
-    Connections { after: u64 },
-    CloseConnection { session: u64, id: u64 },
-    Groups { offset: usize },
-    SelectGroup { group: String, member: String },
+    Connections {
+        after: u64,
+    },
+    CloseConnection {
+        session: u64,
+        id: u64,
+    },
+    Groups {
+        offset: usize,
+    },
+    SelectGroup {
+        group: String,
+        member: String,
+    },
     RefreshSubscription,
-    Preferences { gaming: bool, auto_connect: bool },
+    ApplySubscription,
+    Preferences {
+        gaming: bool,
+        auto_connect: bool,
+    },
+    SetMode {
+        mode: BackendMode,
+    },
+    SetRouteMode {
+        mode: RouteMode,
+    },
+    SetDomainRules {
+        rules: Vec<DomainRule>,
+    },
+    SetAppRules {
+        rules: Vec<AppRule>,
+    },
+    ProbeGroups,
+    ExplainRoute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default = "default_tcp")]
+        tcp: bool,
+    },
+}
+
+fn default_tcp() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -112,7 +189,7 @@ pub struct Metrics {
     pub rule_revision: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub id: u64,
     pub active: bool,
@@ -120,6 +197,14 @@ pub struct Connection {
     pub destination: String,
     pub port: u16,
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub started_unix_ms: u64,
     pub sent: u64,
     pub received: u64,
@@ -133,6 +218,8 @@ pub struct GroupMember {
     pub selected: bool,
     pub resolved: Option<String>,
     pub delay_ms: Option<u64>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -146,6 +233,11 @@ pub enum Operation {
     Refresh,
     CloseConnection,
     AutoConnect,
+    SetMode,
+    SetRouteMode,
+    SetDomainRules,
+    SetAppRules,
+    Probe,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,6 +247,8 @@ pub struct DiagnosticEvent {
     pub success: bool,
     pub network: NetworkState,
     pub rollback_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -178,6 +272,20 @@ pub struct Details {
     pub subscription: String,
     pub last_refresh_unix: Option<u64>,
     pub refresh_pending_reconnect: bool,
+    #[serde(default)]
+    pub can_switch_mode: bool,
+    #[serde(default)]
+    pub route_mode: RouteMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub import_dns: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_explanation: Option<RouteDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rules: Vec<AppRule>,
+    #[serde(default)]
+    pub kernel_offload_routes: usize,
     pub metrics: Metrics,
     pub connections: Vec<Connection>,
     pub members: Vec<GroupMember>,
@@ -274,6 +382,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn round_trips_frames_above_legacy_64kib_limit_and_rejects_above_max_frame() {
+        assert_eq!(MAX_FRAME, 1024 * 1024);
+        let rules: Vec<AppRule> = (0..1800)
+            .map(|i| AppRule {
+                app: format!(r"C:\Program Files\ExampleApp{i}\example-binary-{i}.exe"),
+                target: "DIRECT".into(),
+            })
+            .collect();
+        let large_request = Request::Control {
+            id: 7,
+            command: Control::SetAppRules { rules },
+        };
+        let encoded_len = serde_json::to_vec(&large_request).unwrap().len();
+        assert!(encoded_len > 64 * 1024);
+        assert!(encoded_len < MAX_FRAME);
+
+        let (mut writer, mut reader) = tokio::io::duplex(encoded_len + 64);
+        send(&mut writer, &large_request).await.unwrap();
+        let decoded: Request = receive(&mut reader).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&large_request).unwrap()
+        );
+
+        let oversized_request = Request::Control {
+            id: 8,
+            command: Control::UseProfile {
+                profile: "a".repeat(MAX_FRAME),
+            },
+        };
+        let send_err = send(&mut writer, &oversized_request).await.unwrap_err();
+        assert_eq!(send_err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_and_truncated_frames() {
         let (mut writer, mut reader) = tokio::io::duplex(16);
         writer.write_u32_le(1).await.unwrap();
@@ -288,5 +431,130 @@ mod tests {
             receive::<Request>(&mut reader).await.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn control_modes_and_legacy_details_round_trip() {
+        for control in [
+            Control::SetMode {
+                mode: BackendMode::FullTun,
+            },
+            Control::SetRouteMode {
+                mode: RouteMode::Global,
+            },
+            Control::ProbeGroups,
+        ] {
+            let encoded = serde_json::to_vec(&control).unwrap();
+            let decoded: Control = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&control).unwrap()
+            );
+        }
+
+        let legacy_event: DiagnosticEvent = serde_json::from_value(serde_json::json!({
+            "unix_seconds": 1,
+            "operation": "connect",
+            "success": false,
+            "network": "disconnected",
+            "rollback_pending": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_event.reason, None);
+
+        let legacy_details: Details = serde_json::from_value(serde_json::json!({
+            "session": 99,
+            "backend": "system_proxy",
+            "full_tun": false,
+            "gaming": false,
+            "gaming_path": "only_clients_ignoring_proxy_bypass",
+            "auto_connect": false,
+            "persistent_settings": true,
+            "subscription": "idle",
+            "last_refresh_unix": null,
+            "refresh_pending_reconnect": false,
+            "metrics": {
+                "sent": 0,
+                "received": 0,
+                "opened": 0,
+                "completed": 0,
+                "connects": 0,
+                "disconnects": 0,
+                "switches": 0,
+                "rule_revision": null
+            },
+            "connections": [],
+            "members": [],
+            "more": false
+        }))
+        .unwrap();
+        assert!(!legacy_details.can_switch_mode);
+        assert_eq!(legacy_details.route_mode, RouteMode::Rule);
+        assert_eq!(legacy_details.last_error, None);
+        assert!(!legacy_details.import_dns);
+        assert_eq!(legacy_details.route_explanation, None);
+        assert!(legacy_details.app_rules.is_empty());
+
+        let set_apps = Control::SetAppRules {
+            rules: vec![AppRule {
+                app: "cs2.exe".into(),
+                target: "DIRECT".into(),
+            }],
+        };
+        let encoded_apps = serde_json::to_vec(&set_apps).unwrap();
+        let decoded_apps: Control = serde_json::from_slice(&encoded_apps).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded_apps).unwrap(),
+            serde_json::to_value(&set_apps).unwrap()
+        );
+
+        let explain = Control::ExplainRoute {
+            host: Some("discord.com".into()),
+            process: Some("discord.exe".into()),
+            port: Some(443),
+            tcp: true,
+        };
+        let encoded = serde_json::to_vec(&explain).unwrap();
+        let decoded: Control = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&explain).unwrap()
+        );
+
+        let legacy_conn: Connection = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "active": true,
+            "tcp": true,
+            "destination": "example.com",
+            "port": 443,
+            "outbound": "NL",
+            "started_unix_ms": 1000,
+            "sent": 10,
+            "received": 20
+        }))
+        .unwrap();
+        assert_eq!(legacy_conn.process, None);
+        assert_eq!(legacy_conn.rule_line, None);
+        assert_eq!(legacy_conn.rule, None);
+        assert_eq!(legacy_conn.target, None);
+
+        let enriched_conn = Connection {
+            id: 8,
+            active: true,
+            tcp: true,
+            destination: "discord.com".into(),
+            port: 443,
+            outbound: Some("NL-01".into()),
+            process: Some("discord.exe".into()),
+            rule_line: Some(14),
+            rule: Some("DOMAIN-SUFFIX,discord.com".into()),
+            target: Some("Proxy".into()),
+            started_unix_ms: 2000,
+            sent: 100,
+            received: 400,
+        };
+        let round_tripped: Connection =
+            serde_json::from_slice(&serde_json::to_vec(&enriched_conn).unwrap()).unwrap();
+        assert_eq!(round_tripped, enriched_conn);
     }
 }

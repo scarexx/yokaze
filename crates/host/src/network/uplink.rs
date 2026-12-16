@@ -1,6 +1,10 @@
 use std::{
     io,
-    sync::Mutex,
+    mem::MaybeUninit,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -10,64 +14,142 @@ use windows_sys::{
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceGuidToLuid, ConvertInterfaceIndexToLuid,
-                ConvertInterfaceLuidToGuid, GetIfEntry2, MIB_IF_ROW2,
+                ConvertInterfaceLuidToGuid, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
+                GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
+                MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
             },
             Ndis::{IfOperStatusUp, NET_LUID_LH},
         },
         Networking::WinSock::{
-            AF_INET, AF_INET6, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-            SO_PROTOCOL_INFOW, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW,
-            getsockopt, setsockopt,
+            ADDRESS_FAMILY, AF_INET, AF_INET6, IP_MULTICAST_IF, IP_UNICAST_IF, IPPROTO_IP,
+            IPPROTO_IPV6, IPV6_MULTICAST_IF, IPV6_UNICAST_IF, SO_PROTOCOL_INFOW, SOCK_DGRAM,
+            SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt, setsockopt,
         },
     },
     core::GUID,
 };
 
+const OBSERVATION_TTL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Default)]
+struct Observation {
+    ipv4: Option<u32>,
+    ipv6: Option<u32>,
+}
+
+pub type PhysicalGateway = (u64, std::net::IpAddr);
+
 pub struct PhysicalEgress {
     approved: Vec<GUID>,
     virtual_luid: u64,
-    observation: Mutex<Option<(Instant, Option<u32>)>>,
+    observation: Mutex<Option<(Instant, u64, Observation)>>,
+    generation: AtomicU64,
+    last_ipv4: AtomicU32,
 }
 
 impl PhysicalEgress {
     pub fn new(index: u32, fallback: &[u32], virtual_luid: u64) -> io::Result<Self> {
-        if fallback.len() > 8 {
+        if fallback.len() > 32 {
             return Err(io::Error::other("too many approved uplinks"));
         }
+        if index == 0 {
+            return Err(io::Error::other(
+                "uplink cannot identify the Yokaze adapter",
+            ));
+        }
         let mut approved = Vec::new();
-        for index in std::iter::once(index).chain(fallback.iter().copied()) {
+        for (pos, candidate) in std::iter::once(index)
+            .chain(fallback.iter().copied())
+            .enumerate()
+        {
+            if candidate == 0 {
+                if pos == 0 {
+                    return Err(io::Error::other(
+                        "uplink cannot identify the Yokaze adapter",
+                    ));
+                }
+                continue;
+            }
             let mut luid = NET_LUID_LH::default();
-            let mut guid = GUID::default();
-            let status = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
+            let status = unsafe { ConvertInterfaceIndexToLuid(candidate, &mut luid) };
             if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32));
+                if pos == 0 {
+                    return Err(io::Error::from_raw_os_error(status as i32));
+                }
+                continue;
             }
-            if index == 0 || unsafe { luid.Value } == virtual_luid {
-                return Err(io::Error::other(
-                    "uplink cannot identify the Yokaze adapter",
-                ));
+            if unsafe { luid.Value } == virtual_luid {
+                if pos == 0 {
+                    return Err(io::Error::other(
+                        "uplink cannot identify the Yokaze adapter",
+                    ));
+                }
+                continue;
             }
+            let mut guid = GUID::default();
             let status = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
             if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32));
+                if pos == 0 {
+                    return Err(io::Error::from_raw_os_error(status as i32));
+                }
+                continue;
             }
-            approved.push(guid);
+            if !approved.iter().any(|g| same_guid(g, &guid)) {
+                approved.push(guid);
+            }
         }
         Ok(Self {
             approved,
             virtual_luid,
             observation: Mutex::new(None),
+            generation: AtomicU64::new(1),
+            last_ipv4: AtomicU32::new(0),
         })
     }
 
-    pub fn current_index(&self) -> Option<u32> {
-        let mut observation = self.observation.lock().ok()?;
-        if let Some((observed, index)) = *observation
-            && observed.elapsed() < Duration::from_secs(1)
-        {
-            return index;
+    /// Force immediate re-discovery of the active physical uplink (e.g. on power resume or route change).
+    pub fn invalidate(&self) -> Option<u32> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.observation.lock() {
+            *guard = None;
         }
-        let index = self.approved.iter().find_map(|guid| {
+        self.current_index()
+    }
+
+    /// Returns `Some(new_index)` whenever the active physical IPv4 uplink roams to a different interface.
+    pub fn poll_roam(&self) -> Option<u32> {
+        let current = self.observe().ipv4?;
+        let previous = self.last_ipv4.swap(current, Ordering::AcqRel);
+        (previous != 0 && previous != current).then_some(current)
+    }
+
+    fn observe(&self) -> Observation {
+        let now_gen = self.generation.load(Ordering::Acquire);
+        if let Ok(guard) = self.observation.lock()
+            && let Some((at, seen_gen, obs)) = *guard
+            && seen_gen == now_gen
+            && at.elapsed() < OBSERVATION_TTL
+        {
+            return obs;
+        }
+        let approved_up = self.first_approved_up();
+        let ipv4 =
+            best_default_route_uplink(AF_INET, self.virtual_luid, &self.approved).or(approved_up);
+        let ipv6 = best_default_route_uplink(AF_INET6, self.virtual_luid, &self.approved).or(ipv4);
+        let obs = Observation { ipv4, ipv6 };
+        if let Some(idx) = ipv4 {
+            let _ = self
+                .last_ipv4
+                .compare_exchange(0, idx, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        if let Ok(mut guard) = self.observation.lock() {
+            *guard = Some((Instant::now(), now_gen, obs));
+        }
+        obs
+    }
+
+    fn first_approved_up(&self) -> Option<u32> {
+        self.approved.iter().find_map(|guid| {
             let mut row = MIB_IF_ROW2::default();
             if unsafe { ConvertInterfaceGuidToLuid(guid, &mut row.InterfaceLuid) } != 0
                 || unsafe { row.InterfaceLuid.Value } == self.virtual_luid
@@ -78,23 +160,31 @@ impl PhysicalEgress {
                 return None;
             }
             Some(row.InterfaceIndex)
-        });
-        *observation = Some((Instant::now(), index));
-        index
+        })
     }
-}
 
-impl SocketProtector for PhysicalEgress {
-    fn protect(&self, socket: SocketHandle) -> io::Result<()> {
-        let index = self
-            .current_index()
-            .ok_or_else(|| io::Error::other("no approved uplink is available"))?;
-        let socket = socket.raw() as usize;
+    pub fn current_index(&self) -> Option<u32> {
+        let obs = self.observe();
+        obs.ipv4.or(obs.ipv6)
+    }
+
+    /// Returns the active physical `(InterfaceLuid, NextHopIp)` gateways for IPv4 and IPv6
+    /// default routes so `KernelOffloadManager` can install `/32` and `/128` host routes
+    /// directly onto the hardware NIC.
+    pub fn active_gateways(&self) -> (Option<PhysicalGateway>, Option<PhysicalGateway>) {
+        (
+            best_default_route_gateway(AF_INET, self.virtual_luid, &self.approved),
+            best_default_route_gateway(AF_INET6, self.virtual_luid, &self.approved),
+        )
+    }
+
+    fn protect_raw(&self, raw_socket: usize) -> io::Result<()> {
+        let obs = self.observe();
         let mut info = WSAPROTOCOL_INFOW::default();
         let mut size = size_of::<WSAPROTOCOL_INFOW>() as i32;
         if unsafe {
             getsockopt(
-                socket,
+                raw_socket,
                 SOL_SOCKET,
                 SO_PROTOCOL_INFOW,
                 (&raw mut info).cast(),
@@ -104,12 +194,30 @@ impl SocketProtector for PhysicalEgress {
         {
             return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
-        let (level, option, bytes) = match info.iAddressFamily {
+        let (level, unicast_opt, multicast_opt, bytes) = match info.iAddressFamily {
             family if family == i32::from(AF_INET) => {
-                (IPPROTO_IP, IP_UNICAST_IF, index.to_be_bytes())
+                let index = obs
+                    .ipv4
+                    .or(obs.ipv6)
+                    .ok_or_else(|| io::Error::other("no approved uplink is available"))?;
+                (
+                    IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    IP_MULTICAST_IF,
+                    index.to_be_bytes(),
+                )
             }
             family if family == i32::from(AF_INET6) => {
-                (IPPROTO_IPV6, IPV6_UNICAST_IF, index.to_ne_bytes())
+                let index = obs
+                    .ipv6
+                    .or(obs.ipv4)
+                    .ok_or_else(|| io::Error::other("no approved uplink is available"))?;
+                (
+                    IPPROTO_IPV6,
+                    IPV6_UNICAST_IF,
+                    IPV6_MULTICAST_IF,
+                    index.to_ne_bytes(),
+                )
             }
             _ => {
                 return Err(io::Error::other(
@@ -117,11 +225,288 @@ impl SocketProtector for PhysicalEgress {
                 ));
             }
         };
-        if unsafe { setsockopt(socket, level, option, bytes.as_ptr(), bytes.len() as i32) }
-            == SOCKET_ERROR
+        if unsafe {
+            setsockopt(
+                raw_socket,
+                level,
+                unicast_opt,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+            )
+        } == SOCKET_ERROR
+        {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        // On Windows Winsock, IP_UNICAST_IF / IPV6_UNICAST_IF only govern unicast
+        // datagrams. Also pin IP_MULTICAST_IF / IPV6_MULTICAST_IF on UDP sockets so
+        // multicast packets can never route back into a lower-metric Wintun adapter.
+        if info.iSocketType == SOCK_DGRAM
+            && unsafe {
+                setsockopt(
+                    raw_socket,
+                    level,
+                    multicast_opt,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                )
+            } == SOCKET_ERROR
         {
             return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
         Ok(())
+    }
+}
+
+fn same_guid(a: &GUID, b: &GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
+
+fn is_yokaze_or_virtual_row(row: &MIB_IF_ROW2, virtual_luid: u64) -> bool {
+    if unsafe { row.InterfaceLuid.Value } == virtual_luid
+        || row.InterfaceIndex == 0
+        || row.OperStatus != IfOperStatusUp
+        || row.Type == IF_TYPE_SOFTWARE_LOOPBACK
+        || row.Type == IF_TYPE_TUNNEL
+    {
+        return true;
+    }
+    let len = row
+        .Alias
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(row.Alias.len());
+    let alias = String::from_utf16_lossy(&row.Alias[..len]).to_ascii_lowercase();
+    if alias.contains("wintun") || alias.contains("yokaze") || alias.contains("nexus") {
+        return true;
+    }
+    let dlen = row
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(row.Description.len());
+    let desc = String::from_utf16_lossy(&row.Description[..dlen]).to_ascii_lowercase();
+    desc.contains("wintun") || desc.contains("yokaze") || desc.contains("nexus")
+}
+
+/// Discovers the lowest-metric active physical default-route (`0.0.0.0/0` or `::/0`) interface.
+/// Because Full TUN installs split `/1` routes rather than `/0`, the OS physical `/0` route remains
+/// visible across Ethernet <-> Wi-Fi <-> USB tether transitions even while Full TUN is active.
+fn best_default_route_uplink(
+    family: ADDRESS_FAMILY,
+    virtual_luid: u64,
+    approved: &[GUID],
+) -> Option<u32> {
+    struct ForwardTable(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for ForwardTable {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeMibTable(self.0.cast()) };
+            }
+        }
+    }
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(family, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
+    let table = ForwardTable(table);
+    let entries: &[MaybeUninit<MIB_IPFORWARD_ROW2>] = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*table.0).Table).cast(),
+            (*table.0).NumEntries as usize,
+        )
+    };
+    let mut best: Option<((u64, bool), u32)> = None;
+    for route in entries {
+        let (prefix_len, route_luid, route_metric) = unsafe {
+            let ptr = route.as_ptr();
+            (
+                (*ptr).DestinationPrefix.PrefixLength,
+                (*ptr).InterfaceLuid,
+                (*ptr).Metric,
+            )
+        };
+        if prefix_len != 0 {
+            continue;
+        }
+        let luid = unsafe { route_luid.Value };
+        if luid == 0 || luid == virtual_luid {
+            continue;
+        }
+        let mut if_row = MIB_IF_ROW2 {
+            InterfaceLuid: route_luid,
+            ..Default::default()
+        };
+        if unsafe { GetIfEntry2(&mut if_row) } != 0
+            || is_yokaze_or_virtual_row(&if_row, virtual_luid)
+        {
+            continue;
+        }
+        let mut ip_iface = MaybeUninit::<MIB_IPINTERFACE_ROW>::zeroed();
+        unsafe {
+            let ptr = ip_iface.as_mut_ptr();
+            (*ptr).Family = family;
+            (*ptr).InterfaceLuid = route_luid;
+        }
+        let iface_metric = if unsafe { GetIpInterfaceEntry(ip_iface.as_mut_ptr()) } == 0 {
+            u64::from(unsafe { (*ip_iface.as_ptr()).Metric })
+        } else {
+            0
+        };
+        let total_metric = u64::from(route_metric).saturating_add(iface_metric);
+        let is_approved = approved.iter().any(|g| same_guid(g, &if_row.InterfaceGuid));
+        // Lower metric wins; on equal metric, prefer an explicitly approved interface (`!is_approved` == false < true).
+        let rank = (total_metric, !is_approved);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, if_row.InterfaceIndex));
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
+fn sockaddr_inet_to_ip(
+    addr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
+) -> Option<std::net::IpAddr> {
+    unsafe {
+        match addr.si_family {
+            f if f == AF_INET => {
+                let bytes = addr.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+                let ip = std::net::Ipv4Addr::from(bytes);
+                (!ip.is_unspecified()).then_some(std::net::IpAddr::V4(ip))
+            }
+            f if f == AF_INET6 => {
+                let ip = std::net::Ipv6Addr::from(addr.Ipv6.sin6_addr.u.Byte);
+                (!ip.is_unspecified()).then_some(std::net::IpAddr::V6(ip))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn best_default_route_gateway(
+    family: ADDRESS_FAMILY,
+    virtual_luid: u64,
+    approved: &[GUID],
+) -> Option<(u64, std::net::IpAddr)> {
+    struct ForwardTable(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for ForwardTable {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeMibTable(self.0.cast()) };
+            }
+        }
+    }
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(family, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
+    let table = ForwardTable(table);
+    let entries: &[MaybeUninit<MIB_IPFORWARD_ROW2>] = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*table.0).Table).cast(),
+            (*table.0).NumEntries as usize,
+        )
+    };
+    let mut best: Option<((u64, bool), (u64, std::net::IpAddr))> = None;
+    for route in entries {
+        let (prefix_len, route_luid, route_metric, next_hop) = unsafe {
+            let ptr = route.as_ptr();
+            (
+                (*ptr).DestinationPrefix.PrefixLength,
+                (*ptr).InterfaceLuid,
+                (*ptr).Metric,
+                sockaddr_inet_to_ip(&(*ptr).NextHop),
+            )
+        };
+        let Some(hop_ip) = next_hop else {
+            continue;
+        };
+        if prefix_len != 0 {
+            continue;
+        }
+        let luid = unsafe { route_luid.Value };
+        if luid == 0 || luid == virtual_luid {
+            continue;
+        }
+        let mut if_row = MIB_IF_ROW2 {
+            InterfaceLuid: route_luid,
+            ..Default::default()
+        };
+        if unsafe { GetIfEntry2(&mut if_row) } != 0
+            || is_yokaze_or_virtual_row(&if_row, virtual_luid)
+        {
+            continue;
+        }
+        let mut ip_iface = MaybeUninit::<MIB_IPINTERFACE_ROW>::zeroed();
+        unsafe {
+            let ptr = ip_iface.as_mut_ptr();
+            (*ptr).Family = family;
+            (*ptr).InterfaceLuid = route_luid;
+        }
+        let iface_metric = if unsafe { GetIpInterfaceEntry(ip_iface.as_mut_ptr()) } == 0 {
+            u64::from(unsafe { (*ip_iface.as_ptr()).Metric })
+        } else {
+            0
+        };
+        let total_metric = u64::from(route_metric).saturating_add(iface_metric);
+        let is_approved = approved.iter().any(|g| same_guid(g, &if_row.InterfaceGuid));
+        let rank = (total_metric, !is_approved);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, (luid, hop_ip)));
+        }
+    }
+    best.map(|(_, pair)| pair)
+}
+
+impl SocketProtector for PhysicalEgress {
+    fn protect(&self, socket: SocketHandle) -> io::Result<()> {
+        self.protect_raw(socket.raw() as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_index_and_filters_loopback_from_virtual_check() {
+        assert!(PhysicalEgress::new(0, &[], 12345).is_err());
+        let mut loopback = MIB_IF_ROW2 {
+            InterfaceIndex: 1,
+            OperStatus: IfOperStatusUp,
+            Type: IF_TYPE_SOFTWARE_LOOPBACK,
+            ..Default::default()
+        };
+        assert!(is_yokaze_or_virtual_row(&loopback, 999));
+        loopback.Type = 6; // IF_TYPE_ETHERNET_CSMACD
+        assert!(!is_yokaze_or_virtual_row(&loopback, 999));
+        loopback.InterfaceLuid.Value = 999;
+        assert!(is_yokaze_or_virtual_row(&loopback, 999));
+    }
+
+    #[test]
+    fn protects_ipv4_and_ipv6_udp_sockets_with_multicast_if() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::windows::io::AsRawSocket;
+
+        let Some(index) = best_default_route_uplink(AF_INET, 0, &[]) else {
+            return;
+        };
+        let egress = PhysicalEgress::new(index, &[], u64::MAX).expect("valid physical uplink");
+
+        let udp4 = UdpSocket::bind("0.0.0.0:0").unwrap();
+        egress
+            .protect_raw(udp4.as_raw_socket() as usize)
+            .expect("IPv4 UDP protect should set both IP_UNICAST_IF and IP_MULTICAST_IF");
+
+        if let Ok(udp6) = UdpSocket::bind("[::]:0") {
+            egress
+                .protect_raw(udp6.as_raw_socket() as usize)
+                .expect("IPv6 UDP protect should set both IPV6_UNICAST_IF and IPV6_MULTICAST_IF");
+        }
+
+        let tcp4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        egress
+            .protect_raw(tcp4.as_raw_socket() as usize)
+            .expect("IPv4 TCP protect should set IP_UNICAST_IF without failing on multicast opt");
     }
 }

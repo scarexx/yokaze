@@ -3,12 +3,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use async_trait::async_trait;
 use blake2::{
     Blake2s256, Blake2sMac, Digest,
     digest::{Mac, consts::U16},
@@ -17,9 +18,23 @@ use boringtun::noise::{Tunn, TunnResult, amnezia::AmneziaConfig};
 use bytes::Bytes;
 use ipnet::IpNet;
 use rand::Rng;
-use tokio::{net::UdpSocket, sync::mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UdpSocket,
+    sync::{mpsc, watch},
+};
 use vpn_subscription::awg::{Field, Standalone};
 use vpn_vless::SocketProtector;
+use xray_core_rs::{
+    CoreError, ExternalOutbound, ExternalUdpSession,
+    xray_wireguard::{self, FlowLimits, Netstack},
+};
+use xray_routing::{DomainHostIndex, Target, TargetAddr};
+use xray_transport::{
+    BoxedTransportStream, CachingDnsResolver, ConfiguredDnsResolver, DnsQueryMetadata,
+    DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer,
+    TransportDialer, TransportError, dns_response_matches_query,
+};
 
 use super::journal::Configuration;
 
@@ -29,9 +44,148 @@ pub(super) struct Traffic {
     pub received: AtomicU64,
 }
 
+impl Traffic {
+    fn total(&self) -> u64 {
+        self.sent
+            .load(Ordering::Relaxed)
+            .saturating_add(self.received.load(Ordering::Relaxed))
+    }
+}
+
+const DEFAULT_PORT_HOP_INTERVAL: Duration = Duration::from_secs(30);
+
+struct PortHopper {
+    ranges: Vec<(u16, u16)>,
+    interval: Duration,
+    next_hop: tokio::time::Instant,
+}
+
+impl PortHopper {
+    fn new(ranges: Vec<(u16, u16)>, interval: Duration) -> Option<Self> {
+        let ranges: Vec<(u16, u16)> = ranges
+            .into_iter()
+            .filter(|&(start, end)| start != 0 && start <= end)
+            .collect();
+        let total: u64 = ranges
+            .iter()
+            .map(|&(start, end)| u64::from(end) - u64::from(start) + 1)
+            .sum();
+        if total < 2 || interval.is_zero() {
+            return None;
+        }
+        let next_hop = tokio::time::Instant::now() + Self::jittered_interval(interval);
+        Some(Self {
+            ranges,
+            interval,
+            next_hop,
+        })
+    }
+
+    fn jittered_interval(base: Duration) -> Duration {
+        let base_ms = base.as_millis().clamp(100, 86_400_000) as u64;
+        let spread = (base_ms / 5).max(1);
+        let min_ms = base_ms.saturating_sub(spread).max(50);
+        let max_ms = base_ms.saturating_add(spread);
+        Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+    }
+
+    fn pick_port(&self, current: u16) -> u16 {
+        let total: u64 = self
+            .ranges
+            .iter()
+            .map(|&(start, end)| u64::from(end) - u64::from(start) + 1)
+            .sum();
+        let mut rng = rand::rng();
+        for _ in 0..4 {
+            let mut offset = rng.random_range(0..total);
+            for &(start, end) in &self.ranges {
+                let span = u64::from(end) - u64::from(start) + 1;
+                if offset < span {
+                    let port = start + offset as u16;
+                    if port != current {
+                        return port;
+                    }
+                    break;
+                }
+                offset -= span;
+            }
+        }
+        for &(start, end) in &self.ranges {
+            if start != current {
+                return start;
+            }
+            if end != current {
+                return end;
+            }
+        }
+        current
+    }
+
+    fn due(&self, now: tokio::time::Instant) -> bool {
+        now >= self.next_hop
+    }
+
+    fn advance(&mut self, now: tokio::time::Instant) {
+        self.next_hop = now + Self::jittered_interval(self.interval);
+    }
+}
+
+fn parse_endpoint_ports(endpoint: &str) -> io::Result<(&str, Vec<(u16, u16)>)> {
+    let (host, raw_ports) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| io::Error::other("invalid AWG endpoint"))?;
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() || raw_ports.is_empty() {
+        return Err(io::Error::other("invalid AWG endpoint"));
+    }
+    let mut ranges = Vec::new();
+    for part in raw_ports.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(io::Error::other("invalid AWG endpoint port"));
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let start: u16 = start
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::other("invalid AWG endpoint port"))?;
+            let end: u16 = end
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::other("invalid AWG endpoint port"))?;
+            if start == 0 || start > end {
+                return Err(io::Error::other("invalid AWG endpoint port range"));
+            }
+            ranges.push((start, end));
+        } else {
+            let port: u16 = part
+                .parse()
+                .map_err(|_| io::Error::other("invalid AWG endpoint port"))?;
+            if port == 0 {
+                return Err(io::Error::other("invalid AWG endpoint port"));
+            }
+            ranges.push((port, port));
+        }
+    }
+    Ok((host, ranges))
+}
+
+fn next_timer_interval() -> Duration {
+    // Jitter timer ticks (80..=140 ms) to break fixed-cadence keepalive/rekey timing fingerprints.
+    Duration::from_millis(rand::rng().random_range(80..=140))
+}
+
+#[derive(Clone, Copy)]
+enum DrainMode {
+    None,
+    Decapsulate,
+    Timers,
+}
+
 pub(super) struct Peer {
     socket: UdpSocket,
     endpoint: SocketAddr,
+    hopper: Option<PortHopper>,
     tunnel: Tunn,
     prelude: Option<Prelude>,
     pub mtu: u16,
@@ -145,7 +299,10 @@ fn tunnel(c: &Standalone) -> io::Result<Tunn> {
 /// Generate a lease from the same parsed peer the service will consume.
 /// Use host prefixes so a local assignment doesn't capture adjacent addresses.
 pub fn awg_routes(bytes: &[u8], journal: &std::path::Path) -> io::Result<serde_json::Value> {
-    let c = vpn_subscription::awg::from_bytes(bytes)?;
+    let mut c = vpn_subscription::awg::from_bytes(bytes)?;
+    if c.addresses.iter().any(IpAddr::is_ipv6) && (576..1280).contains(&c.mtu) {
+        c.mtu = 1280;
+    }
     tunnel(&c)?;
     let allowed = c
         .allowed
@@ -232,23 +389,31 @@ impl Peer {
         lease: &Configuration,
         protector: &dyn SocketProtector,
     ) -> io::Result<Self> {
+        if c.addresses.iter().any(IpAddr::is_ipv6) && (576..1280).contains(&c.mtu) {
+            c.mtu = 1280;
+        }
         let allowed = validate(&c, lease)?;
         let tunnel = tunnel(&c)?;
-        let endpoint = tokio::net::lookup_host(&c.endpoint)
+        let (host, port_ranges) = parse_endpoint_ports(&c.endpoint)?;
+        let initial_port = port_ranges[0].0;
+        let endpoint = tokio::net::lookup_host((host, initial_port))
             .await?
             .next()
             .ok_or_else(|| io::Error::other("AWG endpoint unavailable"))?;
+        let hopper = PortHopper::new(port_ranges, DEFAULT_PORT_HOP_INTERVAL);
         let socket = std::net::UdpSocket::bind((
             if endpoint.is_ipv4() { "0.0.0.0" } else { "::" },
             c.listen_port,
         ))?;
         xray_transport::protect_std_udp_socket(&socket, Some(protector))
             .map_err(|_| io::Error::other("AWG physical binding failed"))?;
+        tune_udp_buffers(&socket);
         socket.set_nonblocking(true)?;
         socket.connect(endpoint)?;
         let mut peer = Self {
             socket: UdpSocket::from_std(socket)?,
             endpoint,
+            hopper,
             tunnel,
             prelude: Prelude::new(&mut c),
             mtu: c.mtu,
@@ -257,85 +422,835 @@ impl Peer {
             traffic: Arc::default(),
         };
         // Authenticate before publishing a route or reporting connected.
-        peer.drive(None).await?;
+        peer.drive(None, None).await?;
+        Ok(peer)
+    }
+
+    pub async fn connect_inline(
+        mut c: Standalone,
+        allowed: Vec<IpNet>,
+        endpoint: SocketAddr,
+        protector: Option<&dyn SocketProtector>,
+    ) -> io::Result<Self> {
+        let tunnel = tunnel(&c)?;
+        let hopper = parse_endpoint_ports(&c.endpoint)
+            .ok()
+            .and_then(|(_, ranges)| PortHopper::new(ranges, DEFAULT_PORT_HOP_INTERVAL));
+        let socket = std::net::UdpSocket::bind((
+            if endpoint.is_ipv4() { "0.0.0.0" } else { "::" },
+            c.listen_port,
+        ))?;
+        if let Some(protector) = protector {
+            xray_transport::protect_std_udp_socket(&socket, Some(protector))
+                .map_err(|_| io::Error::other("AWG physical binding failed"))?;
+        }
+        tune_udp_buffers(&socket);
+        socket.set_nonblocking(true)?;
+        socket.connect(endpoint)?;
+        let mut peer = Self {
+            socket: UdpSocket::from_std(socket)?,
+            endpoint,
+            hopper,
+            tunnel,
+            prelude: Prelude::new(&mut c),
+            mtu: c.mtu,
+            allowed,
+            local: c.addresses,
+            traffic: Arc::default(),
+        };
+        tokio::time::timeout(Duration::from_secs(8), peer.drive(None, None))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "AWG handshake timed out"))??;
         Ok(peer)
     }
 
     pub async fn run(mut self, rx: mpsc::Receiver<Bytes>, tx: mpsc::Sender<Bytes>) {
-        let _ = self.drive(Some((rx, tx))).await;
+        let _ = self.drive(Some((rx, tx)), None).await;
+    }
+
+    pub async fn run_until(
+        mut self,
+        rx: mpsc::Receiver<Bytes>,
+        tx: mpsc::Sender<Bytes>,
+        stop: watch::Receiver<bool>,
+    ) {
+        let _ = self.drive(Some((rx, tx)), Some(stop)).await;
+    }
+
+    async fn maybe_hop_port(&mut self) {
+        let Some(hopper) = self.hopper.as_mut() else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        if !hopper.due(now) {
+            return;
+        }
+        hopper.advance(now);
+        let next_port = hopper.pick_port(self.endpoint.port());
+        if next_port == self.endpoint.port() {
+            return;
+        }
+        let mut next_endpoint = self.endpoint;
+        next_endpoint.set_port(next_port);
+        if self.socket.connect(next_endpoint).await.is_ok() {
+            self.endpoint = next_endpoint;
+        }
+    }
+
+    async fn handle_step(
+        &mut self,
+        first: impl for<'a> FnOnce(&mut Tunn, &'a mut [u8]) -> TunnResult<'a>,
+        out: &mut [u8],
+        drain_mode: DrainMode,
+        channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
+    ) -> io::Result<bool> {
+        enum Next {
+            Done,
+            Closed,
+            Drain,
+        }
+        let mut next = {
+            let action = first(&mut self.tunnel, out);
+            match action {
+                TunnResult::WriteToNetwork(bytes) => {
+                    if let Some(prelude) = &self.prelude
+                        && prelude.initiation(bytes)
+                    {
+                        prelude.send(&self.socket).await?;
+                    }
+                    self.socket.send(bytes).await?;
+                    match drain_mode {
+                        DrainMode::None => Next::Done,
+                        DrainMode::Decapsulate | DrainMode::Timers => Next::Drain,
+                    }
+                }
+                TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
+                    if self.deliver_inbound(packet, channels).await {
+                        Next::Done
+                    } else {
+                        Next::Closed
+                    }
+                }
+                TunnResult::Err(_) if self.tunnel.is_expired() => {
+                    return Err(io::Error::other("AWG peer expired"));
+                }
+                TunnResult::Done | TunnResult::Err(_) => Next::Done,
+            }
+        };
+        let mut drained = 0usize;
+        while matches!(next, Next::Drain) && drained < 132 {
+            drained += 1;
+            let followup = match drain_mode {
+                DrainMode::None => break,
+                DrainMode::Decapsulate => self.tunnel.decapsulate(None, &[], out),
+                DrainMode::Timers => self.tunnel.update_timers(out),
+            };
+            next = match followup {
+                TunnResult::WriteToNetwork(bytes) => {
+                    if let Some(prelude) = &self.prelude
+                        && prelude.initiation(bytes)
+                    {
+                        prelude.send(&self.socket).await?;
+                    }
+                    self.socket.send(bytes).await?;
+                    Next::Drain
+                }
+                TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
+                    if self.deliver_inbound(packet, channels).await {
+                        Next::Done
+                    } else {
+                        Next::Closed
+                    }
+                }
+                TunnResult::Err(_) if self.tunnel.is_expired() => {
+                    return Err(io::Error::other("AWG peer expired"));
+                }
+                TunnResult::Done | TunnResult::Err(_) => Next::Done,
+            };
+        }
+        Ok(!matches!(next, Next::Closed))
+    }
+
+    async fn deliver_inbound(
+        &self,
+        packet: &[u8],
+        channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
+    ) -> bool {
+        let source = match packet.first().map(|b| b >> 4) {
+            Some(4) if packet.len() >= 20 => {
+                IpAddr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap())
+            }
+            Some(6) if packet.len() >= 40 => {
+                IpAddr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap())
+            }
+            _ => return true,
+        };
+        if self.allowed.iter().any(|n| n.contains(&source))
+            && Tunn::dst_address(packet).is_some_and(|dst| self.local.contains(&dst))
+            && let Some((_, tx)) = channels
+        {
+            let len = packet.len() as u64;
+            let payload = Bytes::copy_from_slice(packet);
+            match tx.try_send(payload) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(payload)) => {
+                    if tx.send(payload).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+            self.traffic.received.fetch_add(len, Ordering::Relaxed);
+        }
+        true
     }
 
     async fn drive(
         &mut self,
         mut channels: Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
+        mut stop: Option<watch::Receiver<bool>>,
     ) -> io::Result<()> {
-        let mut timer = tokio::time::interval(Duration::from_millis(100));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        const BATCH_LIMIT: usize = 32;
+        let timer = tokio::time::sleep(next_timer_interval());
+        tokio::pin!(timer);
         let mut wire = vec![0; 65536];
         let mut out = vec![0; 65536];
         let mut initiate = channels.is_none();
         loop {
-            let mut action = if initiate {
+            if stop.as_ref().is_some_and(|s| *s.borrow()) {
+                return Ok(());
+            }
+            enum Trigger {
+                Stop,
+                Timer,
+                Wire(usize),
+                Ignore,
+                Outbound(Bytes),
+                Closed,
+            }
+            let trigger = if initiate {
                 initiate = false;
-                self.tunnel.format_handshake_initiation(&mut out, false)
+                if !self
+                    .handle_step(
+                        |tunnel, buf| tunnel.format_handshake_initiation(buf, false),
+                        &mut out,
+                        DrainMode::Timers,
+                        &channels,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+                if channels.is_none() && self.tunnel.stats().0.is_some() {
+                    return Ok(());
+                }
+                continue;
             } else {
+                // Fair polling between inbound UDP and outbound tunnel packets prevents
+                // continuous downloads from starving outgoing TCP ACKs (and vice versa).
                 tokio::select! {
-                    _=timer.tick()=>self.tunnel.update_timers(&mut out),
-                    size=self.socket.recv(&mut wire)=>self.tunnel.decapsulate_from(Some(self.endpoint),&wire[..size?],&mut out),
-                    packet=async { match channels.as_mut(){Some((rx,_))=>rx.recv().await,None=>std::future::pending().await} }=>{
-                        let Some(packet)=packet else{return Ok(())};
-                        if !Tunn::dst_address(&packet).is_some_and(|dst|self.allowed.iter().any(|n|n.contains(&dst))) {continue;}
-                        self.traffic.sent.fetch_add(packet.len() as u64,Ordering::Relaxed);
-                        self.tunnel.encapsulate(&packet,&mut out)
+                    _ = async {
+                        match stop.as_mut() {
+                            Some(s) => { let _ = s.wait_for(|v| *v).await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Trigger::Stop,
+                    _ = &mut timer => Trigger::Timer,
+                    size = self.socket.recv(&mut wire) => match size {
+                        Ok(n) => Trigger::Wire(n),
+                        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => Trigger::Ignore,
+                        Err(err) => return Err(err),
+                    },
+                    packet = async { match channels.as_mut(){Some((rx,_))=>rx.recv().await,None=>std::future::pending().await} } => {
+                        match packet {
+                            Some(p) => Trigger::Outbound(p),
+                            None => Trigger::Closed,
+                        }
                     }
                 }
             };
-            loop {
-                match action {
-                    TunnResult::WriteToNetwork(bytes) => {
-                        if let Some(prelude) = &self.prelude
-                            && prelude.initiation(bytes)
-                        {
-                            prelude.send(&self.socket).await?;
-                        }
-                        self.socket.send(bytes).await?;
-                        action = self.tunnel.decapsulate(None, &[], &mut out);
+            match trigger {
+                Trigger::Stop | Trigger::Closed => return Ok(()),
+                Trigger::Ignore => {}
+                Trigger::Timer => {
+                    timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + next_timer_interval());
+                    self.maybe_hop_port().await;
+                    if !self
+                        .handle_step(
+                            |tunnel, buf| tunnel.update_timers(buf),
+                            &mut out,
+                            DrainMode::Timers,
+                            &channels,
+                        )
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    TunnResult::WriteToTunnelV4(packet, _)
-                    | TunnResult::WriteToTunnelV6(packet, _) => {
-                        let source = match packet.first().map(|b| b >> 4) {
-                            Some(4) if packet.len() >= 20 => {
-                                IpAddr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap())
-                            }
-                            Some(6) if packet.len() >= 40 => {
-                                IpAddr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap())
-                            }
-                            _ => break,
-                        };
-                        if self.allowed.iter().any(|n| n.contains(&source))
-                            && Tunn::dst_address(packet)
-                                .is_some_and(|dst| self.local.contains(&dst))
-                            && let Some((_, tx)) = &channels
+                }
+                Trigger::Wire(first_len) => {
+                    let endpoint = self.endpoint;
+                    let mut len = first_len;
+                    for i in 0..BATCH_LIMIT {
+                        let pkt = &wire[..len];
+                        if !self
+                            .handle_step(
+                                |tunnel, buf| tunnel.decapsulate_from(Some(endpoint), pkt, buf),
+                                &mut out,
+                                DrainMode::Decapsulate,
+                                &channels,
+                            )
+                            .await?
                         {
-                            if tx.send(Bytes::copy_from_slice(packet)).await.is_err() {
+                            return Ok(());
+                        }
+                        if i + 1 == BATCH_LIMIT {
+                            break;
+                        }
+                        match self.socket.try_recv(&mut wire) {
+                            Ok(n) => len = n,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Trigger::Outbound(first_packet) => {
+                    let mut packet = first_packet;
+                    for i in 0..BATCH_LIMIT {
+                        if Tunn::dst_address(&packet)
+                            .is_some_and(|dst| self.allowed.iter().any(|n| n.contains(&dst)))
+                        {
+                            self.traffic
+                                .sent
+                                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                            let pkt = &packet[..];
+                            if !self
+                                .handle_step(
+                                    |tunnel, buf| tunnel.encapsulate(pkt, buf),
+                                    &mut out,
+                                    DrainMode::None,
+                                    &channels,
+                                )
+                                .await?
+                            {
                                 return Ok(());
                             }
-                            self.traffic
-                                .received
-                                .fetch_add(packet.len() as u64, Ordering::Relaxed);
                         }
-                        break;
+                        if i + 1 == BATCH_LIMIT {
+                            break;
+                        }
+                        let Some((rx, _)) = channels.as_mut() else {
+                            break;
+                        };
+                        match rx.try_recv() {
+                            Ok(next) => packet = next,
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+                        }
                     }
-                    TunnResult::Err(_) if self.tunnel.is_expired() => {
-                        return Err(io::Error::other("AWG peer expired"));
-                    }
-                    TunnResult::Done | TunnResult::Err(_) => break,
                 }
             }
             if channels.is_none() && self.tunnel.stats().0.is_some() {
                 return Ok(());
             }
         }
+    }
+}
+
+fn tune_udp_buffers(socket: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_UDP_CONNRESET, SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, WSAIoctl, setsockopt,
+    };
+    // 4 MiB socket buffers prevent Windows's 64 KiB default UDP queue from dropping
+    // bursts during high-throughput AmneziaWG downloads/uploads.
+    let size: i32 = 4 * 1024 * 1024;
+    let raw = socket.as_raw_socket() as usize;
+    let enable_connreset: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&raw const size).cast(),
+            size_of::<i32>() as i32,
+        );
+        let _ = setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            (&raw const size).cast(),
+            size_of::<i32>() as i32,
+        );
+        // Disable WSAECONNRESET on ICMP Port Unreachable so transient router/NAT
+        // errors or port-hop transitions never kill the AWG UDP receive loop.
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&raw const enable_connreset).cast(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+const AWG_IDLE_CLOSE: Duration = Duration::from_secs(300);
+
+struct NoLocalFallback;
+
+#[async_trait]
+impl DnsResolver for NoLocalFallback {
+    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        Err(TransportError::DnsNoData(domain.to_owned(), port))
+    }
+}
+
+struct AwgTunnelDns(Netstack);
+
+#[async_trait]
+impl DnsQueryTransport for AwgTunnelDns {
+    async fn exchange(
+        &self,
+        server: &NameServer,
+        transport: DnsQueryTransportKind,
+        _metadata: DnsQueryMetadata<'_>,
+        query: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let NameServer::Socket(server) = server else {
+            return Err(io::Error::other("AWG remote DNS must be an IP literal"));
+        };
+        match transport {
+            DnsQueryTransportKind::Udp => {
+                let session = self.0.open_udp(*server).await.map_err(io::Error::other)?;
+                session.send(query).await.map_err(io::Error::other)?;
+                let mut resend = tokio::time::interval(Duration::from_secs(1));
+                resend.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                resend.tick().await;
+                let mut unrelated = 0usize;
+                while unrelated < 32 {
+                    tokio::select! {
+                        reply = session.recv() => {
+                            let reply = reply.map_err(io::Error::other)?;
+                            if dns_response_matches_query(query, &reply) {
+                                return Ok(reply.to_vec());
+                            }
+                            unrelated += 1;
+                        }
+                        _ = resend.tick() => {
+                            session.send(query).await.map_err(io::Error::other)?;
+                        }
+                    }
+                }
+                Err(io::Error::other(
+                    "too many unrelated AWG tunnel DNS replies",
+                ))
+            }
+            DnsQueryTransportKind::Tcp => {
+                let length = u16::try_from(query.len())
+                    .map_err(|_| io::Error::other("DNS query exceeds TCP framing limit"))?;
+                let mut stream = self.0.connect(*server).await.map_err(io::Error::other)?;
+                stream.write_u16(length).await?;
+                stream.write_all(query).await?;
+                stream.flush().await?;
+                let length = usize::from(stream.read_u16().await?);
+                let mut reply = vec![0; length];
+                stream.read_exact(&mut reply).await?;
+                Ok(reply)
+            }
+            _ => Err(io::Error::other("unsupported AWG tunnel DNS transport")),
+        }
+    }
+}
+
+fn tunnel_dns_resolver(stack: Netstack, servers: &[IpAddr]) -> Arc<dyn DnsResolver> {
+    let resolver = ConfiguredDnsResolver::new(
+        DomainHostIndex::default(),
+        servers
+            .iter()
+            .map(|ip| NameServer::Socket(SocketAddr::new(*ip, 53)))
+            .collect(),
+        Arc::new(NoLocalFallback),
+    )
+    .with_query_transport(Arc::new(AwgTunnelDns(stack)))
+    .with_resolution_timeout(Duration::from_secs(8));
+    Arc::new(CachingDnsResolver::with_ttl(
+        Arc::new(resolver),
+        Duration::from_secs(300),
+    ))
+}
+
+struct AwgUdpSession(xray_wireguard::UdpSession);
+
+#[async_trait]
+impl ExternalUdpSession for AwgUdpSession {
+    fn peer_addr(&self) -> SocketAddr {
+        self.0.peer_addr()
+    }
+
+    fn max_payload(&self) -> usize {
+        self.0.max_payload()
+    }
+
+    async fn send(&self, payload: &[u8]) -> io::Result<()> {
+        self.0.send(payload).await.map_err(io::Error::other)
+    }
+
+    async fn recv(&self) -> io::Result<Bytes> {
+        self.0.recv().await.map_err(io::Error::other)
+    }
+}
+
+struct AwgSession {
+    netstack: Netstack,
+    dns: Arc<dyn DnsResolver>,
+    stop: watch::Sender<bool>,
+    traffic: Arc<Traffic>,
+    last_traffic: u64,
+    id: u64,
+    last_used: tokio::time::Instant,
+}
+
+impl Drop for AwgSession {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.netstack.close();
+    }
+}
+
+struct AwgOwner {
+    config: Standalone,
+    allowed: Vec<IpNet>,
+    remote_dns: Vec<IpAddr>,
+    default_protector: Option<Arc<dyn SocketProtector>>,
+    session: Mutex<Option<AwgSession>>,
+    connecting: tokio::sync::Mutex<()>,
+    closed: watch::Sender<bool>,
+    sessions: AtomicU64,
+}
+
+/// Inline AmneziaWG outbound backed by boringtun + xray-wireguard's userspace Netstack.
+/// Works identically in both System Proxy and Full TUN modes for TCP and UDP.
+pub struct AwgNetstackOutbound(Arc<AwgOwner>);
+
+impl AwgNetstackOutbound {
+    pub fn new(
+        config: Standalone,
+        default_protector: Option<Arc<dyn SocketProtector>>,
+    ) -> io::Result<Self> {
+        tunnel(&config)?;
+        let allowed = config
+            .allowed
+            .iter()
+            .map(|s| {
+                s.parse::<IpNet>()
+                    .map_err(|_| io::Error::other("invalid AWG allowed IP"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let allowed = IpNet::aggregate(&allowed);
+        if config.addresses.is_empty()
+            || config.addresses.iter().filter(|ip| ip.is_ipv4()).count() > 1
+            || config.addresses.iter().filter(|ip| ip.is_ipv6()).count() > 1
+        {
+            return Err(io::Error::other("invalid AWG local addresses"));
+        }
+        let remote_dns = if !config.dns.is_empty() {
+            config.dns.clone()
+        } else if config.remote_dns_resolve {
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(Self(Arc::new(AwgOwner {
+            config,
+            allowed,
+            remote_dns,
+            default_protector,
+            session: Mutex::new(None),
+            connecting: tokio::sync::Mutex::new(()),
+            closed: watch::channel(false).0,
+            sessions: AtomicU64::new(0),
+        })))
+    }
+
+    fn routable(&self, ip: IpAddr) -> bool {
+        self.0
+            .config
+            .addresses
+            .iter()
+            .any(|local| local.is_ipv4() == ip.is_ipv4())
+            && self.0.allowed.iter().any(|net| net.contains(&ip))
+    }
+
+    fn has_routable_remote_dns(&self) -> bool {
+        self.0.remote_dns.iter().any(|ip| self.routable(*ip))
+    }
+
+    async fn resolve_endpoint(&self, bootstrap: &dyn DnsResolver) -> Result<SocketAddr, CoreError> {
+        if let Ok(addr) = self.0.config.endpoint.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        let (host, ranges) = parse_endpoint_ports(&self.0.config.endpoint)?;
+        let port = ranges[0].0;
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let lookup = bootstrap
+            .resolve_all(host, port)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        lookup
+            .socket_addrs()
+            .first()
+            .copied()
+            .ok_or_else(|| io::Error::other("AWG endpoint unavailable").into())
+    }
+
+    async fn ensure_session(
+        &self,
+        bootstrap: &dyn DnsResolver,
+        dialer: &TransportDialer,
+    ) -> Result<(Netstack, Arc<dyn DnsResolver>), CoreError> {
+        if *self.0.closed.borrow() {
+            return Err(xray_wireguard::Error::Closed.into());
+        }
+        {
+            let mut slot = self.0.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = slot.as_mut().filter(|s| s.netstack.is_live()) {
+                cached.last_used = tokio::time::Instant::now();
+                return Ok((cached.netstack.clone(), cached.dns.clone()));
+            }
+        }
+        let _guard = self.0.connecting.lock().await;
+        if *self.0.closed.borrow() {
+            return Err(xray_wireguard::Error::Closed.into());
+        }
+        {
+            let mut slot = self.0.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = slot.as_mut().filter(|s| s.netstack.is_live()) {
+                cached.last_used = tokio::time::Instant::now();
+                return Ok((cached.netstack.clone(), cached.dns.clone()));
+            }
+            slot.take();
+        }
+        let endpoint = self.resolve_endpoint(bootstrap).await?;
+        let protector = dialer
+            .socket_protector_arc()
+            .or_else(|| self.0.default_protector.clone());
+        let peer = Peer::connect_inline(
+            self.0.config.clone(),
+            self.0.allowed.clone(),
+            endpoint,
+            protector.as_deref(),
+        )
+        .await?;
+        let traffic = Arc::clone(&peer.traffic);
+        let last_traffic = traffic.total();
+        let mtu = self.0.config.mtu.clamp(1280, 9000);
+        let (netstack, packets) =
+            Netstack::start_with_limits(self.0.config.addresses.clone(), mtu, FlowLimits::DESKTOP)?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let stack_for_peer = netstack.clone();
+        tokio::spawn(async move {
+            peer.run_until(packets.outgoing, packets.incoming, stop_rx)
+                .await;
+            stack_for_peer.close();
+        });
+        let dns = tunnel_dns_resolver(netstack.clone(), &self.0.remote_dns);
+        let id = self.0.sessions.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self.0.session.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.0.closed.borrow() {
+            let _ = stop_tx.send(true);
+            netstack.close();
+            return Err(xray_wireguard::Error::Closed.into());
+        }
+        *slot = Some(AwgSession {
+            netstack: netstack.clone(),
+            dns: dns.clone(),
+            stop: stop_tx,
+            traffic,
+            last_traffic,
+            id,
+            last_used: tokio::time::Instant::now(),
+        });
+        if self.0.config.keepalive.is_none() {
+            tokio::spawn(close_awg_when_idle_after(
+                Arc::downgrade(&self.0),
+                id,
+                AWG_IDLE_CLOSE,
+            ));
+        }
+        Ok((netstack, dns))
+    }
+
+    async fn resolve_destinations(
+        &self,
+        target: &Target,
+        tunnel_dns: &dyn DnsResolver,
+        caller_dns: &dyn DnsResolver,
+    ) -> Result<Vec<SocketAddr>, CoreError> {
+        let has_ipv6 = self.0.config.addresses.iter().any(IpAddr::is_ipv6);
+        let strategy = if !has_ipv6 {
+            DnsQueryStrategy::UseIpv4
+        } else if self.0.config.addresses.iter().all(IpAddr::is_ipv6) {
+            DnsQueryStrategy::UseIpv6
+        } else {
+            DnsQueryStrategy::UseIp
+        };
+        let resolver = if self.has_routable_remote_dns() {
+            tunnel_dns
+        } else {
+            caller_dns
+        };
+        let mut candidates = match &target.addr {
+            TargetAddr::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
+            TargetAddr::Domain(domain) => match domain.parse::<IpAddr>() {
+                Ok(ip) => vec![SocketAddr::new(ip, target.port)],
+                Err(_) => resolver
+                    .resolve_all_with_strategy(domain, target.port, strategy)
+                    .await?
+                    .socket_addrs()
+                    .to_vec(),
+            },
+        };
+        candidates.retain(|addr| self.routable(addr.ip()));
+        if has_ipv6 {
+            candidates.sort_by_key(SocketAddr::is_ipv4);
+        }
+        candidates.truncate(8);
+        if candidates.is_empty() {
+            return Err(xray_wireguard::Error::NoRoute.into());
+        }
+        Ok(candidates)
+    }
+
+    async fn bounded<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, CoreError>>,
+    ) -> Result<T, CoreError> {
+        let mut closed = self.0.closed.subscribe();
+        if *closed.borrow() {
+            return Err(xray_wireguard::Error::Closed.into());
+        }
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(xray_wireguard::Error::Closed.into()),
+            result = tokio::time::timeout(Duration::from_secs(12), operation) => {
+                result.map_err(|_| CoreError::from(xray_wireguard::Error::Timeout))?
+            }
+        }
+    }
+}
+
+async fn close_awg_when_idle_after(owner: Weak<AwgOwner>, id: u64, idle: Duration) {
+    let mut deadline = tokio::time::Instant::now() + idle;
+    loop {
+        tokio::time::sleep_until(deadline).await;
+        let Some(owner) = owner.upgrade() else {
+            return;
+        };
+        let mut slot = owner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cached) = slot.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let current_traffic = cached.traffic.total();
+        if current_traffic != cached.last_traffic || cached.netstack.open_flows() > 0 {
+            cached.last_traffic = current_traffic;
+            cached.last_used = now;
+            deadline = now + idle;
+            continue;
+        }
+        let next = cached.last_used + idle;
+        if next > now {
+            deadline = next;
+            continue;
+        }
+        slot.take();
+        return;
+    }
+}
+
+#[async_trait]
+impl ExternalOutbound for AwgNetstackOutbound {
+    fn protocol_label(&self) -> &'static str {
+        "amneziawg"
+    }
+
+    async fn open_tcp(
+        &self,
+        target: &Target,
+        destination: &dyn DnsResolver,
+        bootstrap: &dyn DnsResolver,
+        dialer: &TransportDialer,
+    ) -> Result<BoxedTransportStream, CoreError> {
+        self.bounded(async {
+            let (netstack, tunnel_dns) = self.ensure_session(bootstrap, dialer).await?;
+            let addresses = self
+                .resolve_destinations(target, tunnel_dns.as_ref(), destination)
+                .await?;
+            let mut last_error: CoreError = xray_wireguard::Error::NoRoute.into();
+            let last = addresses.len() - 1;
+            for (idx, addr) in addresses.into_iter().enumerate() {
+                let slot = netstack.tcp_slot().await?;
+                let attempt = if idx == last { 8 } else { 3 };
+                match tokio::time::timeout(
+                    Duration::from_secs(attempt),
+                    netstack.connect_with_slot(slot, addr),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(Box::new(stream) as BoxedTransportStream),
+                    Ok(Err(err)) => last_error = err.into(),
+                    Err(_) => last_error = xray_wireguard::Error::Timeout.into(),
+                }
+            }
+            Err(last_error)
+        })
+        .await
+    }
+
+    async fn open_udp(
+        &self,
+        target: &Target,
+        destination: &dyn DnsResolver,
+        bootstrap: &dyn DnsResolver,
+        dialer: &TransportDialer,
+    ) -> Result<Box<dyn ExternalUdpSession>, CoreError> {
+        self.bounded(async {
+            let (netstack, tunnel_dns) = self.ensure_session(bootstrap, dialer).await?;
+            let addresses = self
+                .resolve_destinations(target, tunnel_dns.as_ref(), destination)
+                .await?;
+            let addr = addresses[0];
+            let session = netstack.open_udp(addr).await?;
+            Ok(Box::new(AwgUdpSession(session)) as Box<dyn ExternalUdpSession>)
+        })
+        .await
+    }
+
+    fn close(&self) {
+        let _ = self.0.closed.send(true);
+        self.0
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -360,6 +1275,7 @@ mod tests {
             padding: [11, 13, 7, 9],
             junk: [2, 32, 64],
             dns: vec![],
+            remote_dns_resolve: false,
             signatures: vec![],
         }
     }
@@ -369,6 +1285,7 @@ mod tests {
         Peer {
             socket,
             endpoint,
+            hopper: None,
             tunnel: tunnel(&c).unwrap(),
             prelude: Prelude::new(&mut c),
             mtu: c.mtu,
@@ -433,7 +1350,7 @@ mod tests {
             }
         };
         tokio::select! {
-            _=peer.drive(None)=>panic!("unexpected handshake completion"),
+            _=peer.drive(None, None)=>panic!("unexpected handshake completion"),
             result=timeout(Duration::from_secs(2),test)=>result.unwrap(),
         }
     }
@@ -449,6 +1366,7 @@ mod tests {
             full_tun: false,
             full_ipv4: false,
             dns_ipv4: vec![],
+            dns_ipv6: vec![],
         };
         assert!(validate(&a, &lease).is_err());
         a.allowed.push("203.0.113.0/24".into());
@@ -461,7 +1379,7 @@ mod tests {
         let (_hold, rx) = mpsc::channel(1);
         let (tx, mut received) = mpsc::channel(1);
         let responder = tokio::spawn(b.run(rx, tx));
-        timeout(Duration::from_secs(3), a.drive(None))
+        timeout(Duration::from_secs(3), a.drive(None, None))
             .await
             .unwrap()
             .unwrap();
@@ -479,6 +1397,291 @@ mod tests {
             packet
         );
         initiator.abort();
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_awg_netstack_outbound_relays_udp_over_loopback() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let mut client_cfg = config(1, 2, "198.18.0.2");
+        client_cfg.endpoint = server_addr.to_string();
+        let server_cfg = config(2, 1, "198.18.0.3");
+
+        let (server_send, server_rx) = mpsc::channel(16);
+        let (server_tx, mut server_received) = mpsc::channel(16);
+        let responder = tokio::spawn(async move {
+            let mut peek = [0u8; 2048];
+            let (_, client_addr) = server_sock.peek_from(&mut peek).await.unwrap();
+            let server_peer = pair(server_cfg, server_sock, client_addr).await;
+            let _ = server_peer.run(server_rx, server_tx).await;
+        });
+
+        // Echo every IPv4 UDP packet received by the server peer back to the client!
+        let echo_task = tokio::spawn(async move {
+            while let Some(pkt) = server_received.recv().await {
+                if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != 17 {
+                    continue;
+                }
+                let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                if pkt.len() < ihl + 8 {
+                    continue;
+                }
+                let mut reply = pkt.to_vec();
+                // Swap IPv4 src/dst and UDP src/dst ports, zero UDP checksum (valid in IPv4), recompute IPv4 checksum.
+                reply[12..16].copy_from_slice(&pkt[16..20]);
+                reply[16..20].copy_from_slice(&pkt[12..16]);
+                reply[ihl..ihl + 2].copy_from_slice(&pkt[ihl + 2..ihl + 4]);
+                reply[ihl + 2..ihl + 4].copy_from_slice(&pkt[ihl..ihl + 2]);
+                reply[ihl + 6..ihl + 8].copy_from_slice(&[0, 0]);
+                reply[10..12].copy_from_slice(&[0, 0]);
+                let mut sum: u32 = 0;
+                for &chunk in reply[..ihl].as_chunks::<2>().0 {
+                    sum += u32::from(u16::from_be_bytes(chunk));
+                }
+                while (sum >> 16) != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                let csum = !(sum as u16);
+                reply[10..12].copy_from_slice(&csum.to_be_bytes());
+                let _ = server_send.send(Bytes::from(reply)).await;
+            }
+        });
+
+        let outbound = AwgNetstackOutbound::new(client_cfg, None).unwrap();
+        let dialer = TransportDialer::system().unwrap();
+        let target = Target::new(
+            TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 3))),
+            5353,
+            xray_routing::Network::Udp,
+        );
+        let session = timeout(
+            Duration::from_secs(5),
+            outbound.open_udp(
+                &target,
+                &xray_transport::SystemDnsResolver,
+                &xray_transport::SystemDnsResolver,
+                &dialer,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        session.send(b"awg-loopback-ping").await.unwrap();
+        let echoed = timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed[..], b"awg-loopback-ping");
+        assert_eq!(session.peer_addr().port(), 5353);
+
+        outbound.close();
+        echo_task.abort();
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn port_hopper_switches_ports_with_jittered_interval_and_rekey_reemits_signatures() {
+        let (host, ranges) = parse_endpoint_ports("127.0.0.1:20000-20010,51820").unwrap();
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(ranges, vec![(20000, 20010), (51820, 51820)]);
+
+        let hopper = PortHopper::new(ranges, Duration::from_secs(30)).unwrap();
+        let next = hopper.pick_port(20000);
+        assert_ne!(next, 20000);
+        assert!((20000..=20010).contains(&next) || next == 51820);
+
+        // Verify UDP buffer tuning + SIO_UDP_CONNRESET disable succeeds on a real socket.
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp_buffers(&std_sock);
+
+        // Verify forced rekey / retry initiation re-emits I1 signatures + Jc junk before initiation.
+        let mut a = config(1, 2, "198.18.0.2");
+        a.signatures = vec![vec![Field::Literal(vec![0xde, 0xad])]];
+        a.junk = [1, 32, 48];
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = pair(
+            a,
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            sink.local_addr().unwrap(),
+        )
+        .await;
+        let mut out = vec![0u8; 4096];
+        assert!(
+            peer.handle_step(
+                |tunnel, buf| tunnel.format_handshake_initiation(buf, true),
+                &mut out,
+                DrainMode::Timers,
+                &None,
+            )
+            .await
+            .unwrap()
+        );
+        let mut buf = [0u8; 512];
+        let n0 = timeout(Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n0], &[0xde, 0xad]);
+        let n1 = timeout(Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((32..=48).contains(&n1));
+        let n2 = timeout(Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n2, 148 + 11);
+    }
+
+    #[tokio::test]
+    async fn idle_closer_preserves_session_with_active_flow_or_traffic_and_closes_when_idle() {
+        let cfg = config(3, 4, "198.18.0.2");
+        let outbound = AwgNetstackOutbound::new(cfg, None).unwrap();
+        let (netstack, _packets) = Netstack::start_with_limits(
+            vec!["198.18.0.2".parse().unwrap()],
+            1400,
+            FlowLimits::DESKTOP,
+        )
+        .unwrap();
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let traffic = Arc::new(Traffic::default());
+        let dns = tunnel_dns_resolver(netstack.clone(), &[]);
+        {
+            let mut slot = outbound.0.session.lock().unwrap();
+            *slot = Some(AwgSession {
+                netstack: netstack.clone(),
+                dns,
+                stop: stop_tx,
+                traffic: Arc::clone(&traffic),
+                last_traffic: 0,
+                id: 1,
+                last_used: tokio::time::Instant::now(),
+            });
+        }
+        let closer = tokio::spawn(close_awg_when_idle_after(
+            Arc::downgrade(&outbound.0),
+            1,
+            Duration::from_millis(40),
+        ));
+
+        // Hold an open UDP flow across multiple idle intervals: session must stay alive.
+        let udp = netstack
+            .open_udp("198.18.0.10:19324".parse().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(outbound.0.session.lock().unwrap().is_some());
+        drop(udp);
+
+        // Bump traffic after the flow closes: session must survive another interval.
+        traffic.received.fetch_add(1200, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(outbound.0.session.lock().unwrap().is_some());
+
+        // Once both open_flows == 0 and traffic stops advancing, session closes cleanly.
+        timeout(Duration::from_secs(2), closer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outbound.0.session.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn inline_awg_netstack_delivers_64_packet_video_keyframe_burst_without_drops() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let mut client_cfg = config(1, 2, "198.18.0.2");
+        client_cfg.endpoint = server_addr.to_string();
+        let server_cfg = config(2, 1, "198.18.0.3");
+
+        let (server_send, server_rx) = mpsc::channel(128);
+        let (server_tx, mut server_received) = mpsc::channel(128);
+        let responder = tokio::spawn(async move {
+            let mut peek = [0u8; 2048];
+            let (_, client_addr) = server_sock.peek_from(&mut peek).await.unwrap();
+            let server_peer = pair(server_cfg, server_sock, client_addr).await;
+            let _ = server_peer.run(server_rx, server_tx).await;
+        });
+
+        // On receiving the client's first UDP probe, blast 64 back-to-back 1200-byte
+        // RTP-sized datagrams simulating a 1080p60 screen-share keyframe burst.
+        const BURST: usize = 64;
+        let burst_task = tokio::spawn(async move {
+            while let Some(pkt) = server_received.recv().await {
+                if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != 17 {
+                    continue;
+                }
+                let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                if pkt.len() < ihl + 8 {
+                    continue;
+                }
+                let src_ip = &pkt[16..20];
+                let dst_ip = &pkt[12..16];
+                let src_port = &pkt[ihl + 2..ihl + 4];
+                let dst_port = &pkt[ihl..ihl + 2];
+                for seq in 0..BURST {
+                    let payload_len = 1200usize;
+                    let total_len = (20 + 8 + payload_len) as u16;
+                    let udp_len = (8 + payload_len) as u16;
+                    let mut reply = vec![0u8; usize::from(total_len)];
+                    reply[0] = 0x45;
+                    reply[2..4].copy_from_slice(&total_len.to_be_bytes());
+                    reply[8] = 64;
+                    reply[9] = 17;
+                    reply[12..16].copy_from_slice(src_ip);
+                    reply[16..20].copy_from_slice(dst_ip);
+                    let mut sum: u32 = 0;
+                    for &chunk in reply[..20].as_chunks::<2>().0 {
+                        sum += u32::from(u16::from_be_bytes(chunk));
+                    }
+                    while (sum >> 16) != 0 {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    reply[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                    reply[20..22].copy_from_slice(src_port);
+                    reply[22..24].copy_from_slice(dst_port);
+                    reply[24..26].copy_from_slice(&udp_len.to_be_bytes());
+                    reply[28..32].copy_from_slice(&(seq as u32).to_be_bytes());
+                    let _ = server_send.send(Bytes::from(reply)).await;
+                }
+                break;
+            }
+        });
+
+        let outbound = AwgNetstackOutbound::new(client_cfg, None).unwrap();
+        let dialer = TransportDialer::system().unwrap();
+        let target = Target::new(
+            TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 3))),
+            19324,
+            xray_routing::Network::Udp,
+        );
+        let session = timeout(
+            Duration::from_secs(5),
+            outbound.open_udp(&target, &NoLocalFallback, &NoLocalFallback, &dialer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        session.send(b"start").await.unwrap();
+
+        let mut seen = [false; BURST];
+        for i in 0..BURST {
+            let pkt = timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for burst packet {i}/{BURST}"))
+                .unwrap();
+            assert_eq!(pkt.len(), 1200);
+            let seq = u32::from_be_bytes(pkt[..4].try_into().unwrap()) as usize;
+            assert!(seq < BURST && !seen[seq], "unexpected/duplicate seq {seq}");
+            seen[seq] = true;
+        }
+
+        outbound.close();
+        burst_task.abort();
         responder.abort();
     }
 }

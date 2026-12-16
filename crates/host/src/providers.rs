@@ -10,7 +10,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::watch,
+    sync::{Semaphore, watch},
+    task::JoinSet,
     time::{Instant, sleep_until},
 };
 use url::Url;
@@ -19,6 +20,7 @@ use vpn_subscription::groups::{ProviderSpec, RoutingSource};
 use crate::{http, policy::LivePolicy};
 
 const MAX_PROVIDER: usize = 16 * 1024 * 1024;
+const MAX_PARALLEL_PROVIDER_FETCHES: usize = 6;
 
 struct Entry {
     spec: ProviderSpec,
@@ -52,7 +54,7 @@ impl ProviderManager {
         fs::create_dir_all(cache)?;
         let mut paths = local.clone();
         let mut entries = Vec::new();
-        let mut pending = Vec::new();
+        let mut missing_indices = Vec::new();
         for spec in source.remote_providers()? {
             if local.contains_key(&spec.name) {
                 continue;
@@ -74,23 +76,87 @@ impl ProviderManager {
             if entry.path.is_file() {
                 paths.insert(entry.spec.name.clone(), entry.path.clone());
             } else {
-                let response = download(&policy, &entry, &Validators::default())
-                    .await?
-                    .ok_or_else(|| {
-                        io::Error::other("HTTP provider returned 304 without a cached rule set")
-                    })?;
-                let file = write_candidate(&entry.path, &response.body)?;
-                paths.insert(entry.spec.name.clone(), file.path().to_owned());
-                pending.push((
-                    entry.spec.name.clone(),
-                    entry.path.clone(),
-                    file,
-                    validators(response),
-                ));
+                missing_indices.push(entries.len());
             }
             entries.push(entry);
         }
-        let compiled = source.rules(&paths)?;
+        // If any uncached remote provider routes through an automatic (fallback/url-test) group
+        // that has not been probed yet, run one parallel probe pass first so cold startup works.
+        if missing_indices.iter().any(|&idx| {
+            entries[idx]
+                .spec
+                .proxy
+                .as_deref()
+                .is_some_and(|target| policy.provider_route(target).is_err())
+        }) && policy.has_automatic_groups()
+        {
+            policy.clone().prime_automatic_groups().await;
+        }
+        let mut pending = Vec::new();
+        let mut deferred_indices = Vec::new();
+        if !missing_indices.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PROVIDER_FETCHES));
+            let mut jobs = JoinSet::new();
+            for idx in missing_indices {
+                let entry_name = entries[idx].spec.name.clone();
+                let entry_url = entries[idx].url.clone();
+                let entry_proxy = entries[idx].spec.proxy.clone();
+                let entry_path = entries[idx].path.clone();
+                let policy = policy.clone();
+                let semaphore = semaphore.clone();
+                jobs.spawn(async move {
+                    let _permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| io::Error::other("provider fetch cancelled"))?;
+                    let downloaded = download_parts(
+                        &policy,
+                        &entry_url,
+                        entry_proxy.as_deref(),
+                        &Validators::default(),
+                    )
+                    .await
+                    .and_then(|resp| {
+                        resp.ok_or_else(|| {
+                            io::Error::other("HTTP provider returned 304 without a cached rule set")
+                        })
+                    })
+                    .and_then(|response| {
+                        let file = write_candidate(&entry_path, &response.body)?;
+                        Ok((entry_name, entry_path, file, validators(response)))
+                    });
+                    Ok::<_, io::Error>((idx, downloaded))
+                });
+            }
+            while let Some(result) = jobs.join_next().await {
+                match result {
+                    Ok(Ok((idx, Ok((name, destination, file, meta))))) => {
+                        paths.insert(name.clone(), file.path().to_owned());
+                        pending.push((name, destination, file, meta));
+                        let _ = idx;
+                    }
+                    Ok(Ok((idx, Err(_)))) => {
+                        deferred_indices.push(idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !deferred_indices.is_empty() {
+            let retry_at = Instant::now() + Duration::from_secs(15);
+            for &idx in &deferred_indices {
+                entries[idx].next = Some(retry_at);
+            }
+            crate::network::write_service_log(
+                "policy_prepare",
+                &format!(
+                    "providers_deferred={} providers_loaded={}",
+                    deferred_indices.len(),
+                    pending.len()
+                ),
+            );
+        }
+        let compiled = source.rules_allowing_missing(&paths)?;
         for (name, destination, file, validators) in pending {
             file.persist(&destination).map_err(|error| error.error)?;
             let _ = write_atomic(
@@ -127,6 +193,7 @@ impl ProviderManager {
                 _ = stop.wait_for(|requested| *requested) => return,
                 result = self.refresh(index) => result,
             };
+            let missing_on_disk = !self.paths.contains_key(&self.entries[index].spec.name);
             if refresh.is_err() {
                 eprintln!(
                     "Rule provider refresh failed for slot {}. Keeping the last working policy.",
@@ -134,8 +201,14 @@ impl ProviderManager {
                 );
             }
             let entry = &mut self.entries[index];
-            entry.next =
-                Some(Instant::now() + Duration::from_secs(entry.spec.interval.min(31_536_000)));
+            let delay_secs = if refresh.is_err() && missing_on_disk {
+                30
+            } else if entry.spec.interval == 0 {
+                if missing_on_disk { 30 } else { 0 }
+            } else {
+                entry.spec.interval.min(31_536_000)
+            };
+            entry.next = (delay_secs > 0).then(|| Instant::now() + Duration::from_secs(delay_secs));
         }
     }
 
@@ -146,7 +219,7 @@ impl ProviderManager {
             return Ok(());
         };
         let next = validators_from(&response);
-        if next.sha256 == previous.sha256 {
+        if next.sha256 == previous.sha256 && self.paths.contains_key(&entry.spec.name) {
             return write_atomic(
                 &entry.path.with_extension("json"),
                 &serde_json::to_vec(&next)?,
@@ -155,8 +228,10 @@ impl ProviderManager {
         let file = write_candidate(&entry.path, &response.body)?;
         let mut paths = self.paths.clone();
         paths.insert(entry.spec.name.clone(), file.path().to_owned());
-        let compiled = self.source.rules(&paths)?;
+        let compiled = self.source.rules_allowing_missing(&paths)?;
         file.persist(&entry.path).map_err(|error| error.error)?;
+        self.paths
+            .insert(entry.spec.name.clone(), entry.path.clone());
         self.revision += 1;
         self.policy.publish(compiled, self.revision);
         let _ = write_atomic(
@@ -172,12 +247,17 @@ async fn download(
     entry: &Entry,
     validators: &Validators,
 ) -> io::Result<Option<http::Response>> {
-    let proxy = match entry.spec.proxy.as_deref() {
-        None | Some("DIRECT") => None,
-        Some(target) => Some(policy.provider_route(target)?),
-    };
+    download_parts(policy, &entry.url, entry.spec.proxy.as_deref(), validators).await
+}
+
+async fn fetch_via_route(
+    policy: &LivePolicy,
+    url: &Url,
+    proxy: Option<&vpn_vless::TcpRelay>,
+    validators: &Validators,
+) -> io::Result<Option<http::Response>> {
     let response = http::fetch(
-        &entry.url,
+        url,
         proxy,
         policy.protection.as_ref(),
         policy.bootstrap_resolver.as_deref(),
@@ -195,6 +275,40 @@ async fn download(
         ));
     }
     Ok(Some(response))
+}
+
+async fn download_parts(
+    policy: &LivePolicy,
+    url: &Url,
+    proxy_target: Option<&str>,
+    validators: &Validators,
+) -> io::Result<Option<http::Response>> {
+    let primary_route = match proxy_target {
+        None | Some("DIRECT") => Ok(None),
+        Some(target) => policy.provider_route(target),
+    };
+    let primary_proxy = primary_route.as_ref().ok().copied().flatten();
+    let mut last_err = match primary_route {
+        Ok(proxy) => match fetch_via_route(policy, url, proxy, validators).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+    // If direct ISP download fails (e.g. TSPU/CDN timeout) or the configured group
+    // has no healthy member yet, automatically fall back through working subscription relays.
+    if proxy_target != Some("DIRECT") {
+        for relay in policy.fallback_proxy_relays() {
+            if primary_proxy.is_some_and(|p| std::ptr::eq(p, relay)) {
+                continue;
+            }
+            match fetch_via_route(policy, url, Some(relay), validators).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => last_err = err,
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn validators(response: http::Response) -> Validators {
@@ -356,6 +470,76 @@ mod tests {
         assert_eq!(fs::read(&manager.entries[0].path).unwrap(), after);
         assert_eq!(route("after.test").decision.revision, 2);
         assert!(matches!(admitted.egress, Egress::Direct));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_start_defers_unreachable_provider_and_recovers_on_refresh() {
+        // Bind a listener, return HTTP 503 on first cold-start attempt, then 200 on refresh.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rules", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("503 Service Unavailable", b"".as_slice()),
+                ("200 OK", b"payload: ['DOMAIN,recovered.test']\n".as_slice()),
+            ] {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(client.read_u8().await.unwrap());
+                }
+                client
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if !body.is_empty() {
+                    client.write_all(body).await.unwrap();
+                }
+            }
+        });
+        let source = RoutingSource::from_bytes(
+            serde_json::to_string(&serde_json::json!({
+                "rule-providers": {
+                    "delayed": {"type":"http","format":"yaml","behavior":"classical","url":url}
+                },
+                "rules": ["RULE-SET,delayed,REJECT", "MATCH,DIRECT"]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        let folder = tempfile::tempdir().unwrap();
+        let mut manager =
+            ProviderManager::prepare(source, live.clone(), &BTreeMap::new(), folder.path())
+                .await
+                .expect("cold start must not fail when a remote rule provider is temporarily down");
+        assert!(manager.entries[0].next.is_some());
+        let policy = FlowPolicy::Live(live);
+        let plan = |domain| {
+            policy.plan(
+                "192.0.2.1:443".parse().unwrap(),
+                Network::Tcp,
+                Some(domain),
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(matches!(plan("recovered.test").egress, Egress::Direct));
+
+        // Once the remote provider comes back online, refresh compiles and activates it.
+        manager.refresh(0).await.unwrap();
+        assert!(matches!(
+            plan("recovered.test").egress,
+            Egress::Reject("rejected_by_policy")
+        ));
         server.await.unwrap();
     }
 }

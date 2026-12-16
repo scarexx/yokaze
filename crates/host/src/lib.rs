@@ -9,7 +9,7 @@ pub mod browser_proxy;
 #[cfg(windows)]
 pub mod flows;
 #[cfg(windows)]
-mod http;
+pub mod http;
 #[cfg(windows)]
 pub mod identity;
 #[cfg(windows)]
@@ -18,6 +18,9 @@ pub mod network;
 pub mod policy;
 #[cfg(windows)]
 pub mod providers;
+
+#[cfg(windows)]
+pub mod service_app;
 
 #[cfg(windows)]
 pub mod system_proxy;

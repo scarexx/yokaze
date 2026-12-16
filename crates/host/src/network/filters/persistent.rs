@@ -1,5 +1,6 @@
 //! Opt-in lab policy. Only the permit depends on the lifetime of the service.
 use std::{
+    collections::BTreeSet,
     io,
     os::windows::ffi::OsStrExt,
     path::PathBuf,
@@ -36,23 +37,34 @@ impl PersistentGuard {
                 "persistent guard requires a Wintun adapter and 1 to 16 apps",
             ));
         }
-        let apps: Vec<_> = apps
-            .iter()
-            .map(|path| {
-                if !path.is_absolute() || !path.is_file() {
-                    return Err(io::Error::other(
-                        "WFP application path must be an existing absolute file",
-                    ));
-                }
-                let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-                let mut blob = null_mut();
-                status(unsafe { FwpmGetAppIdFromFileName0(wide.as_ptr(), &mut blob) })?;
-                Ok(AppId(blob))
-            })
-            .collect::<io::Result<_>>()?;
+        let mut apps_deduped = Vec::with_capacity(apps.len());
+        let mut seen_ids = BTreeSet::new();
+        for path in apps {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(io::Error::other(
+                    "WFP application path must be an existing absolute file",
+                ));
+            }
+            let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mut blob = null_mut();
+            status(unsafe { FwpmGetAppIdFromFileName0(wide.as_ptr(), &mut blob) })?;
+            let app = AppId(blob);
+            // SAFETY: BFE returned a valid FWP_BYTE_BLOB owned by `app`.
+            let id_bytes = unsafe { app.0.as_ref().and_then(|b| bytes(b)) }
+                .ok_or_else(ownership)?
+                .to_vec();
+            if seen_ids.insert(id_bytes) {
+                apps_deduped.push(app);
+            }
+        }
+        let apps = apps_deduped;
 
         let permanent = open(false)?;
         transaction(permanent.0, || {
+            // Atomically replace any stale Yokaze-owned persistent objects left behind
+            // after a crash, reboot, or bridge failure so reconnect never bricks with
+            // FWP_E_ALREADY_EXISTS.
+            cleanup_existing_in_txn(permanent.0)?;
             let mut provider = PROVIDER;
             let object = FWPM_PROVIDER0 {
                 providerKey: provider,
@@ -109,30 +121,70 @@ pub(in crate::network) fn inspect() -> io::Result<usize> {
 
 fn verified_blocks(remove: bool) -> io::Result<usize> {
     let engine = open(false)?;
-    transaction(engine.0, || {
-        let mut provider = Allocation::<FWPM_PROVIDER0>(null_mut());
-        let result = unsafe { FwpmProviderGetByKey0(engine.0, &PROVIDER, &mut provider.0) };
-        if result == FWP_E_PROVIDER_NOT_FOUND as u32 {
-            let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
-            let result = unsafe { FwpmSubLayerGetByKey0(engine.0, &LAYER, &mut sublayer.0) };
-            return if result == FWP_E_SUBLAYER_NOT_FOUND as u32 {
-                Ok(0)
-            } else {
-                Err(ownership())
-            };
-        }
-        status(result)?;
-        // SAFETY: BFE owns valid returned objects until their allocations are freed.
-        let provider = unsafe { provider.0.as_ref() }.ok_or_else(ownership)?;
-        if !same(provider.providerKey, PROVIDER)
-            || provider.flags != FWPM_PROVIDER_FLAG_PERSISTENT
-            || !provider.serviceName.is_null()
-            || unsafe { bytes(&provider.providerData) } != Some(MARKER)
-        {
-            return Err(ownership());
-        }
+    transaction(engine.0, || verified_blocks_in_txn(engine.0, remove))
+}
+
+fn verified_blocks_in_txn(engine: HANDLE, remove: bool) -> io::Result<usize> {
+    let mut provider = Allocation::<FWPM_PROVIDER0>(null_mut());
+    let result = unsafe { FwpmProviderGetByKey0(engine, &PROVIDER, &mut provider.0) };
+    if result == FWP_E_PROVIDER_NOT_FOUND as u32 {
         let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
-        status(unsafe { FwpmSubLayerGetByKey0(engine.0, &LAYER, &mut sublayer.0) })?;
+        let result = unsafe { FwpmSubLayerGetByKey0(engine, &LAYER, &mut sublayer.0) };
+        return if result == FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            Ok(0)
+        } else {
+            Err(ownership())
+        };
+    }
+    status(result)?;
+    // SAFETY: BFE owns valid returned objects until their allocations are freed.
+    let provider = unsafe { provider.0.as_ref() }.ok_or_else(ownership)?;
+    if !same(provider.providerKey, PROVIDER)
+        || provider.flags != FWPM_PROVIDER_FLAG_PERSISTENT
+        || !provider.serviceName.is_null()
+        || unsafe { bytes(&provider.providerData) } != Some(MARKER)
+    {
+        return Err(ownership());
+    }
+    let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
+    status(unsafe { FwpmSubLayerGetByKey0(engine, &LAYER, &mut sublayer.0) })?;
+    let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
+    if !same(sublayer.subLayerKey, LAYER)
+        || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
+        || !is_provider(sublayer.providerKey)
+        || sublayer.weight != 0x100
+        || unsafe { bytes(&sublayer.providerData) } != Some(MARKER)
+    {
+        return Err(ownership());
+    }
+    let keys = collect_block_keys(engine)?;
+    if !remove {
+        return Ok(keys.len());
+    }
+    for key in &keys {
+        status(unsafe { FwpmFilterDeleteByKey0(engine, key) })?;
+    }
+    delete_ignoring(
+        unsafe { FwpmSubLayerDeleteByKey0(engine, &LAYER) },
+        FWP_E_SUBLAYER_NOT_FOUND as u32,
+    )?;
+    delete_ignoring(
+        unsafe { FwpmProviderDeleteByKey0(engine, &PROVIDER) },
+        FWP_E_PROVIDER_NOT_FOUND as u32,
+    )?;
+    Ok(keys.len())
+}
+
+fn cleanup_existing_in_txn(engine: HANDLE) -> io::Result<()> {
+    let mut provider = Allocation::<FWPM_PROVIDER0>(null_mut());
+    let prov_res = unsafe { FwpmProviderGetByKey0(engine, &PROVIDER, &mut provider.0) };
+    if prov_res == FWP_E_PROVIDER_NOT_FOUND as u32 {
+        let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
+        let sub_res = unsafe { FwpmSubLayerGetByKey0(engine, &LAYER, &mut sublayer.0) };
+        if sub_res == FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Ok(());
+        }
+        status(sub_res)?;
         let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
         if !same(sublayer.subLayerKey, LAYER)
             || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
@@ -142,17 +194,54 @@ fn verified_blocks(remove: bool) -> io::Result<usize> {
         {
             return Err(ownership());
         }
-        let keys = collect_block_keys(engine.0)?;
-        if !remove {
-            return Ok(keys.len());
+        return delete_ignoring(
+            unsafe { FwpmSubLayerDeleteByKey0(engine, &LAYER) },
+            FWP_E_SUBLAYER_NOT_FOUND as u32,
+        );
+    }
+    status(prov_res)?;
+    // SAFETY: BFE owns valid returned objects until their allocations are freed.
+    let provider = unsafe { provider.0.as_ref() }.ok_or_else(ownership)?;
+    if !same(provider.providerKey, PROVIDER)
+        || provider.flags != FWPM_PROVIDER_FLAG_PERSISTENT
+        || !provider.serviceName.is_null()
+        || unsafe { bytes(&provider.providerData) } != Some(MARKER)
+    {
+        return Err(ownership());
+    }
+    let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
+    let sub_res = unsafe { FwpmSubLayerGetByKey0(engine, &LAYER, &mut sublayer.0) };
+    if sub_res != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+        status(sub_res)?;
+        let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
+        if !same(sublayer.subLayerKey, LAYER)
+            || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
+            || !is_provider(sublayer.providerKey)
+            || sublayer.weight != 0x100
+            || unsafe { bytes(&sublayer.providerData) } != Some(MARKER)
+        {
+            return Err(ownership());
         }
-        for key in &keys {
-            status(unsafe { FwpmFilterDeleteByKey0(engine.0, key) })?;
+        for key in collect_block_keys(engine)? {
+            status(unsafe { FwpmFilterDeleteByKey0(engine, &key) })?;
         }
-        status(unsafe { FwpmSubLayerDeleteByKey0(engine.0, &LAYER) })?;
-        status(unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER) })?;
-        Ok(keys.len())
-    })
+        delete_ignoring(
+            unsafe { FwpmSubLayerDeleteByKey0(engine, &LAYER) },
+            FWP_E_SUBLAYER_NOT_FOUND as u32,
+        )?;
+    }
+    delete_ignoring(
+        unsafe { FwpmProviderDeleteByKey0(engine, &PROVIDER) },
+        FWP_E_PROVIDER_NOT_FOUND as u32,
+    )
+}
+
+fn delete_ignoring(code: u32, not_found: u32) -> io::Result<()> {
+    if code == not_found {
+        Ok(())
+    } else {
+        status(code)
+    }
 }
 
 fn open(dynamic: bool) -> io::Result<AppGuard> {

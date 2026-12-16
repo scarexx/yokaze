@@ -166,6 +166,44 @@ pub fn recover(journal: &Path) -> io::Result<()> {
     restore(&WinInet, journal)
 }
 
+pub async fn run_lease(
+    pipe: &str,
+    pid: u32,
+    journal: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vpn_ipc::{Control, NetworkState, pipe::Client};
+    let mut client = Client::connect_verified(pipe, pid).await?;
+    let status = client.control(Control::Diagnostics).await?;
+    let endpoint = status
+        .proxy_address
+        .filter(|_| status.network == NetworkState::Connected)
+        .ok_or("connect a local System Proxy profile first")?;
+    let session = status.details.as_ref().ok_or("upgrade service")?.session;
+    activate(journal, endpoint)?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
+        let Ok(mut monitor) = Client::connect_verified(pipe, pid).await else {
+            break;
+        };
+        let Ok(next) = monitor.control(Control::Diagnostics).await else {
+            break;
+        };
+        if !journal.exists()
+            || !matches_endpoint(endpoint).unwrap_or(false)
+            || next.network != NetworkState::Connected
+            || next.proxy_address != Some(endpoint)
+            || !next.details.is_some_and(|d| d.session == session)
+        {
+            break;
+        }
+    }
+    recover(journal)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

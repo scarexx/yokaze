@@ -175,6 +175,7 @@ async fn run_flow(
         match plan.egress {
             Egress::Direct => connect_direct(destination, &protection).await,
             Egress::Vless(relay) => relay.connect_protected_ip(destination, protection).await,
+            Egress::Dns(_) => Err(vpn_vless::Error::SharedCarrier),
             Egress::Reject(_) => unreachable!(),
         }
     };
