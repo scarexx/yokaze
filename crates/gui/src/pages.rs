@@ -2995,6 +2995,87 @@ impl Ui {
         }
         out = out.child(panel.child(wininet).child(protection).child(diag_copy));
 
+        // Dedicated read-only preview. Never inject sample values into IPC or reports.
+        let sample =
+            (self.readonly && self.preview_scene.as_deref() == Some("udp_stats")).then(|| {
+                vpn_ipc::Metrics {
+                    wg_udp: Some(vpn_ipc::WireguardDrops {
+                        rx_full: 14,
+                        tx_full: 0,
+                    }),
+                    tun_drops: Some(vpn_ipc::TunDrops {
+                        udp_channel_dropped_packets: 3,
+                        udp_oversize_datagrams: 1,
+                        outbound_dropped_packets: 0,
+                    }),
+                    ..Default::default()
+                }
+            });
+        if let Some(metrics) = sample
+            .as_ref()
+            .or_else(|| self.details().map(|d| &d.metrics))
+        {
+            let heading = if sample.is_some() {
+                self.t("Локальные потери · пример", "Local drops · preview")
+            } else {
+                self.t("Локальные потери пакетов", "Local packet drops")
+            };
+            let mut rows = surface();
+            if let Some(tun) = &metrics.tun_drops {
+                rows = rows.child(item().child(label(
+                    "diag-tun-loss",
+                    self.t("Текущий туннель", "Current tunnel"),
+                    format!(
+                        "{} {}   ·   {} {}   ·   {} {}",
+                        self.t("Очередь UDP", "UDP queue"),
+                        tun.udp_channel_dropped_packets,
+                        self.t("Слишком крупные пакеты UDP", "Oversized UDP"),
+                        tun.udp_oversize_datagrams,
+                        self.t("На выходе TUN", "TUN output"),
+                        tun.outbound_dropped_packets,
+                    ),
+                )));
+            }
+            if let Some(wg) = &metrics.wg_udp {
+                rows = rows.child(item().border_b_0().child(label(
+                    "diag-wg-loss",
+                    self.t(
+                        "Очереди WireGuard и AWG с запуска службы",
+                        "WireGuard and AWG queues since service start",
+                    ),
+                    format!(
+                        "{} {}   ·   {} {}",
+                        self.t("Приём", "Receive"),
+                        wg.rx_full,
+                        self.t("Отправка", "Send"),
+                        wg.tx_full
+                    ),
+                )));
+            }
+            out = out.child(
+                col()
+                    .gap_2()
+                    .child(text(heading, 16., FG).font_weight(FontWeight::SEMIBOLD))
+                    .when(
+                        metrics.wg_udp.is_some() || metrics.tun_drops.is_some(),
+                        |s| s.child(rows),
+                    )
+                    .child(caption(
+                        if metrics.wg_udp.is_none() && metrics.tun_drops.is_none() {
+                            self.t(
+                                "Служба не передала счётчики",
+                                "The service did not report counters",
+                            )
+                        } else {
+                            self.t(
+                                "Потери за пределами клиента здесь не учитываются.",
+                                "Drops outside the client are not measured here.",
+                            )
+                        },
+                    )),
+            );
+        }
+
         if let Some(info) = self.scm
             && !self.readonly
         {

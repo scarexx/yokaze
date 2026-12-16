@@ -2672,6 +2672,25 @@ fn inspect_lease_summary(lease_path: &Path) -> String {
     }
 }
 
+fn packet_drop_report(metrics: &vpn_ipc::Metrics) -> String {
+    let mut report = String::new();
+    if let Some(tun) = &metrics.tun_drops {
+        report.push_str(&format!(
+            "current_tun: udp_queue_drops={} udp_oversize={} outbound_drops={}\n",
+            tun.udp_channel_dropped_packets,
+            tun.udp_oversize_datagrams,
+            tun.outbound_dropped_packets
+        ));
+    }
+    if let Some(wg) = &metrics.wg_udp {
+        report.push_str(&format!(
+            "wireguard_since_service_start: udp_rx_full={} udp_tx_full={}\n",
+            wg.rx_full, wg.tx_full
+        ));
+    }
+    report
+}
+
 pub fn build_diagnostics_report(
     status: Option<&vpn_ipc::ControlStatus>,
     scm: Option<&ServiceInfoView>,
@@ -2713,6 +2732,9 @@ pub fn build_diagnostics_report(
                 .and_then(|d| d.last_error.as_deref())
                 .map(redact_diagnostic_line)
                 .unwrap_or_else(|| "none".to_owned());
+            if let Some(d) = details {
+                report.push_str(&packet_drop_report(&d.metrics));
+            }
             report.push_str("ipc_status: online\n");
             report.push_str(&format!("network_state: {:?}\n", s.network));
             report.push_str(&format!("protection_state: {:?}\n", s.protection));
@@ -3219,6 +3241,28 @@ mod tests {
         assert_eq!(auto_doc["backend"]["uplink_index"], json!(14));
         assert_eq!(auto_doc["backend"]["uplink_candidates"], json!([7]));
         assert_eq!(auto_doc["tun_backend"]["uplink_index"], json!(14));
+    }
+
+    #[test]
+    fn packet_report_omits_missing_scopes_and_keeps_real_zeroes() {
+        let mut metrics = vpn_ipc::Metrics::default();
+        assert!(packet_drop_report(&metrics).is_empty());
+        metrics.wg_udp = Some(vpn_ipc::WireguardDrops {
+            rx_full: 0,
+            tx_full: 7,
+        });
+        let report = packet_drop_report(&metrics);
+        assert!(report.contains("udp_rx_full=0 udp_tx_full=7"));
+        assert!(!report.contains("current_tun"));
+        metrics.tun_drops = Some(vpn_ipc::TunDrops {
+            udp_channel_dropped_packets: 4,
+            udp_oversize_datagrams: 5,
+            outbound_dropped_packets: 6,
+        });
+        assert!(
+            packet_drop_report(&metrics)
+                .contains("udp_queue_drops=4 udp_oversize=5 outbound_drops=6")
+        );
     }
 
     #[test]
