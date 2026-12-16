@@ -177,8 +177,27 @@ fn default_tcp() -> bool {
     true
 }
 
+/// WireGuard netstack counters since service process start.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireguardDrops {
+    pub rx_full: u64,
+    pub tx_full: u64,
+}
+
+/// Counters for the current TUN endpoint. Do not sum overlapping categories.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TunDrops {
+    pub udp_channel_dropped_packets: u64,
+    pub udp_oversize_datagrams: u64,
+    pub outbound_dropped_packets: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Metrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_udp: Option<WireguardDrops>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_drops: Option<TunDrops>,
     pub sent: u64,
     pub received: u64,
     pub opened: u64,
@@ -372,6 +391,20 @@ pub async fn deadline<T>(task: impl Future<Output = io::Result<T>>) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loss_counters_distinguish_older_services_from_zero() {
+        let mut value = serde_json::to_value(Metrics::default()).unwrap();
+        assert!(value.get("wg_udp").is_none() && value.get("tun_drops").is_none());
+        let old: Metrics = serde_json::from_value(value.clone()).unwrap();
+        assert!(old.wg_udp.is_none() && old.tun_drops.is_none());
+        value["wg_udp"] = serde_json::json!({"rx_full":0, "tx_full":7});
+        value["tun_drops"] = serde_json::json!({
+            "udp_channel_dropped_packets":12, "udp_oversize_datagrams":2, "outbound_dropped_packets":3
+        });
+        let current: Metrics = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(current).unwrap(), value);
+    }
 
     #[tokio::test]
     async fn rejects_oversized_frame_before_receiving_body() {

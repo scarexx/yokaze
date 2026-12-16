@@ -2046,8 +2046,21 @@ impl NetworkLifecycle {
         if let Some(policy) = &self.config.remnawave {
             profiles.extend(policy.profiles.keys().cloned());
         }
+        let mut details = self.details(after, offset, route_explanation);
+        let (rx_full, tx_full) = xray_core_rs::xray_wireguard::udp_queue_drops();
+        details.metrics.wg_udp = Some(vpn_ipc::WireguardDrops { rx_full, tx_full });
+        if self.uses_wintun()
+            && let Some(core) = &self.active
+        {
+            let stats = core.tun().stats().await;
+            details.metrics.tun_drops = Some(vpn_ipc::TunDrops {
+                udp_channel_dropped_packets: stats.udp_channel_dropped_packets,
+                udp_oversize_datagrams: stats.udp_oversize_datagrams,
+                outbound_dropped_packets: stats.outbound_dropped_packets,
+            });
+        }
         Ok(ControlStatus {
-            details: Some(self.details(after, offset, route_explanation)),
+            details: Some(details),
             network,
             profile: self.selected_profile.clone(),
             profiles,

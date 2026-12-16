@@ -129,6 +129,82 @@ impl TcpFlow {
                 }))
     }
 }
+// Shared by all wireguard netstacks in this process, including recreated peers.
+#[derive(Default)]
+struct QueueDrops {
+    rx: std::sync::atomic::AtomicU64,
+    tx: std::sync::atomic::AtomicU64,
+}
+
+static DROPS: QueueDrops = QueueDrops {
+    rx: std::sync::atomic::AtomicU64::new(0),
+    tx: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// Cumulative (receive, transmit) UDP drops due to full queues since process start.
+pub fn udp_queue_drops() -> (u64, u64) {
+    DROPS.snapshot()
+}
+
+impl QueueDrops {
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.rx.load(Ordering::Relaxed),
+            self.tx.load(Ordering::Relaxed),
+        )
+    }
+
+    fn deliver(&self, incoming: &mpsc::Sender<Bytes>, payload: &[u8]) {
+        match incoming.try_reserve() {
+            Ok(slot) => slot.send(Bytes::copy_from_slice(payload)),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.rx.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn sent(&self, result: Result<(), udp::SendError>) -> Result<(), Error> {
+        match result {
+            Ok(()) => Ok(()),
+            // Preserve best-effort UDP semantics. A full ring must not close the flow.
+            Err(udp::SendError::BufferFull) => {
+                self.tx.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(_) => Err(Error::NoRoute),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn udp_queue_counts_only_full_rings() {
+    let drops = QueueDrops::default();
+    let (tx, mut rx) = mpsc::channel(1);
+    drops.deliver(&tx, b"one");
+    drops.deliver(&tx, b"two");
+    assert_eq!(rx.try_recv().unwrap().as_ref(), b"one");
+    drops.deliver(&tx, b"three");
+    assert_eq!(rx.try_recv().unwrap().as_ref(), b"three");
+    drop(rx);
+    drops.deliver(&tx, b"closed");
+    assert_eq!(drops.snapshot(), (1, 0));
+    let mut socket = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; 128]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; 128]),
+    );
+    let dst = endpoint("192.0.2.1:1234".parse().unwrap());
+    assert!(matches!(
+        drops.sent(socket.send_slice(b"x", dst)),
+        Err(Error::NoRoute)
+    ));
+    socket.bind(4321).unwrap();
+    drops.sent(socket.send_slice(b"x", dst)).unwrap();
+    drops.sent(socket.send_slice(b"y", dst)).unwrap();
+    assert_eq!(drops.snapshot(), (1, 1));
+}
+
 struct UdpFlow {
     handle: SocketHandle,
     flow: Arc<Flow>,
@@ -476,9 +552,7 @@ impl<P: IpPacket> Stack<P> {
                         if meta.endpoint == flow.remote {
                             // Reserve before copying. A stalled application drops UDP,
                             // leaving bounded storage and other flows able to progress.
-                            if let Ok(slot) = flow.incoming.try_reserve() {
-                                slot.send(Bytes::copy_from_slice(payload));
-                            }
+                            DROPS.deliver(&flow.incoming, payload);
                         }
                         progress = true;
                     }
@@ -591,10 +665,7 @@ impl<P: IpPacket> Stack<P> {
                 let result = match self.flows.get(&id) {
                     Some(Entry::Udp(flow)) if !flow.flow.closed.load(Ordering::Acquire) => {
                         let socket = self.sockets.get_mut::<udp::Socket>(flow.handle);
-                        match socket.send_slice(&payload, flow.remote) {
-                            Ok(()) | Err(udp::SendError::BufferFull) => Ok(()),
-                            Err(_) => Err(Error::NoRoute),
-                        }
+                        DROPS.sent(socket.send_slice(&payload, flow.remote))
                     }
                     _ => Err(Error::Closed),
                 };
