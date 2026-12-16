@@ -2,7 +2,6 @@
 import argparse
 import ctypes
 import hashlib
-import html
 import json
 from pathlib import Path
 import re
@@ -144,7 +143,7 @@ def frames(folder, topic, state):
         print(folder / row["file"], row["pixels"], "DPI", row["dpi"])
     if sig != checksum(exe) or state != identity():
         sys.exit("Sources or binary changed while capturing. Discard these frames.")
-    return {"binary": sig, "frames": captures}
+    return {"binary": sig, "frames": captures, "topic": topic}
 
 
 def save(folder, data):
@@ -152,28 +151,16 @@ def save(folder, data):
 
 
 def compare(folder, first, last):
-    rows = []
+    from visual import report, verified_frames
+    for batch in (first, last):
+        verified_frames(batch, task=True)
     for old, new in zip(first["frames"], last["frames"], strict=True):
         if any(old[key] != new[key] for key in ("scene", "lang", "pixels", "dpi", "file")):
             sys.exit("Mismatched captures. Check DPI and size.")
-        name = new["file"]
-        if not re.fullmatch(r"[a-z]+-(ru|en)-(720|1100)\.png", name):
-            sys.exit("Unexpected frame name")
-        src = folder.parent / "before" / name
-        same = checksum(src) == checksum(folder / name)
-        status = "Совпадают" if same else "Есть различия"
-        rows.append(f'<h2>{html.escape(name)} · {new["dpi"]} DPI · {status}</h2>'
-                    f'<div><a href="../before/{name}">До<img src="../before/{name}"></a>'
-                    f'<a href="{name}">После<img src="{name}"></a></div>')
-    report = folder / "compare.html"
-    report.write_text("""<!doctype html><html lang="ru"><meta charset="utf-8">
-<title>yokaze · Сравнение</title><style>body{background:#0c0d10;color:#eee;font:16px Segoe UI;
-margin:3vw}div{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-img{display:block;width:100%;margin-top:8px}a{color:#c6bfff}h2{font-size:17px;margin-top:32px}
-@media(max-width:850px){div{grid-template-columns:1fr}}</style><h1>yokaze · Сравнение</h1>
-Синтетические данные. Нажмите на кадр для просмотра в полном размере.
-Изменение пикселей само по себе не доказывает улучшение.""" + "".join(rows) + "</html>", encoding="utf-8")
-    print("Open the actual images; confirm the requested scene and inspect clipping and state:", report)
+    code = report(folder, last["frames"], before=folder.parent / "before")
+    if code == 2:
+        sys.exit("Incomplete comparison. Check changes.json")
+    return code
 
 
 def main():
@@ -209,10 +196,11 @@ def main():
         return
     folder = base / ("before" if args.action == "start" else "after-" + uuid.uuid4().hex[:8])
     folder.mkdir(parents=True, exist_ok=False)
+    result = 0
     if topic in UI:
         state.update(frames(folder, topic, state))
         if args.action == "finish":
-            compare(folder, previous, state)
+            result = compare(folder, previous, state)
     else:
         profile = {"install": "setup", "rollback": "recovery"}.get(topic, topic)
         command = [sys.executable, str(FOCUS), profile]
@@ -232,10 +220,11 @@ def main():
         print("After editing: rtk proxy python tools/yk.py finish", base.name)
     else:
         print("Evidence:", folder, "Focused checks only. See AGENTS.md for workspace checks.")
+    return result
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, subprocess.CalledProcessError, ValueError, RuntimeError) as error:
         sys.exit(str(error))

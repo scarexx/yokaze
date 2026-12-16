@@ -148,11 +148,12 @@ def main():
     out = Path(tempfile.mkdtemp(prefix="yk-review-", dir=parent))
     print(out, flush=True)
     info = dict(binary=str(exe), sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), frames=[])
-    for name in dict.fromkeys(args.scenes):
+    info["expected"] = list(dict.fromkeys(args.scenes))
+    for name in info["expected"]:
         row = capture(exe, name, args.lang, args.compact, out)
         print(row, flush=True)
         info["frames"].append(row)
-        (out / "capture.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    (out / "capture.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
