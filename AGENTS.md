@@ -4,3 +4,14 @@
 - Run `cargo fmt --all -- --check`, `cargo build --workspace --locked`, and `cargo test --workspace --locked` before claiming the corresponding checks pass. Use the local RTK convention on shells that provide it.
 - Keep the service, tunnel and protection states separate. Share only confirmed state over IPC. Never change host network state from GUI tests.
 - Consult the skills in `.agents/skills` for work on the corresponding subsystem. See [the roadmap](docs/ROADMAP.md) for integration gates.
+
+## yokaze · Project skills
+
+Choose the relevant entry in `.agents/skills/<name>/SKILL.md` before editing. Load only the references needed for the task. Use the actual checkout and its locked dependencies. Older notes may use the former name Nexus.
+
+- Rust bug, feature or test selection → `yokaze-core`. For IPC, reconnect and rollback use `yokaze-lifecycle`. Routing and profile changes use `yokaze-policy`. For Tokio, queues or performance use `yokaze-async`.
+- Visual or UX changes → `yokaze-design`. Open the closest real reference in `yokaze-screens/assets` and compare the resulting native window with `yokaze-screens` when available. For transitions use `yokaze-motion`.
+- Windows packaging → `yokaze-bundle`. Independent patch review → `yokaze-review`.
+- Report actual checks and gaps. Do not equate an offline preview with a working tunnel, or a zero-test run with a regression check.
+
+For implementation tasks, get a short, checkout-specific map with `rtk proxy python tools/yk.py brief TOPIC`. Use `home` or `servers` for UI, `ipc`, `policy`, `rollback` or `stream` for core work. For a before/after comparison use `start TOPIC` before editing, then `finish ID` with its printed ID. See [topics and limits](tools/YOKAZE.md). The same Git HEAD may have different local designs. For current UI goals use the yokaze-design references over older visual specifications. Verify behavior in the actual checkout.
