@@ -48,6 +48,27 @@ struct Window {
 struct Permit {
     path: Path,
     ticket: Ticket,
+    // From the controller, not sample timestamps or the socket's age.
+    authorized_since_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Authorization {
+    session: u64,
+    since_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Verified {
+    quality: Quality,
+    auth: Authorization,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct VoteKey {
+    challenger: Path,
+    incumbent_auth: Authorization,
+    challenger_auth: Authorization,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +119,7 @@ enum Decision {
 struct DryRun {
     context: Option<Context>,
     last: Option<Window>,
-    streak: Option<(Path, u8)>,
+    streak: Option<(VoteKey, u8)>,
 }
 
 impl DryRun {
@@ -156,12 +177,12 @@ impl DryRun {
             .iter()
             .filter(|permit| permit.path != context.incumbent)
             .filter_map(|permit| stats(permit.path).map(|quality| (permit.path, quality)))
-            .filter(|(_, candidate)| beats(previous, *candidate))
+            .filter(|(_, candidate)| beats(previous.quality, candidate.quality))
             .min_by_key(|(path, quality)| {
                 (
-                    quality.loss_bp,
-                    quality.rtt_p95_us,
-                    quality.jitter_p95_us,
+                    quality.quality.loss_bp,
+                    quality.quality.rtt_p95_us,
+                    quality.quality.jitter_p95_us,
                     *path,
                 )
             });
@@ -169,21 +190,30 @@ impl DryRun {
             self.streak = None;
             return Decision::Keep(Hold::NoBetterPath);
         };
+        let vote = VoteKey {
+            challenger,
+            incumbent_auth: previous.auth,
+            challenger_auth: proposed.auth,
+        };
         let count = self
             .streak
-            .filter(|(path, _)| *path == challenger)
+            .filter(|(key, _)| *key == vote)
             .map_or(1, |(_, count)| count.saturating_add(1).min(WINDOWS));
-        self.streak = Some((challenger, count));
+        self.streak = Some((vote, count));
         if count < WINDOWS {
             return Decision::Keep(Hold::WaitingForWindows(count));
         }
-        if now_ms - context.selected_at_ms < COOLDOWN_MS {
+        let hold_since_ms = context
+            .selected_at_ms
+            .max(previous.auth.since_ms)
+            .max(proposed.auth.since_ms);
+        if now_ms - hold_since_ms < COOLDOWN_MS {
             return Decision::Keep(Hold::Cooldown);
         }
         Decision::Suggest {
             challenger,
-            previous,
-            proposed,
+            previous: previous.quality,
+            proposed: proposed.quality,
         }
     }
 }
@@ -194,7 +224,7 @@ fn comparable(
     window: Window,
     permitted: &[Permit],
     samples: &[Sample],
-) -> Option<Quality> {
+) -> Option<Verified> {
     let mut matches = permitted.iter().filter(|permit| permit.path == path);
     let permit = matches.next()?;
     if matches.next().is_some() {
@@ -204,6 +234,7 @@ fn comparable(
     let sample = matches.next()?;
     if matches.next().is_some()
         || permit.ticket.request != window.id
+        || permit.authorized_since_ms > window.start_ms
         || permit.ticket.policy_generation != context.policy_generation
         || permit.ticket.selection_generation != context.selection_generation
         || sample.window != window
@@ -229,12 +260,18 @@ fn comparable(
         return None;
     }
 
-    Some(Quality {
-        // Round upward, so an imprecise ratio cannot make a path look better.
-        loss_bp: (u32::from(sample.sent - sample.received_unique) * 10_000)
-            .div_ceil(u32::from(sample.sent)),
-        rtt_p95_us: sample.rtt_p95_us,
-        jitter_p95_us: sample.jitter_p95_us,
+    Some(Verified {
+        quality: Quality {
+            // Round upward, so an imprecise ratio cannot make a path look better.
+            loss_bp: (u32::from(sample.sent - sample.received_unique) * 10_000)
+                .div_ceil(u32::from(sample.sent)),
+            rtt_p95_us: sample.rtt_p95_us,
+            jitter_p95_us: sample.jitter_p95_us,
+        },
+        auth: Authorization {
+            session: permit.ticket.session,
+            since_ms: permit.authorized_since_ms,
+        },
     })
 }
 
@@ -312,7 +349,11 @@ mod tests {
             selection_generation: ctx.selection_generation,
         };
         (
-            Permit { path: node, ticket },
+            Permit {
+                path: node,
+                ticket,
+                authorized_since_ms: ctx.selected_at_ms,
+            },
             Sample {
                 path: node,
                 plan: ctx.plan,
@@ -657,6 +698,62 @@ mod tests {
         assert_eq!(
             call(&mut policy, current, w, &pair(current, w)),
             Decision::Keep(Hold::WaitingForWindows(1))
+        );
+    }
+
+    fn rotate(entry: &mut (Permit, Sample), session: u64, since_ms: u64) {
+        entry.0.ticket.session = session;
+        entry.0.authorized_since_ms = since_ms;
+        entry.1.evidence = ProbeEvidence::SelectedPolicy {
+            ticket: entry.0.ticket,
+            checks: CHECKS,
+        };
+    }
+
+    #[test]
+    fn rotating_either_authorized_session_restarts_history_and_its_cooldown() {
+        let ctx = context();
+        let mut policy = DryRun::default();
+        let candidate_since = window(3).start_ms;
+        let incumbent_since = window(4).start_ms;
+        for n in 1..=7 {
+            let w = window(n);
+            let mut data = pair(ctx, w);
+            if n >= 3 {
+                rotate(&mut data[1], 201, candidate_since);
+            }
+            if n >= 4 {
+                rotate(&mut data[0], 101, incumbent_since);
+            }
+            let result = call(&mut policy, ctx, w, &data);
+            match n {
+                1 | 3 | 4 => assert_eq!(result, Decision::Keep(Hold::WaitingForWindows(1))),
+                2 | 5 => assert_eq!(result, Decision::Keep(Hold::WaitingForWindows(2))),
+                6 => assert_eq!(result, Decision::Keep(Hold::Cooldown)),
+                7 => assert!(matches!(
+                    result,
+                    Decision::Suggest {
+                        challenger: NEXT,
+                        ..
+                    }
+                )),
+                _ => unreachable!(),
+            }
+        }
+
+        let w = window(1);
+        let mut batch = pair(ctx, w);
+        let stale = batch[1].1.evidence;
+        rotate(&mut batch[1], 201, w.start_ms);
+        batch[1].1.evidence = stale;
+        assert_eq!(
+            call(&mut DryRun::default(), ctx, w, &batch),
+            Decision::Keep(Hold::NoBetterPath)
+        );
+        rotate(&mut batch[1], 201, w.start_ms + 1);
+        assert_eq!(
+            call(&mut DryRun::default(), ctx, w, &batch),
+            Decision::Keep(Hold::NoBetterPath)
         );
     }
 
