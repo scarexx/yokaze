@@ -15,3 +15,14 @@ Choose the relevant entry in `.agents/skills/<name>/SKILL.md` before editing. Lo
 - Report actual checks and gaps. Do not equate an offline preview with a working tunnel, or a zero-test run with a regression check.
 
 For implementation tasks, get a short, checkout-specific map with `rtk proxy python tools/yk.py brief TOPIC`. Use `home` or `servers` for UI, `ipc`, `policy`, `rollback` or `stream` for core work. For a before/after comparison use `start TOPIC` before editing, then `finish ID` with its printed ID. See [topics and limits](tools/YOKAZE.md). The same Git HEAD may have different local designs. For current UI goals use the yokaze-design references over older visual specifications. Verify behavior in the actual checkout.
+
+## Branches and worktrees
+
+Before editing, run `git status -sb` and `git worktree list`. Work in the checkout for the requested area. Never switch branches under another running agent or move dirty files automatically.
+
+- `codex/ui` — GUI, interaction, visual specs and UI tests.
+- `codex/core` — service, IPC, transports, profiles, routing and vendored components.
+- `codex/tooling` — skills, agent rules, build automation, packaging and CI.
+- `codex/integration` — combine reviewed changes or coordinate a genuinely coupled change. Keep main for releases.
+
+Use one area per commit and stage explicit paths. For parallel tasks in the same area use separate topic branches such as `codex/ui-server-picker`. See [the workflow](docs/BRANCHES.md).
