@@ -1,6 +1,7 @@
 """Build the same checked ZIP and MSI on a workstation or a GitHub runner."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -144,10 +145,43 @@ def changelog(version, paths):
     return "\n".join(lines) + "\n"
 
 
+def prebuilt_archive(directory, target, root=ROOT):
+    """Package local release outputs without executing any of them."""
+    spec = importlib.util.spec_from_file_location("yokaze_builder", root / "tests/build_windows_bundle.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    sources = {n: directory / n for n in FILES}
+    sources["THIRD_PARTY.md"] = root / "docs/THIRD_PARTY.md"
+    for name, path in sources.items():
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 512 * 1024 * 1024:
+            raise ValueError(f"Bad prebuilt input: {name}")
+        if path.suffix in (".exe", ".dll"):
+            builder.require_amd64_pe(path)
+    if sha(sources["wintun.dll"]) != builder.WINTUN_SHA256:
+        raise ValueError("Not the pinned AMD64 Wintun")
+    if sha(sources["yokaze-service.exe"]).encode() not in sources["yokaze.exe"].read_bytes():
+        raise ValueError("GUI service pin does not match packaged service")
+    with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(sources):
+            z.write(sources[name], name)
+    return sources
+
+
+def test_snapshot_commit(ref, root=ROOT):
+    current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if not re.fullmatch(r"[a-f0-9]{8}", ref) or not current.startswith(ref):
+        raise ValueError("Test stamp must equal the first eight characters of the checked-out SHA")
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=root):
+        raise ValueError("Test snapshot needs a clean source checkout")
+    return current
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag")
     parser.add_argument("--wix", default="wix")
+    parser.add_argument("--test-prebuilt", action="store_true", help="Package existing EXEs without starting them")
+    parser.add_argument("--test-commit", help="Eight-character checkout SHA for TEST-UNSIGNED names")
     parser.add_argument("--offline", action="store_true", help="Require cached Wintun and Cargo dependencies")
     parser.add_argument("--check-project", action="store_true", help="Only check version, IPC and lock")
     parser.add_argument("--draft-id", type=int, help="Positive GitHub release ID, not a workflow run ID")
@@ -155,6 +189,15 @@ def main():
     parser.add_argument("--changelog", type=Path, help="Write draft Russian notes outside release assets")
     args = parser.parse_args()
     version, ipc = project(ROOT, args.tag)
+    if args.test_prebuilt or args.test_commit is not None:
+        if (not args.test_prebuilt or args.test_commit is None or not args.offline or
+                args.check_project or args.changelog is not None or
+                args.draft_id is not None or args.key_id is not None or
+                version not in ("0.2.0-rc.1", "0.2.0-rc.2")):
+            parser.error("Prebuilt test pairs require both test flags and --offline, and cannot produce release metadata")
+        commit = test_snapshot_commit(args.test_commit)
+    else:
+        commit = None
     if args.changelog:
         base = "f4d59917b4b0fe8e619e60af02f4fdd6356d9f2c"
         run("git", "merge-base", "--is-ancestor", base, "HEAD")
@@ -167,16 +210,19 @@ def main():
         return
     if (args.draft_id is None) != (args.key_id is None):
         parser.error("--draft-id and --key-id must be provided together")
-    out = TARGET / "dist"
+    out = TARGET / ("TEST-UNSIGNED" if commit else "dist")
     if out.exists():
         raise FileExistsError(f"Refusing to overwrite {out}; use a fresh CARGO_TARGET_DIR")
     numeric = msi_version(version)
     if args.offline:
         os.environ["CARGO_NET_OFFLINE"] = "true"
-    prepare(args.offline)
-    run(sys.executable, "tests/build_windows_bundle.py")
-    run(sys.executable, ".agents/skills/yokaze-bundle/scripts/verify.py",
-        "--release", BIN, "--zip", ARCHIVE)
+    if commit is None:
+        prepare(args.offline)
+        run(sys.executable, "tests/build_windows_bundle.py")
+        run(sys.executable, ".agents/skills/yokaze-bundle/scripts/verify.py",
+            "--release", BIN, "--zip", ARCHIVE)
+    elif not TARGET.is_dir():
+        raise FileNotFoundError(f"Expected a prebuilt target folder: {TARGET}")
     with tempfile.TemporaryDirectory(dir=TARGET, prefix="rc-") as work:
         stage = Path(work) / "payload"
         stage.mkdir()
@@ -185,8 +231,13 @@ def main():
         built = Path(work) / "dist"
         built.mkdir()
         name = f"yokaze-{version}-windows-x64"
+        if commit is not None:
+            name = f"yokaze-{version}-{args.test_commit}-windows-x64-TEST-UNSIGNED"
         portable = built / (name + "-portable.zip")
-        shutil.copyfile(ARCHIVE, portable)
+        if commit is not None:
+            sources = prebuilt_archive(BIN, portable)
+        else:
+            shutil.copyfile(ARCHIVE, portable)
         stage_archive(portable, stage, sources)
         installer = built / (name + ".msi")
         run(args.wix, "build", "packaging/windows.wxs", "-arch", "x64",
@@ -195,6 +246,13 @@ def main():
         run("powershell.exe", "-NoProfile", "-NonInteractive", "-File", ROOT / "packaging/check_msi.ps1",
             "-Installer", installer, "-Payload", stage, "-Version", numeric)
         assets = [portable, installer]
+        if commit is not None:
+            (built / "TEST-ONLY.txt").write_text(
+                "TEST ONLY - NOT A SIGNED RELEASE OR UPDATE\n"
+                f"Reference source checkout: {commit}\n"
+                "EXEs packaged from existing local target; no compile or binary launch in this step.\n"
+                "Checkout SHA does not attest binary build provenance. Match it with the build receipt.\n"
+                "No installation, tunnel, Authenticode or signature check was performed.\n", encoding="ascii")
         if args.draft_id is not None:
             draft = built / "update-manifest.json"
             draft.write_bytes(manifest(version, ipc, args.draft_id, args.key_id, installer, portable))
