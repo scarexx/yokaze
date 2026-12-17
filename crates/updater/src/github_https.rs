@@ -102,6 +102,14 @@ impl DeviceHttp for GitHubHttps {
                 DEVICE_TOKEN_ENDPOINT,
                 [
                     ("client_id", _),
+                    ("grant_type", crate::REFRESH_GRANT),
+                    ("refresh_token", _),
+                ],
+            ) => true,
+            (
+                DEVICE_TOKEN_ENDPOINT,
+                [
+                    ("client_id", _),
                     ("device_code", _),
                     ("grant_type", crate::DEVICE_GRANT),
                 ],
@@ -134,6 +142,27 @@ impl DeviceHttp for GitHubHttps {
 }
 
 impl ReleaseTransport for GitHubHttps {
+    fn account_login(&mut self, bearer: &str) -> Result<Option<String>, SourceError> {
+        #[derive(serde::Deserialize)]
+        struct UserLogin {
+            login: String,
+        }
+        let req = api_auth(
+            self.client.get(format!("{GITHUB_RELEASE_ORIGIN}/user")),
+            bearer,
+        )?
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(12));
+        let reply = sender(req)?;
+        if reply.status() != StatusCode::OK {
+            return Err(status_error(&reply));
+        }
+        let mut bytes = Zeroizing::new(bounded(reply, 64 * 1024)?);
+        let login: Result<UserLogin, _> = serde_json::from_slice(bytes.as_mut_slice());
+        login
+            .map(|u| Some(u.login))
+            .map_err(|_| SourceError::Invalid)
+    }
     fn list(
         &mut self,
         page: u32,

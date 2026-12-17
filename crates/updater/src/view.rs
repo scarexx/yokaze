@@ -109,7 +109,7 @@ pub trait UpdatePort: Send {
 /// Shipping factory: no live transport can be produced while the owner has
 /// not separately provisioned a trusted signer, app and verified helper.
 pub fn release_update_port() -> Box<dyn UpdatePort> {
-    Box::<OfflineUpdatePort>::default()
+    crate::release_update_port_with_config(None)
 }
 
 #[derive(Default)]

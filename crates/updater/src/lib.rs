@@ -9,6 +9,8 @@ mod github_https;
 mod helper;
 mod manifest;
 mod policy;
+mod release_driver;
+mod release_factory;
 mod releases;
 mod session;
 mod stage;
@@ -22,6 +24,8 @@ pub use github_https::*;
 pub use helper::*;
 pub use manifest::*;
 pub use policy::*;
+pub use release_driver::*;
+pub use release_factory::*;
 pub use releases::*;
 pub use session::*;
 pub use stage::*;
@@ -30,6 +34,8 @@ pub use worker::*;
 
 #[cfg(test)]
 mod cycle_tests;
+#[cfg(test)]
+mod release_driver_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

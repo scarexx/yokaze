@@ -1,6 +1,6 @@
 # Updater worker v2
 
-The application factory `release_update_port()` always returns
+The shipping entry point `release_update_port()` passes no configuration and returns
 `OfflineUpdatePort`. The default build cannot make requests or apply a
 download. The optional `github-https` feature compiles an adapter; building
 that feature does not activate the port.
@@ -12,7 +12,7 @@ that feature does not activate the port.
    the public App client ID separately. No app PEM, personal token, OAuth
    client secret, release signing secret, or shared credentials belong in the
    client. Tests use synthetic IDs and payloads.
-2. Run `GitHubDevice<GitHubHttps>` and the `UpdateSession` actor on a dedicated
+2. Run `ReleaseDriver` (`GitHubDevice<GitHubHttps>` plus `UpdateSession`) on a dedicated
    blocking worker. Issue a new operation ID for each command; schedule the
    first poll according to the response interval, honor slow_down, expiration
    and cancellation; suppress late results after cancel/disconnect. The HTTPS
@@ -20,10 +20,10 @@ that feature does not activate the port.
    GitHub URL and user code. The optional transport pins API and auth origins,
    allows only one CDN redirect, then removes all credentials and cookies.
 3. `WindowsTokenVault` is user-scoped Credential Manager persistence, not
-   config or service IPC. Current credentials expire; reauthorize instead of
-   treating an expired token as connected. Automatic device-token refresh,
-   real account identity lookup, persistence of scheduler state and local
-   profile migration are not wired. Clear local state on disconnect; server
+   config or service IPC. Current credentials expire; rotate the device-flow access/refresh pair together, or reauthorize instead of
+   treating an expired token as connected. The concrete driver obtains a bounded
+   login label during checks. Scheduler state persistence and profile migration
+   are not wired. Clear local state on disconnect; server
    grant revocation is a separate owner action on GitHub.
 4. Schedule checking and download separately from installation. Use
    `next_poll` for retries and account-specific ETags. The transport caps
@@ -90,3 +90,28 @@ until an authorized isolated acceptance pass of the native helper. An explicit
 UAC denial known to be pre-mutation records `NoMutation` and does not restore
 over the current installation. The case where bytes may have changed must
 follow durable rollback instead.
+
+
+## Concrete checking/download driver
+
+`release_update_port_with_config(Some(config))` can construct an operational
+worker only with `github-https` on Windows, the compile-time App ID,
+non-empty reviewed Ed25519 public pins, and explicit app-owned configuration.
+The production App ID/pins are not provisioned. The shipping GUI still passes
+no configuration. `ReleasePortConfig::foreground` has no background opt-in or
+download provider by default. A future host may inject an independently
+verified private staging directory and disk reserve through `ProtectedStaging`;
+otherwise check/connect can be exposed but Download is not advertised.
+The worker owns the vault/HTTPS client and no test invokes either.
+
+Access and refresh tokens are stored as one opaque per-user Credential Manager
+record. A successful rotation replaces both. A revoked credential or failed
+durable replacement requires user authorization again. No OAuth secrets,
+personal tokens, signed URLs or request bodies are printed or stored in config.
+Clock recency, single-actor ownership and request cancellation are checked
+before sensitive commits; an in-flight HTTP read is still bounded by its deadline.
+
+The concrete driver cannot install anything regardless of the incoming command
+or saved preference. It publishes only verified staged state and explicitly
+removes the Install capability. Privileged application code and trusted staging
+of actual user release packages still require separate isolated acceptance.

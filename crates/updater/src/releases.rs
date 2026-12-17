@@ -46,6 +46,10 @@ pub enum AssetReply {
     Redirect(String),
 }
 pub trait ReleaseTransport {
+    /// Optional GitHub account label. Only 'login' may be surfaced to the UI.
+    fn account_login(&mut self, _bearer: &str) -> Result<Option<String>, SourceError> {
+        Ok(None)
+    }
     /// Fixed GitHub repository, HTTPS only. Pass bearer only to API origin.
     /// The typed adapter disables automatic redirects and enforces byte limits
     /// before allocating the response (max_body is an independent hard cap).
@@ -145,6 +149,28 @@ fn bind(bearer: &str) -> [u8; 32] {
 }
 
 impl ReleaseClient {
+    pub fn account_login(
+        &mut self,
+        transport: &mut impl ReleaseTransport,
+        token: &AccessToken,
+        now_unix: u64,
+    ) -> Result<Option<String>, SourceError> {
+        let bearer = token
+            .bearer(now_unix)
+            .map_err(|_| SourceError::AuthRequired)?;
+        let login = transport.account_login(bearer)?;
+        if login.as_ref().is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 100
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Err(SourceError::Invalid);
+        }
+        Ok(login)
+    }
+
     pub fn clear(&mut self) {
         self.pages.clear();
         self.binding = None;

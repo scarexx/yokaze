@@ -1,6 +1,6 @@
 use crate::{
     AccessToken, AuthError, DEVICE_CODE_ENDPOINT, DEVICE_GRANT, DEVICE_TOKEN_ENDPOINT,
-    DeviceCodeReply, DeviceTransport, TokenReply,
+    DeviceCodeReply, DeviceTransport, REFRESH_GRANT, TokenReply,
 };
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -38,6 +38,8 @@ struct Poll<'a> {
     token_type: Option<&'a str>,
     expires_in: Option<u64>,
     scope: Option<&'a str>,
+    refresh_token: Option<&'a str>,
+    refresh_token_expires_in: Option<u64>,
 }
 
 impl<H: DeviceHttp> DeviceTransport for GitHubDevice<H> {
@@ -88,31 +90,70 @@ impl<H: DeviceHttp> DeviceTransport for GitHubDevice<H> {
                 Err(AuthError::NotConfigured)
             }
             Some(_) => Err(AuthError::InvalidResponse),
-            None => {
-                if !r
-                    .token_type
-                    .is_some_and(|t| t.eq_ignore_ascii_case("bearer"))
-                    || r.scope.is_some_and(|s| !s.is_empty())
-                    || self.0.unix_now() == 0
-                {
-                    return Err(AuthError::InvalidResponse);
-                }
-                // GitHub Apps are configured for expiring tokens. An absent
-                // expiry is not a permanent bearer credential.
-                let ttl = r
-                    .expires_in
-                    .filter(|s| (1..=86400).contains(s))
-                    .ok_or(AuthError::InvalidResponse)?;
-                let expires = self
-                    .0
-                    .unix_now()
-                    .checked_add(ttl)
-                    .ok_or(AuthError::InvalidResponse)?;
-                Ok(TokenReply::Complete(AccessToken::from_response(
-                    r.access_token.ok_or(AuthError::InvalidResponse)?.into(),
-                    expires,
-                )?))
-            }
+            None => Ok(TokenReply::Complete(credential(r, self.0.unix_now())?)),
         }
+    }
+    fn request_refresh(
+        &mut self,
+        client_id: &str,
+        old_refresh: &str,
+    ) -> Result<AccessToken, AuthError> {
+        let raw = self.0.post_form(
+            DEVICE_TOKEN_ENDPOINT,
+            &[
+                ("client_id", client_id),
+                ("grant_type", REFRESH_GRANT),
+                ("refresh_token", old_refresh),
+            ],
+            MAX_REPLY,
+        )?;
+        if raw.len() > MAX_REPLY {
+            return Err(AuthError::InvalidResponse);
+        }
+        let reply: Poll<'_> =
+            serde_json::from_slice(&raw).map_err(|_| AuthError::InvalidResponse)?;
+        match reply.error {
+            Some(_) if reply.access_token.is_some() => return Err(AuthError::InvalidResponse),
+            Some("bad_refresh_token" | "expired_token" | "invalid_grant") => {
+                return Err(AuthError::Expired);
+            }
+            Some("incorrect_client_credentials") => return Err(AuthError::NotConfigured),
+            Some(_) => return Err(AuthError::InvalidResponse),
+            None => {}
+        }
+        // GitHub invalidates the previous pairing on each refresh. An absent
+        // or unchanged new refresh token is not accepted as a valid rotation.
+        if reply.refresh_token.is_none_or(|value| value == old_refresh) {
+            return Err(AuthError::InvalidResponse);
+        }
+        credential(reply, self.0.unix_now())
+    }
+}
+
+fn credential(reply: Poll<'_>, now: u64) -> Result<AccessToken, AuthError> {
+    if now == 0
+        || !reply
+            .token_type
+            .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+        || reply.scope.is_some_and(|s| !s.is_empty())
+    {
+        return Err(AuthError::InvalidResponse);
+    }
+    let valid = reply
+        .expires_in
+        .filter(|s| (1..=86400).contains(s))
+        .ok_or(AuthError::InvalidResponse)?;
+    let expiry = now.checked_add(valid).ok_or(AuthError::InvalidResponse)?;
+    let access = AccessToken::from_response(
+        reply.access_token.ok_or(AuthError::InvalidResponse)?.into(),
+        expiry,
+    )?;
+    match (reply.refresh_token, reply.refresh_token_expires_in) {
+        (Some(secret), Some(ttl)) if (1..=366 * 86400).contains(&ttl) => access.with_refresh(
+            secret.into(),
+            now.checked_add(ttl).ok_or(AuthError::InvalidResponse)?,
+        ),
+        (None, None) => Ok(access),
+        _ => Err(AuthError::InvalidResponse),
     }
 }

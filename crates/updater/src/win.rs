@@ -1,11 +1,13 @@
-use super::{AccessToken, AuthError, MAX_SECRET, TokenVault};
+use super::{
+    AccessToken, AuthError, MAX_CREDENTIAL_BYTES, TokenVault, decode_credential, encode_credential,
+};
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
 use windows_sys::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// User-scoped generic Windows credential; LOCAL_MACHINE persistence is
 /// machine-local for this user's logon, not a machine-wide credential.
@@ -33,9 +35,8 @@ impl WindowsTokenVault {
 
 impl TokenVault for WindowsTokenVault {
     fn store(&mut self, token: &AccessToken) -> Result<(), AuthError> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(8 + token.value.len()));
-        bytes.extend(token.expires_unix.to_be_bytes());
-        bytes.extend(token.value.as_bytes());
+        // One credential atomically replaces the whole access/refresh pair.
+        let mut bytes = encode_credential(token);
         // SAFETY: CREDENTIALW has only POD values/pointers. Both backing
         // buffers outlive this synchronous call; the OS copies the blob.
         let mut cred: CREDENTIALW = unsafe { std::mem::zeroed() };
@@ -69,21 +70,11 @@ impl TokenVault for WindowsTokenVault {
         let result = unsafe {
             let item = &mut *out;
             let len = item.CredentialBlobSize as usize;
-            if item.CredentialBlob.is_null() || !(9..=8 + MAX_SECRET).contains(&len) {
+            if item.CredentialBlob.is_null() || !(9..=MAX_CREDENTIAL_BYTES).contains(&len) {
                 Err(AuthError::Credentials)
             } else {
                 let blob = std::slice::from_raw_parts_mut(item.CredentialBlob, len);
-                let mut expiry = [0u8; 8];
-                expiry.copy_from_slice(&blob[..8]);
-                let expires = u64::from_be_bytes(expiry);
-                let loaded = if now_unix == 0 || expires <= now_unix {
-                    Ok(None)
-                } else {
-                    std::str::from_utf8(&blob[8..])
-                        .map_err(|_| AuthError::Credentials)
-                        .and_then(|v| AccessToken::from_response(v.to_owned(), expires))
-                        .map(Some)
-                };
+                let loaded = decode_credential(blob, now_unix);
                 blob.zeroize();
                 loaded
             }

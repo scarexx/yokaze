@@ -5,7 +5,11 @@ pub const DEVICE_CODE_ENDPOINT: &str = "https://github.com/login/device/code";
 pub const DEVICE_TOKEN_ENDPOINT: &str = "https://github.com/login/oauth/access_token";
 pub const DEVICE_VERIFY_URI: &str = "https://github.com/login/device";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+pub const REFRESH_GRANT: &str = "refresh_token";
 const MAX_SECRET: usize = 2_500;
+pub(crate) const MAX_CREDENTIAL_BYTES: usize = 2560;
+const CREDENTIAL_MAGIC: &[u8; 4] = b"YKC2";
+const HEADER_BYTES: usize = 22;
 const MAX_TTL: u64 = 30 * 60;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +26,11 @@ pub enum AuthError {
 
 /// Transport credentials: no Debug, loggable serde, clone or Display.
 pub struct AccessToken {
+    value: Zeroizing<String>,
+    expires_unix: u64,
+    refresh: Option<RefreshCredential>,
+}
+struct RefreshCredential {
     value: Zeroizing<String>,
     expires_unix: u64,
 }
@@ -41,7 +50,42 @@ impl AccessToken {
         Ok(Self {
             value,
             expires_unix,
+            refresh: None,
         })
+    }
+
+    pub(crate) fn with_refresh(
+        mut self,
+        value: String,
+        expires_unix: u64,
+    ) -> Result<Self, AuthError> {
+        let value = Zeroizing::new(value);
+        if exceeds_credential_bound(self.value.len(), value.len())
+            || value.is_empty()
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || expires_unix < self.expires_unix
+            || value.as_str() == self.value.as_str()
+        {
+            return Err(AuthError::InvalidResponse);
+        }
+        self.refresh = Some(RefreshCredential {
+            value,
+            expires_unix,
+        });
+        Ok(self)
+    }
+
+    pub(crate) fn refresh_due(&self, now: u64) -> bool {
+        now != 0 && now.saturating_add(5 * 60) >= self.expires_unix
+    }
+
+    pub(crate) fn refresh_value(&self, now: u64) -> Option<&str> {
+        self.refresh
+            .as_ref()
+            .filter(|r| now != 0 && now < r.expires_unix)
+            .map(|r| r.value.as_str())
     }
 
     /// Only for the authenticated adapter's Authorization header. Do not copy
@@ -51,6 +95,93 @@ impl AccessToken {
             .then_some(self.value.as_str())
             .ok_or(AuthError::Expired)
     }
+}
+
+fn exceeds_credential_bound(a: usize, b: usize) -> bool {
+    a.saturating_add(b).saturating_add(HEADER_BYTES) > MAX_CREDENTIAL_BYTES
+}
+
+pub(crate) fn encode_credential(token: &AccessToken) -> Zeroizing<Vec<u8>> {
+    let extra = token.refresh.as_ref().map_or(0, |r| r.value.len());
+    let mut blob = Zeroizing::new(Vec::with_capacity(HEADER_BYTES + token.value.len() + extra));
+    blob.extend(CREDENTIAL_MAGIC);
+    blob.extend(token.expires_unix.to_be_bytes());
+    blob.extend(
+        token
+            .refresh
+            .as_ref()
+            .map_or(0, |r| r.expires_unix)
+            .to_be_bytes(),
+    );
+    blob.extend((token.value.len() as u16).to_be_bytes());
+    blob.extend(token.value.as_bytes());
+    if let Some(refresh) = &token.refresh {
+        blob.extend(refresh.value.as_bytes());
+    }
+    blob
+}
+
+pub(crate) fn decode_credential(blob: &[u8], now: u64) -> Result<Option<AccessToken>, AuthError> {
+    if now == 0 || blob.len() > MAX_CREDENTIAL_BYTES {
+        return Err(AuthError::Credentials);
+    }
+    if !blob.starts_with(CREDENTIAL_MAGIC) {
+        // Read old single-token records without ever widening their expiry.
+        let (exp, value) = blob.split_at_checked(8).ok_or(AuthError::Credentials)?;
+        let expires = u64::from_be_bytes(exp.try_into().map_err(|_| AuthError::Credentials)?);
+        if expires <= now {
+            return Ok(None);
+        }
+        return AccessToken::from_response(
+            std::str::from_utf8(value)
+                .map_err(|_| AuthError::Credentials)?
+                .into(),
+            expires,
+        )
+        .map(Some);
+    }
+    let (header, bytes) = blob
+        .split_at_checked(HEADER_BYTES)
+        .ok_or(AuthError::Credentials)?;
+    let expiry = u64::from_be_bytes(
+        header[4..12]
+            .try_into()
+            .map_err(|_| AuthError::Credentials)?,
+    );
+    let r_expiry = u64::from_be_bytes(
+        header[12..20]
+            .try_into()
+            .map_err(|_| AuthError::Credentials)?,
+    );
+    let a_len = u16::from_be_bytes(
+        header[20..22]
+            .try_into()
+            .map_err(|_| AuthError::Credentials)?,
+    ) as usize;
+    let (access, refresh) = bytes
+        .split_at_checked(a_len)
+        .ok_or(AuthError::Credentials)?;
+    if refresh.is_empty() != (r_expiry == 0) {
+        return Err(AuthError::Credentials);
+    }
+    if expiry <= now && r_expiry <= now {
+        return Ok(None);
+    }
+    let mut token = AccessToken::from_response(
+        std::str::from_utf8(access)
+            .map_err(|_| AuthError::Credentials)?
+            .into(),
+        expiry,
+    )?;
+    if r_expiry > now {
+        token = token.with_refresh(
+            std::str::from_utf8(refresh)
+                .map_err(|_| AuthError::Credentials)?
+                .into(),
+            r_expiry,
+        )?;
+    }
+    Ok(Some(token))
 }
 
 pub struct DeviceCodeReply {
@@ -96,6 +227,14 @@ pub trait DeviceTransport {
         client_id: &str,
         device_code: &str,
     ) -> Result<TokenReply, AuthError>;
+
+    fn request_refresh(
+        &mut self,
+        _client_id: &str,
+        _refresh: &str,
+    ) -> Result<AccessToken, AuthError> {
+        Err(AuthError::NotConfigured)
+    }
 }
 
 pub enum AuthPoll {
@@ -177,6 +316,12 @@ impl DeviceFlow {
         let mut prompt = self.prompt.clone();
         prompt.expires_in_s = self.until_s - now_s;
         Some(prompt)
+    }
+
+    pub(crate) fn wait_s(&self, now_s: u64) -> Option<u64> {
+        self.secret
+            .as_ref()
+            .map(|_| self.next_s.min(self.until_s).saturating_sub(now_s))
     }
 
     pub fn cancel(&mut self) {
