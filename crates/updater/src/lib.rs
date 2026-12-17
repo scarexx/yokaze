@@ -13,6 +13,7 @@ mod releases;
 mod session;
 mod stage;
 mod view;
+mod worker;
 
 pub use auth::*;
 pub use device_http::*;
@@ -25,8 +26,11 @@ pub use releases::*;
 pub use session::*;
 pub use stage::*;
 pub use view::*;
+pub use worker::*;
 
 #[cfg(test)]
 mod cycle_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod worker_tests;

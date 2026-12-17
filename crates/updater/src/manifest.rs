@@ -11,6 +11,9 @@ pub const IPC_VERSION: u32 = 1;
 /// Deliberately empty until a release owner provisions trusted public keys.
 /// No fallback to keys supplied in a manifest, GUI request or local profile.
 const PINNED_KEYS: &[(&str, [u8; 32])] = &[];
+pub(crate) fn has_trusted_keys() -> bool {
+    !PINNED_KEYS.is_empty()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]

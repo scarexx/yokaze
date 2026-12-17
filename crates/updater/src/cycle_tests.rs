@@ -387,6 +387,14 @@ fn helper_busy_no_native_execution_and_verified_restore() {
         ApplyResult::Deferred(Gate::DeferBusy)
     );
     backend.busy = false;
+    assert_eq!(
+        s.apply(&mut backend),
+        ApplyResult::FailedBeforeReplacement(HelperError::UacRejected)
+    );
+    assert_eq!(backend.phase.last(), Some(&Checkpoint::NoMutation));
+    assert_eq!((backend.replaced, backend.restored), (1, 0));
+    backend.result = ApplyOutcome::Interrupted;
     assert_eq!(s.apply(&mut backend), ApplyResult::RolledBack);
-    assert_eq!((backend.replaced, backend.restored), (1, 1));
+    assert_eq!((backend.replaced, backend.restored), (2, 1));
+    assert_eq!(backend.phase.last(), Some(&Checkpoint::Restored));
 }

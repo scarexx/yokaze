@@ -66,3 +66,27 @@ No private GitHub endpoint, credential write, installer, package, service or
 real tunnel was invoked while preparing this code. Compile the feature with
 `cargo test -p vpn-updater --locked --offline --features github-https --no-run`.
 Run the named synthetic cases only when approval includes testing.
+
+## Background port contract
+
+`Provisioning::release()` requires a compile-time App ID and verified public
+pins; both are deliberately unprovisioned. `QueuedUpdatePort` implements the
+same `UpdatePort` shape and hands I/O off to a dedicated thread. `dispatch`
+returns an intent acknowledgement; subsequent `snapshot` calls observe latest
+confirmed results. The bounded mailbox keeps one intent, newer Cancel or
+Disconnect supersedes cancellable work, and late results cannot overwrite
+the newer operation ID. The driver checks the stop token before commits
+and at streaming progress boundaries; active requests still end by the
+configured I/O deadline. Drop signals stop without joining on the UI thread;
+a host that owns shutdown can call `stop` and join elsewhere.
+
+`BackgroundPolicy` defaults off and must separately opt into checks and
+downloads, in addition to the user's settings and confirmed capabilities.
+The scheduler supports slow Device Flow polling and a bounded retry delay,
+but never schedules an installation, even when the future install-on-start
+preference is saved. The shipping factory remains offline: a native driver
+must be attached after owner provisioning and cannot implement UAC/replace
+until an authorized isolated acceptance pass of the native helper. An explicit
+UAC denial known to be pre-mutation records `NoMutation` and does not restore
+over the current installation. The case where bytes may have changed must
+follow durable rollback instead.

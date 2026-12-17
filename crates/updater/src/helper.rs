@@ -43,6 +43,8 @@ pub trait ApplyBackend {
     /// A native future implementation must check independent trust, architecture,
     /// package internals and ACLs before giving bytes execution authority.
     /// No arbitrary helper/image paths or CLI arguments are ever accepted here.
+    /// UacRejected is only valid when the backend can prove it made no change:
+    /// once writes might have begun use Interrupted, never UacRejected.
     fn replace(
         &mut self,
         manifest: &crate::VerifiedManifest,
@@ -102,6 +104,13 @@ impl StagedPackage {
         }
         let (manifest, reader) = self.install_evidence();
         let result = backend.replace(manifest, &target, kind, reader);
+        if matches!(result, Err(HelperError::UacRejected)) {
+            return if backend.checkpoint(Checkpoint::NoMutation).is_ok() {
+                ApplyResult::FailedBeforeReplacement(HelperError::UacRejected)
+            } else {
+                ApplyResult::ManualRecovery
+            };
+        }
         if let Ok(health) = result {
             if backend.checkpoint(Checkpoint::AwaitingHealth).is_ok()
                 && self.verified.health_decision(
