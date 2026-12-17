@@ -51,6 +51,7 @@ impl Job {
 }
 pub type Notice = (&'static str, &'static str);
 pub enum Event {
+    Update(crate::updates::UpdateEvent),
     Sample(
         Option<ControlStatus>,
         bool,
@@ -639,9 +640,19 @@ async fn fetch_favicon_bytes(
 pub fn start(
     pipe: String,
     observe: Option<u32>,
-) -> (UnboundedSender<Job>, UnboundedReceiver<Event>) {
+    readonly: bool,
+) -> (
+    UnboundedSender<Job>,
+    UnboundedReceiver<Event>,
+    Option<crate::updates::UpdateSender>,
+) {
     let (send, mut jobs) = unbounded_channel();
     let (tx, rx) = unbounded_channel();
+    let updates = if readonly {
+        None
+    } else {
+        crate::updates::start_worker(tx.clone())
+    };
     std::thread::Builder::new()
         .stack_size(12 << 20)
         .spawn(move || {
@@ -842,7 +853,7 @@ pub fn start(
             })
         })
         .expect("IPC worker");
-    (send, rx)
+    (send, rx, updates)
 }
 
 #[cfg(test)]

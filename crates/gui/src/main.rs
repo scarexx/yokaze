@@ -155,6 +155,7 @@ pub(crate) struct Ui {
     gui_autostart: bool,
     pending_reconnect: Option<experiments::Reconnect>,
     update_view: updates::UpdateView,
+    update_requests: Option<updates::UpdateSender>,
     reconnect_after_service_update: bool,
     menu: Vec<(String, String)>,
     quick: Vec<(String, String)>,
@@ -513,7 +514,8 @@ impl Ui {
             None
         });
         let preview_scene = if readonly { args.scene.clone() } else { None };
-        let (jobs, mut events) = worker::start(args.pipe, args.observe_pid);
+        let (jobs, mut events, update_requests) =
+            worker::start(args.pipe, args.observe_pid, readonly);
         let ui_prefs_path = setup::home().join("ui");
         let prefs = fs::read(&ui_prefs_path).ok();
         let default_en = prefs
@@ -603,6 +605,7 @@ impl Ui {
             gui_autostart,
             pending_reconnect: None,
             update_view,
+            update_requests,
             reconnect_after_service_update: false,
             menu: vec![],
             quick: vec![],
@@ -1563,6 +1566,7 @@ impl Ui {
 
     fn event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
+            Event::Update(event) => self.update_view.receive(event),
             Event::FaviconLoaded {
                 domain,
                 decoded,
