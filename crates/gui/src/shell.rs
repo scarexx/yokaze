@@ -54,7 +54,9 @@ impl Ui {
             6 if self.settings_sub >= 2 => vec![
                 (self.t("Настройки", "Settings").into(), nav(6, 0, None)),
                 (
-                    if self.settings_sub == 2 {
+                    if self.settings_sub == 4 {
+                        self.t("Обновления", "Updates")
+                    } else if self.settings_sub == 2 {
                         self.t("Внешний вид", "Appearance")
                     } else {
                         self.t("Защита", "Protection")
@@ -624,7 +626,7 @@ impl Ui {
     fn subscription_refresh_banner(&self, cx: &Context<Self>) -> Option<Div> {
         if self.readonly
             || !self.online()
-            || self.pending_reconnect
+            || self.pending_reconnect.is_some()
             || self.has_service_update()
             || !self.details().is_some_and(|d| d.refresh_pending_reconnect)
         {
@@ -1567,7 +1569,8 @@ impl Ui {
                 .border(px(1.25))
                 .border_color(rgb(LINE));
             for (idx, (p, sub, label)) in tabs.into_iter().enumerate() {
-                let active = self.page == p && (p != 6 || self.settings_sub == sub);
+                let active = self.page == p
+                    && (p != 6 || self.settings_sub == sub || (self.settings_sub == 4 && sub == 0));
                 pill = pill.child(
                     interactive(
                         row()
@@ -1635,6 +1638,7 @@ impl Render for Ui {
             &mut self.filter_pos,
             &mut self.modal_enter,
             &mut self.page_enter,
+            &mut self.update_view.enter,
         ] {
             animate |= slide.step(self.now, moving);
         }

@@ -242,6 +242,10 @@ fn completion(job: &Job) -> Notice {
             "Служба приняла выбор сервера",
             "Service accepted server selection",
         ),
+        Job::Control(Control::SetAwgExperiments { .. }) => (
+            "Настройки сохранены. Состояние туннеля не изменилось.",
+            "Settings saved. Tunnel unchanged.",
+        ),
         Job::Control(Control::CheckPrimary) => ("Проверка запущена", "Check started"),
         Job::Control(Control::CancelCheck) => ("Проверка отменена", "Check cancelled"),
         Job::Control(Control::ProbeGroups) => (
@@ -257,6 +261,10 @@ fn completion(job: &Job) -> Notice {
 }
 fn explain(job: &Job) -> Notice {
     match job {
+        Job::Control(Control::SetAwgExperiments { .. }) => (
+            "Настройки не подтверждены. Проверьте состояние службы.",
+            "Settings not confirmed. Check service status.",
+        ),
         Job::Import(_) => (
             "Проверьте ссылку и формат профиля.",
             "Check the subscription link and profile format.",

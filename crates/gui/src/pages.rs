@@ -1934,6 +1934,9 @@ impl Ui {
     }
 
     pub(super) fn settings(&self, _w: &Window, cx: &Context<Self>) -> Div {
+        if self.settings_sub == 4 {
+            return self.updates_panel(cx);
+        }
         if self.settings_sub != 1 {
             let live_mode = if self.status.is_some() {
                 self.service_mode()
@@ -2368,6 +2371,7 @@ impl Ui {
                                 .child(section_title(self.t("Запуск приложения", "Startup"))),
                         )
                         .child(app_card)
+                        .child(self.updates_entry(cx))
                         .child(row().gap_2().child(art::icon(34, 18., LAVENDER)).child(
                             section_title(self.t("Система и маршруты", "System and routing")),
                         ))
@@ -2777,7 +2781,7 @@ impl Ui {
             );
         }
 
-        out.child(settings).when(
+        out.child(settings).child(self.experiments_panel(cx)).when(
             self.status.is_some()
                 && !self.online()
                 && !self.is_connecting()

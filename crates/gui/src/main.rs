@@ -3,6 +3,7 @@ mod app_icons;
 mod art;
 mod catalog_art;
 mod dashboard;
+mod experiments;
 mod input;
 mod mark;
 mod motion;
@@ -14,6 +15,7 @@ mod setup;
 mod shell;
 mod site_icons;
 mod tray;
+mod updates;
 mod worker;
 
 use clap::Parser;
@@ -151,7 +153,8 @@ pub(crate) struct Ui {
     tray_tooltip: String,
     tray_close_notified: bool,
     gui_autostart: bool,
-    pending_reconnect: bool,
+    pending_reconnect: Option<experiments::Reconnect>,
+    update_view: updates::UpdateView,
     reconnect_after_service_update: bool,
     menu: Vec<(String, String)>,
     quick: Vec<(String, String)>,
@@ -504,6 +507,11 @@ impl Ui {
         let focus = cx.focus_handle();
         let readonly =
             args.pipe != DEFAULT_PIPE || args.observe_pid.is_some() || args.scene.is_some();
+        let update_view = updates::UpdateView::new(if args.pipe != DEFAULT_PIPE && readonly {
+            args.scene.as_deref()
+        } else {
+            None
+        });
         let preview_scene = if readonly { args.scene.clone() } else { None };
         let (jobs, mut events) = worker::start(args.pipe, args.observe_pid);
         let ui_prefs_path = setup::home().join("ui");
@@ -593,7 +601,8 @@ impl Ui {
             tray_tooltip: String::new(),
             tray_close_notified: false,
             gui_autostart,
-            pending_reconnect: false,
+            pending_reconnect: None,
+            update_view,
             reconnect_after_service_update: false,
             menu: vec![],
             quick: vec![],
@@ -743,7 +752,7 @@ impl Ui {
             args.page.clamp(1, 7)
         });
         if ui.page == 6 {
-            ui.settings_sub = args.sub.min(3);
+            ui.settings_sub = args.sub.min(4);
         } else if ui.page == 2 {
             ui.routing_tab = args.sub.min(2);
         }
@@ -1608,6 +1617,7 @@ impl Ui {
                     self.busy = false;
                 }
                 if !background && result.is_err() {
+                    self.pending_reconnect = None;
                     self.reconnect_after_service_update = false;
                 }
                 if self.failed && result.is_ok() && !self.message.is_empty() {
@@ -1621,6 +1631,7 @@ impl Ui {
                 .into()
             }
             Event::Sample(s, v, p, scm) => {
+                self.track_awg_change(s.as_ref());
                 let was_online_ipc = self.status.is_some();
                 let prev_backend = self.details().map(|d| d.backend.clone());
                 self.scm = scm;
@@ -1645,23 +1656,7 @@ impl Ui {
                     self.connect_pulse = None;
                 }
                 self.was_online = now_online;
-                if self.pending_reconnect
-                    && self.status.as_ref().is_some_and(|st| st.rollback_pending)
-                {
-                    self.pending_reconnect = false;
-                }
-                if self.pending_reconnect {
-                    match self.status.as_ref().map(|st| &st.network) {
-                        Some(NetworkState::Disconnected) => {
-                            self.pending_reconnect = false;
-                            self.connect_with_route_mode(self.active_route_mode());
-                        }
-                        None => {
-                            self.pending_reconnect = false;
-                        }
-                        _ => {}
-                    }
-                }
+                self.continue_awg_reconnect();
                 if self.reconnect_after_service_update && !self.busy {
                     match self.status.as_ref() {
                         Some(st) if st.rollback_pending => {
