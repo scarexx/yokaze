@@ -344,7 +344,8 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{UpdateView, copy, progress, version_label};
+    use vpn_updater::{UpdateSnapshot, UpdateState};
     #[test]
     fn version_label_uses_the_compiled_version() {
         assert_eq!(version_label("0.2.0-rc.2"), "0.2.0 RC2");

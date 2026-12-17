@@ -301,7 +301,8 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Change, changed, confirmed};
+    use vpn_ipc::{AwgExperimentStatus, AwgExperiments};
     #[test]
     fn four_choices_are_independent_and_reset_does_not_connect() {
         for tx in [false, true] {
