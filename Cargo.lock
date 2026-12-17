@@ -7199,6 +7199,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpn-updater"
+version = "0.2.0-rc.2"
+dependencies = [
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "vpn-vless"
 version = "0.2.0-rc.2"
 dependencies = [

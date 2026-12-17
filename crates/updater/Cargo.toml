@@ -2,7 +2,7 @@
 name = "vpn-updater"
 edition = "2024"
 rust-version = "1.100"
-version = "0.2.0-rc.2"
+version.workspace = true
 publish = false
 
 [dependencies]
