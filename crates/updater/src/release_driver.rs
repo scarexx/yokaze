@@ -51,6 +51,7 @@ pub struct ReleaseDriver<D, T, V> {
     clock_start: Instant,
     last_source_error: Option<SourceError>,
     last_auth_error: Option<AuthError>,
+    manual_download_required: bool,
 }
 
 fn unix_now() -> u64 {
@@ -77,6 +78,7 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
             clock_start: Instant::now(),
             last_source_error: None,
             last_auth_error: None,
+            manual_download_required: false,
         })
     }
 
@@ -94,6 +96,11 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
         }
         // This driver is intentionally not an ApplyBackend.
         s.actions.install = false;
+        if self.manual_download_required {
+            s.actions.download = false;
+            s.notes =
+                Some("The release changed. Check again before confirming the new download.".into());
+        }
         if s.state == UpdateState::Ready {
             s.notes =
                 Some("Verified download; installation remains a separate manual action.".into());
@@ -130,7 +137,13 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
         };
         self.last_source_error = self
             .session
-            .check(id, &mut releases, now, &self.version)
+            .check(
+                id,
+                &mut releases,
+                now,
+                &self.version,
+                self.config.package_kind,
+            )
             .err();
     }
     fn download(
@@ -139,18 +152,20 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
         control: &WorkControl<'_>,
         publish: &mut dyn FnMut(UpdateSnapshot),
     ) {
-        let expected = self.session.snapshot().target_version;
+        let expected = self.session.selection();
         if expected.is_none() || self.config.staging.is_none() {
             return;
         }
         // Fresh check rebinds the candidate if a refresh rotated the token.
         // Do not silently download a newer release than the submitted intent.
         self.check(client_id, control);
-        if self.last_auth_error.is_some()
-            || self.last_source_error.is_some()
-            || control.cancelled()
-            || self.session.snapshot().target_version != expected
+        if self.last_auth_error.is_some() || self.last_source_error.is_some() || control.cancelled()
         {
+            return;
+        }
+        if self.session.selection() != expected {
+            self.manual_download_required = true;
+            self.last_source_error = Some(SourceError::ReleaseChanged);
             return;
         }
         let Some(staging) = &mut self.config.staging else {
@@ -189,7 +204,12 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
             },
         );
         if let Err(crate::SessionDownloadError::Source(e)) = result {
+            if e == SourceError::ReleaseChanged {
+                self.manual_download_required = true;
+            }
             self.last_source_error = Some(e);
+        } else if result.is_ok() {
+            self.manual_download_required = false;
         }
     }
 }
@@ -259,12 +279,34 @@ impl<
                 let id = self.next_id();
                 self.last_auth_error = self.session.disconnect(id).err();
             }
-            Work::Foreground(UpdateCommand::Check) | Work::BackgroundCheck => {
-                self.check(provision.client_id(), control)
+            Work::Foreground(UpdateCommand::Check) => {
+                self.check(provision.client_id(), control);
+                if self.last_auth_error.is_none()
+                    && self.last_source_error.is_none()
+                    && self.session.selection().is_some()
+                    && !control.cancelled()
+                {
+                    self.manual_download_required = false;
+                }
             }
-            Work::Foreground(UpdateCommand::Download) | Work::BackgroundDownload => {
+            Work::BackgroundCheck => {
+                let previous = self.session.selection();
+                self.check(provision.client_id(), control);
+                if !control.cancelled()
+                    && previous.is_some()
+                    && self.session.selection() != previous
+                {
+                    self.manual_download_required = true;
+                }
+            }
+            Work::Foreground(UpdateCommand::Download) if !self.manual_download_required => {
                 self.download(provision.client_id(), control, publish)
             }
+            Work::Foreground(UpdateCommand::Download) => {}
+            Work::BackgroundDownload if !self.manual_download_required => {
+                self.download(provision.client_id(), control, publish)
+            }
+            Work::BackgroundDownload => {}
             // Never install, even if a stale GUI instance requests it.
             Work::Foreground(UpdateCommand::Install) => {}
         }

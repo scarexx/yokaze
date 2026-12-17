@@ -1,3 +1,4 @@
+use crate::releases::ManifestIdentity;
 use crate::{
     AccessToken, ApplyBackend, ApplyResult, AuthError, AuthPoll, DeviceFlow, DeviceTransport, Gate,
     PackageKind, ReleaseCandidate, ReleaseClient, ReleaseTransport, SourceError, StagedPackage,
@@ -17,6 +18,7 @@ pub struct UpdateSession<V> {
     vault: V,
     releases: ReleaseClient,
     candidate: Option<ReleaseCandidate>,
+    selected_identity: Option<ManifestIdentity>,
     staged: Option<StagedPackage>,
     local_logout: bool,
 }
@@ -34,6 +36,7 @@ impl<V: TokenVault> UpdateSession<V> {
             vault,
             releases: ReleaseClient::default(),
             candidate: None,
+            selected_identity: None,
             staged: None,
             local_logout: false,
         }
@@ -63,8 +66,10 @@ impl<V: TokenVault> UpdateSession<V> {
     }
     fn clear_candidate(&mut self) {
         self.candidate = None;
+        self.selected_identity = None;
         self.staged = None;
         self.snapshot.target_version = None;
+        self.snapshot.notes = None;
         self.snapshot.total = None;
         self.snapshot.downloaded = 0;
     }
@@ -283,12 +288,17 @@ impl<V: TokenVault> UpdateSession<V> {
         Ok(())
     }
 
+    pub(crate) fn selection(&self) -> Option<ManifestIdentity> {
+        self.selected_identity
+    }
+
     pub fn check(
         &mut self,
         operation_id: u64,
         transport: &mut impl ReleaseTransport,
         now_unix: u64,
         current: &Version,
+        kind: PackageKind,
     ) -> Result<(), SourceError> {
         if !self.begin_operation(operation_id) {
             return Err(SourceError::Invalid);
@@ -310,13 +320,30 @@ impl<V: TokenVault> UpdateSession<V> {
             }
         }
         let result = match &self.token {
-            Some(token) => self.releases.find(
-                transport,
-                token,
-                now_unix,
-                current,
-                self.snapshot.settings.channel,
-            ),
+            Some(token) => self
+                .releases
+                .find(
+                    transport,
+                    token,
+                    now_unix,
+                    current,
+                    self.snapshot.settings.channel,
+                )
+                .and_then(|candidate| match candidate {
+                    Some(candidate) => {
+                        let valid = self.releases.prepare(
+                            transport,
+                            &candidate,
+                            token,
+                            now_unix,
+                            current,
+                            self.snapshot.settings.channel,
+                            kind,
+                        )?;
+                        Ok(Some((candidate, valid.identity())))
+                    }
+                    None => Ok(None),
+                }),
             None => Err(SourceError::AuthRequired),
         };
         match result {
@@ -324,13 +351,16 @@ impl<V: TokenVault> UpdateSession<V> {
                 self.snapshot.last_checked_unix = Some(now_unix);
                 self.snapshot.target_version = candidate
                     .as_ref()
-                    .map(|r| r.tag().trim_start_matches('v').to_owned());
+                    .map(|(r, _)| r.tag().trim_start_matches('v').to_owned());
                 self.snapshot.state = if candidate.is_some() {
                     UpdateState::Available
                 } else {
                     UpdateState::UpToDate
                 };
-                self.candidate = candidate;
+                if let Some((candidate, identity)) = candidate {
+                    self.candidate = Some(candidate);
+                    self.selected_identity = Some(identity);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -370,6 +400,9 @@ impl<V: TokenVault> UpdateSession<V> {
                 self.snapshot.settings.channel,
                 kind,
             )?;
+            if self.selected_identity != Some(package.identity()) {
+                return Err(SourceError::ReleaseChanged);
+            }
             self.releases
                 .stream_package(transport, package, token, now_unix)
         })();
@@ -435,6 +468,12 @@ impl<V: TokenVault> UpdateSession<V> {
 
     fn source_error(&mut self, error: SourceError) {
         self.snapshot.state = match error {
+            SourceError::ReleaseChanged => {
+                self.clear_candidate();
+                self.snapshot.notes =
+                    Some("The release changed; check the new package before downloading.".into());
+                UpdateState::NeverChecked
+            }
             SourceError::AuthRequired | SourceError::Forbidden => {
                 self.clear_candidate();
                 self.releases.clear();

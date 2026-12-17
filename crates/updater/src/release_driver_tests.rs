@@ -103,7 +103,7 @@ impl ReleaseTransport for FixtureReleases {
     }
 }
 #[test]
-fn fixture_driver_checks_but_never_exposes_native_install() {
+fn fixture_driver_refuses_a_release_without_a_confirmed_manifest() {
     let (sent, events) = mpsc::channel();
     let creds = Credentials {
         sent: sent.clone(),
@@ -140,7 +140,7 @@ fn fixture_driver_checks_but_never_exposes_native_install() {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let view = port.snapshot();
-        if view.state == UpdateState::Available {
+        if view.state == UpdateState::SignatureError {
             assert_eq!(view.username.as_deref(), Some("fixture-user"));
             assert!(!view.actions.install && !view.actions.download);
             break;
@@ -155,4 +155,20 @@ fn fixture_driver_checks_but_never_exposes_native_install() {
     assert_eq!(intent.operation_id, 10);
     port.stop().unwrap().join().unwrap();
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn same_version_is_not_enough_to_preserve_download_intent() {
+    use crate::releases::ManifestIdentity;
+    // Exact bytes are hashed after signature validation in the real client.
+    // These are synthetic inputs to the identity comparison, not signed assets.
+    let bytes = br#"{"version":"0.2.0-rc.3","sha256":"old"}"#;
+    let prior = ManifestIdentity::new(1, 11, bytes);
+    assert_eq!(prior, ManifestIdentity::new(1, 11, bytes));
+    assert_ne!(prior, ManifestIdentity::new(2, 11, bytes));
+    assert_ne!(prior, ManifestIdentity::new(1, 12, bytes));
+    assert_ne!(
+        prior,
+        ManifestIdentity::new(1, 11, br#"{"version":"0.2.0-rc.3","sha256":"new"}"#)
+    );
 }

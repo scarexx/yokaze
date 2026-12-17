@@ -115,3 +115,29 @@ The concrete driver cannot install anything regardless of the incoming command
 or saved preference. It publishes only verified staged state and explicitly
 removes the Install capability. Privileged application code and trusted staging
 of actual user release packages still require separate isolated acceptance.
+
+
+## Release identity and credential writer exclusivity
+
+Check resolves a verified identity before advertising a release: exact
+release ID, selected asset ID, and SHA-256 of the precise signed manifest
+bytes. That identity is not a displayed version string; tag reuse, even with
+the same version and signer, does not transfer a prior download decision.
+The driver checks again before download and the session compares the identity
+again before asking for package bytes. An observed change disables automated
+download and requires a new explicit Check before the new package is offered.
+
+On Windows the credential vault holds a non-inheritable global named kernel
+handle for the whole worker lifetime. It uses object *existence*, not thread
+ownership: only a newly created object is admitted. The deterministic name
+is derived from the canonical credential target, never a secret. An existing
+object, ACL denial, collision, or any uncertain result blocks the worker
+before WinCred access or requests. A pre-created name can deny updates; the
+updater does not open it as a valid lease or fall back to another name. This
+conservatively serializes the same App target across Windows sessions (even
+different accounts for that App); it does not try to defend a user's WinCred
+against another application already running under that same user's authority.
+Production provisioning remains disabled; two-process native ACL/lease
+checks are still required before enabling it. Follow the
+[Win32 named mutex contract](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexw)
+and [global kernel namespace contract](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces).

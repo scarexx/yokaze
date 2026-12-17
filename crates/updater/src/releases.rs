@@ -26,6 +26,7 @@ pub enum SourceError {
     Invalid,
     TooManyPages,
     WrongRelease,
+    ReleaseChanged,
     BadRedirect,
     Interrupted,
     Untrusted,
@@ -139,6 +140,36 @@ pub struct AuthorizedPackage {
     verified: VerifiedManifest,
     asset_id: u64,
     binding: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManifestIdentity {
+    release_id: u64,
+    asset_id: u64,
+    signed_digest: [u8; 32],
+}
+
+impl ManifestIdentity {
+    pub(crate) fn new(release_id: u64, asset_id: u64, exact_signed_bytes: &[u8]) -> Self {
+        Self {
+            release_id,
+            asset_id,
+            signed_digest: ring::digest::digest(&ring::digest::SHA256, exact_signed_bytes)
+                .as_ref()
+                .try_into()
+                .expect("SHA256 has a 32-byte output"),
+        }
+    }
+}
+
+impl AuthorizedPackage {
+    pub(crate) fn identity(&self) -> ManifestIdentity {
+        ManifestIdentity::new(
+            self.verified.release_id(),
+            self.asset_id,
+            self.verified.signed_bytes().0,
+        )
+    }
 }
 
 fn bind(bearer: &str) -> [u8; 32] {

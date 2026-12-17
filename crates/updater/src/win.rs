@@ -1,18 +1,23 @@
 use super::{
     AccessToken, AuthError, MAX_CREDENTIAL_BYTES, TokenVault, decode_credential, encode_credential,
 };
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr;
-use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError, SetLastError};
 use windows_sys::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
 };
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use zeroize::Zeroize;
 
 /// User-scoped generic Windows credential; LOCAL_MACHINE persistence is
 /// machine-local for this user's logon, not a machine-wide credential.
 pub struct WindowsTokenVault {
     target: Vec<u16>,
+    // This is an existence lease, not thread ownership of a mutex. Handle
+    // stays alive while this actor reads/rotates/writes the same credential.
+    _credential_lease: OwnedHandle,
 }
 
 impl WindowsTokenVault {
@@ -25,11 +30,67 @@ impl WindowsTokenVault {
         {
             return Err(AuthError::NotConfigured);
         }
-        let target = format!("Yokaze/scarexx/yokaze/GitHub/{client_id}")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        Ok(Self { target })
+        let name = format!("Yokaze/scarexx/yokaze/GitHub/{client_id}");
+        let lease = credential_lease(&name)?;
+        let target = name.encode_utf16().chain([0]).collect();
+        Ok(Self {
+            target,
+            _credential_lease: lease,
+        })
+    }
+}
+
+fn lease_name(target: &str) -> Vec<u16> {
+    // Use the canonical spelling and serialize case variants conservatively.
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        target.to_ascii_lowercase().as_bytes(),
+    );
+    let suffix: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    format!("Global\\Yokaze-credential-v1-{suffix}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+fn lease_is_new(last_error: u32) -> bool {
+    last_error == 0
+}
+
+fn credential_lease(target: &str) -> Result<OwnedHandle, AuthError> {
+    let name = lease_name(target);
+    // SAFETY: name is NUL-terminated, bounded Unicode; default DACL, no
+    // inheritance, and no thread acquires the mutex. Check last error
+    // immediately to reject an existing object or an ambiguous result.
+    let (handle, last_error) = unsafe {
+        SetLastError(0);
+        let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
+        (handle, GetLastError())
+    };
+    if handle.is_null() {
+        return Err(AuthError::Credentials);
+    }
+    // SAFETY: Win32 handed us a handle. OwnedHandle always closes it.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if !lease_is_new(last_error) {
+        return Err(AuthError::Credentials);
+    }
+    Ok(owned)
+}
+
+#[cfg(test)]
+mod lease_fixtures {
+    use super::*;
+    #[test]
+    fn only_a_fresh_kernel_object_is_a_lease() {
+        assert!(lease_is_new(0));
+        assert!(!lease_is_new(
+            windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
+        ));
+        assert!(!lease_is_new(
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+        ));
+        assert_eq!(lease_name("Yokaze/Fixture"), lease_name("yokaze/fixture"));
+        assert_ne!(lease_name("fixture-a"), lease_name("fixture-b"));
     }
 }
 
