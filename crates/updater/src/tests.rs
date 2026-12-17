@@ -5,7 +5,7 @@ use semver::Version;
 use serde_json::{Value, json};
 
 const MSI: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1fixture";
-const ZIP: &[u8] = b"PK\x03\x04fixture";
+pub(crate) const ZIP: &[u8] = b"PK\x03\x04fixture";
 fn version(n: u32) -> Version {
     Version::parse(&format!("0.2.0-rc.{n}")).unwrap()
 }
@@ -53,7 +53,7 @@ fn validated(value: Value, n: u32, kind: PackageKind) -> Result<VerifiedManifest
         &[("old-v0", pin(0)), ("test-v1", pin(1))],
     )
 }
-fn zip() -> VerifiedManifest {
+pub(crate) fn zip() -> VerifiedManifest {
     validated(data(2), 2, PackageKind::Portable).unwrap()
 }
 fn checked() -> VerifiedStream {

@@ -1,0 +1,68 @@
+# Updater worker v2
+
+The application factory `release_update_port()` always returns
+`OfflineUpdatePort`. The default build cannot make requests or apply a
+download. The optional `github-https` feature compiles an adapter; building
+that feature does not activate the port.
+
+## Wiring after owner provisioning
+
+1. Register a **GitHub App**, enable Device Flow, and install it only on the
+   private `scarexx/yokaze` repository with Contents read permission. Agree on
+   the public App client ID separately. No app PEM, personal token, OAuth
+   client secret, release signing secret, or shared credentials belong in the
+   client. Tests use synthetic IDs and payloads.
+2. Run `GitHubDevice<GitHubHttps>` and the `UpdateSession` actor on a dedicated
+   blocking worker. Issue a new operation ID for each command; schedule the
+   first poll according to the response interval, honor slow_down, expiration
+   and cancellation; suppress late results after cancel/disconnect. The HTTPS
+   adapter does not open a browser. The UI can display only the verified
+   GitHub URL and user code. The optional transport pins API and auth origins,
+   allows only one CDN redirect, then removes all credentials and cookies.
+3. `WindowsTokenVault` is user-scoped Credential Manager persistence, not
+   config or service IPC. Current credentials expire; reauthorize instead of
+   treating an expired token as connected. Automatic device-token refresh,
+   real account identity lookup, persistence of scheduler state and local
+   profile migration are not wired. Clear local state on disconnect; server
+   grant revocation is a separate owner action on GitHub.
+4. Schedule checking and download separately from installation. Use
+   `next_poll` for retries and account-specific ETags. The transport caps
+   response sizes and duration. No auto/next-start install behavior is enabled
+   by the serialized preference defaults. Use an externally cancellable
+   progress callback to stop a live transfer at a read boundary.
+5. The signed manifest schema remains v1; see [README.md](README.md).
+   Provision trusted Ed25519 public pins in the shipped client from an
+   independently authenticated release process. The empty keyring is a hard
+   failure, never a fallback to raw package hashes. Signing/private keys and the
+   credential vault are outside this pipeline. A signed manifest ties two
+   package names, source release, version, sizes, digests and IPC compatibility.
+6. Only a **new native helper** may activate installation later. It must
+   obtain its own protected immutable copy, verify exact signer bytes and
+   the package again without trusting the GUI, check actual installed target,
+   architecture and package internals, and verify publisher / installed
+   helper identity before UAC. The MSI family UpgradeCode is
+   D24C65B3-B540-442C-8E1B-4AFAFC19FF8A, x64, per-machine; RC1/RC2 MSI feature
+   ordering is 0.2.1 / 0.2.2 while crate SemVer remains 0.2.0-rc.1 / rc.2.
+   MSI must remain MSI, portable must remain portable. Do not execute arbitrary
+   tools or manifest-supplied commands. Consider service/profiles separately from
+   MSI payload; the package does not register SCM services itself.
+7. Stage checks signed length/hash/container magic and does not unpack.
+   `ApplyBackend` is an in-process trust boundary, not a local service endpoint.
+   The future backend must acquire an OS-global install lock, hold a service
+   guard, and keep a durable, flushed journal and verified backup. Nothing runs
+   when a VPN is active, unknown or recovery-pending; there is no disconnect
+   override. Validate native package structure and bounded extraction
+   independently. Confirm GUI, service, and IPC before committing. A rejected
+   UAC, failure, or interruption is recoverable only after an isolated native
+   test; the current code tests a model, not privileged execution.
+
+## Official protocol references
+
+- [GitHub App user access tokens and Device Flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
+- [GitHub App token refresh mechanics](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)
+- [GitHub REST release assets; Contents read and 200/302](https://docs.github.com/en/rest/releases/assets?apiVersion=2026-03-10)
+
+No private GitHub endpoint, credential write, installer, package, service or
+real tunnel was invoked while preparing this code. Compile the feature with
+`cargo test -p vpn-updater --locked --offline --features github-https --no-run`.
+Run the named synthetic cases only when approval includes testing.

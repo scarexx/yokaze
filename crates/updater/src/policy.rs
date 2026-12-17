@@ -121,6 +121,7 @@ pub enum Checkpoint {
     ReplacementStarted,
     AwaitingHealth,
     Committed,
+    Restored,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
@@ -132,7 +133,9 @@ pub enum Recovery {
 
 pub fn recover(at: Checkpoint, backup_valid: bool) -> Recovery {
     match at {
-        Checkpoint::Staged | Checkpoint::BackupVerified => Recovery::KeepOriginal,
+        Checkpoint::Staged | Checkpoint::BackupVerified | Checkpoint::Restored => {
+            Recovery::KeepOriginal
+        }
         Checkpoint::Committed => Recovery::RetainNew,
         _ if backup_valid => Recovery::RestoreVerifiedBackup,
         _ => Recovery::RequireManualRecovery,

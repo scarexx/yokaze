@@ -72,7 +72,10 @@ impl Package {
 pub struct VerifiedManifest {
     pub(crate) target: Version,
     package: Package,
+    min_version: Version,
     release_id: u64,
+    raw: Vec<u8>,
+    signature: [u8; 64],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +181,10 @@ pub(crate) fn verify_pinned(
     Ok(VerifiedManifest {
         target,
         package,
+        min_version: min,
         release_id: m.release_id,
+        raw: raw.to_vec(),
+        signature: sig.try_into().map_err(|_| UpdateError::BadSignature)?,
     })
 }
 
@@ -188,6 +194,13 @@ pub struct VerifiedStream {
 }
 
 impl VerifiedManifest {
+    /// Exact signer bytes; a future privileged helper must verify them anew.
+    pub fn signed_bytes(&self) -> (&[u8], &[u8; 64]) {
+        (&self.raw, &self.signature)
+    }
+    pub(crate) fn permits_current(&self, current: &Version) -> bool {
+        self.min_version.cmp_precedence(current).is_le()
+    }
     pub fn file_name(&self) -> &str {
         &self.package.name
     }
@@ -216,9 +229,18 @@ impl VerifiedManifest {
     /// Format magic is a sanity check, never extraction/installation authority.
     pub fn verify_stream(
         self,
+        reader: impl Read,
+        observer: impl FnMut(u64, u64) -> bool,
+    ) -> Result<VerifiedStream, UpdateError> {
+        self.check_stream(reader, observer)?;
+        Ok(VerifiedStream { manifest: self })
+    }
+
+    pub(crate) fn check_stream(
+        &self,
         mut reader: impl Read,
         mut observer: impl FnMut(u64, u64) -> bool,
-    ) -> Result<VerifiedStream, UpdateError> {
+    ) -> Result<(), UpdateError> {
         let mut digest = digest::Context::new(&digest::SHA256);
         let mut seen: u64 = 0;
         let mut first = [0; 8];
@@ -263,6 +285,6 @@ impl VerifiedManifest {
         if !magic {
             return Err(UpdateError::BadFormat);
         }
-        Ok(VerifiedStream { manifest: self })
+        Ok(())
     }
 }

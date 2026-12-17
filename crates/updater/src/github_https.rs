@@ -1,0 +1,224 @@
+use crate::{
+    AssetReply, AuthError, CatalogReply, DEVICE_CODE_ENDPOINT, DEVICE_TOKEN_ENDPOINT, DeviceHttp,
+    GITHUB_RELEASE_API_VERSION, GITHUB_RELEASE_ORIGIN, ReleaseTransport, SourceError, release_path,
+    valid_asset_url,
+};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, RequestBuilder, Response},
+    header,
+};
+use std::io::Read;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
+use zeroize::Zeroizing;
+
+/// Opt-in compile-time adapter. Use on a dedicated blocking worker, never
+/// GPUI/Tokio's render/runtime thread. Constructing it performs no requests.
+/// There is no updater runtime configuration in the release build.
+pub struct GitHubHttps {
+    client: Client,
+}
+
+impl GitHubHttps {
+    pub fn new() -> Result<Self, SourceError> {
+        let client = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(180))
+            .user_agent("Yokaze-Updater")
+            .build()
+            .map_err(|_| SourceError::Invalid)?;
+        Ok(Self { client })
+    }
+}
+fn unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+fn sender(req: RequestBuilder) -> Result<Response, SourceError> {
+    req.send().map_err(|_| SourceError::Network)
+}
+fn api_auth(req: RequestBuilder, bearer: &str) -> Result<RequestBuilder, SourceError> {
+    let auth_text = Zeroizing::new(format!("Bearer {bearer}"));
+    let mut value =
+        header::HeaderValue::from_str(auth_text.as_str()).map_err(|_| SourceError::AuthRequired)?;
+    value.set_sensitive(true);
+    Ok(req
+        .header(header::AUTHORIZATION, value)
+        .header("X-GitHub-Api-Version", GITHUB_RELEASE_API_VERSION))
+}
+fn header_u64(r: &Response, h: &'static str) -> Option<u64> {
+    r.headers().get(h)?.to_str().ok()?.parse().ok()
+}
+fn status_error(r: &Response) -> SourceError {
+    match r.status() {
+        StatusCode::UNAUTHORIZED => SourceError::AuthRequired,
+        StatusCode::FORBIDDEN
+            if header_u64(r, "x-ratelimit-remaining") != Some(0)
+                && r.headers().get(header::RETRY_AFTER).is_none() =>
+        {
+            SourceError::Forbidden
+        }
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
+            let retry_after = header_u64(r, "retry-after")
+                .or_else(|| header_u64(r, "x-ratelimit-reset").map(|v| v.saturating_sub(unix_s())))
+                .unwrap_or(60);
+            SourceError::RateLimited(retry_after)
+        }
+        code if code.is_server_error() => SourceError::Network,
+        _ => SourceError::Invalid,
+    }
+}
+fn bounded(response: Response, limit: usize) -> Result<Vec<u8>, SourceError> {
+    if response.content_length().is_some_and(|v| v > limit as u64) {
+        return Err(SourceError::Invalid);
+    }
+    let mut out = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| SourceError::Interrupted)?;
+    if out.len() > limit {
+        return Err(SourceError::Invalid);
+    }
+    Ok(out)
+}
+
+impl DeviceHttp for GitHubHttps {
+    fn post_form(
+        &mut self,
+        uri: &'static str,
+        form: &[(&'static str, &str)],
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, AuthError> {
+        let valid_form = match (uri, form) {
+            (DEVICE_CODE_ENDPOINT, [("client_id", _)]) => true,
+            (
+                DEVICE_TOKEN_ENDPOINT,
+                [
+                    ("client_id", _),
+                    ("device_code", _),
+                    ("grant_type", crate::DEVICE_GRANT),
+                ],
+            ) => true,
+            _ => false,
+        };
+        if !valid_form || limit > 8192 {
+            return Err(AuthError::NotConfigured);
+        }
+        let req = self
+            .client
+            .post(uri)
+            .form(form)
+            .header(header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(12));
+        let r = sender(req).map_err(|_| AuthError::Network)?;
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(AuthError::Network);
+        }
+        if !matches!(r.status(), StatusCode::OK | StatusCode::BAD_REQUEST) {
+            return Err(AuthError::Network);
+        }
+        bounded(r, limit)
+            .map(Zeroizing::new)
+            .map_err(|_| AuthError::InvalidResponse)
+    }
+    fn unix_now(&self) -> u64 {
+        unix_s()
+    }
+}
+
+impl ReleaseTransport for GitHubHttps {
+    fn list(
+        &mut self,
+        page: u32,
+        etag: Option<&str>,
+        bearer: &str,
+        cap: usize,
+    ) -> Result<CatalogReply, SourceError> {
+        let path = release_path(page).ok_or(SourceError::Invalid)?;
+        let mut req = api_auth(
+            self.client.get(format!("{GITHUB_RELEASE_ORIGIN}{path}")),
+            bearer,
+        )?
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(15));
+        if let Some(etag) = etag {
+            req = req.header(header::IF_NONE_MATCH, etag);
+        }
+        let r = sender(req)?;
+        match r.status() {
+            StatusCode::NOT_MODIFIED => Ok(CatalogReply::NotModified),
+            StatusCode::OK => {
+                let etag = r
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                // Only detect whether a next page exists. Never follow the
+                // URL in Link; issue the next numeric page at the pinned API.
+                let more = r
+                    .headers()
+                    .get_all(header::LINK)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|l| {
+                        l.split(',').any(|entry| {
+                            entry.rsplit_once('>').is_some_and(|(_, params)| {
+                                params.split(';').any(|p| p.trim() == "rel=\"next\"")
+                            })
+                        })
+                    });
+                Ok(CatalogReply::Json {
+                    body: bounded(r, cap.min(4 * 1024 * 1024))?,
+                    etag,
+                    more,
+                })
+            }
+            _ => Err(status_error(&r)),
+        }
+    }
+
+    fn get_asset(&mut self, id: u64, bearer: &str) -> Result<AssetReply, SourceError> {
+        if id == 0 {
+            return Err(SourceError::Invalid);
+        }
+        let request = self.client.get(format!(
+            "{GITHUB_RELEASE_ORIGIN}/repos/scarexx/yokaze/releases/assets/{id}"
+        ));
+        let r =
+            sender(api_auth(request, bearer)?.header(header::ACCEPT, "application/octet-stream"))?;
+        match r.status() {
+            StatusCode::OK => Ok(AssetReply::Body(Box::new(r))),
+            StatusCode::FOUND => {
+                let val = r
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(SourceError::BadRedirect)?;
+                Ok(AssetReply::Redirect(val.to_owned()))
+            }
+            _ => Err(status_error(&r)),
+        }
+    }
+    fn get_anonymous(&mut self, url: &Url) -> Result<Box<dyn Read + Send>, SourceError> {
+        if !valid_asset_url(url) {
+            return Err(SourceError::BadRedirect);
+        }
+        let r = sender(
+            self.client
+                .get(url.clone())
+                .header(header::ACCEPT, "application/octet-stream"),
+        )?;
+        if r.status() == StatusCode::OK {
+            Ok(Box::new(r))
+        } else {
+            Err(status_error(&r))
+        }
+    }
+}

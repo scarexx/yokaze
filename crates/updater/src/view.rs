@@ -31,7 +31,9 @@ impl Default for UpdateSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdateState {
     NeverChecked,
+    Authorizing,
     Checking,
+    Installing,
     UpToDate,
     Available,
     Downloading,
@@ -71,6 +73,7 @@ pub struct UpdateSnapshot {
     pub downloaded: u64,
     pub total: Option<u64>,
     pub notes: Option<String>,
+    pub device_authorization: Option<DeviceAuthorization>,
     pub actions: UpdateActions,
 }
 
@@ -89,6 +92,36 @@ pub enum UpdateCommand {
 pub struct UpdateRequest {
     pub operation_id: u64,
     pub command: UpdateCommand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAuthorization {
+    pub verification_uri: &'static str,
+    pub user_code: String,
+    pub expires_in_s: u64,
+}
+
+pub trait UpdatePort: Send {
+    fn snapshot(&self) -> UpdateSnapshot;
+    fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot;
+}
+
+/// Shipping factory: no live transport can be produced while the owner has
+/// not separately provisioned a trusted signer, app and verified helper.
+pub fn release_update_port() -> Box<dyn UpdatePort> {
+    Box::<OfflineUpdatePort>::default()
+}
+
+#[derive(Default)]
+pub struct OfflineUpdatePort(UpdateSnapshot);
+impl UpdatePort for OfflineUpdatePort {
+    fn snapshot(&self) -> UpdateSnapshot {
+        self.0.clone()
+    }
+    fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot {
+        self.0.operation_id = self.0.operation_id.max(request.operation_id);
+        self.snapshot()
+    }
 }
 
 impl UpdateSnapshot {

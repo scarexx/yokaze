@@ -5,8 +5,18 @@ rust-version = "1.100"
 version.workspace = true
 publish = false
 
+[features]
+github-https = ["dep:reqwest"]
+
 [dependencies]
+reqwest = { version = "=0.12.28", optional = true, default-features = false, features = ["blocking", "rustls-tls"] }
 ring = "=0.17.14"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 semver = "=1.0.28"
+zeroize = "=1.9.2"
+url = "=2.5.9"
+tempfile = "=3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

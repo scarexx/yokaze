@@ -1,14 +1,32 @@
-//! Offline update policy. No credentials, storage, network, process or elevation APIs.
-//! A verified byte stream is not permission to install or extract a package.
-#![forbid(unsafe_code)]
+//! Update policy and bounded contracts. No live GitHub transport or external
+//! installer is enabled from this crate alone.
+#![deny(unsafe_code)]
 
+mod auth;
+mod device_http;
+#[cfg(feature = "github-https")]
+mod github_https;
+mod helper;
 mod manifest;
 mod policy;
+mod releases;
+mod session;
+mod stage;
 mod view;
 
+pub use auth::*;
+pub use device_http::*;
+#[cfg(feature = "github-https")]
+pub use github_https::*;
+pub use helper::*;
 pub use manifest::*;
 pub use policy::*;
+pub use releases::*;
+pub use session::*;
+pub use stage::*;
 pub use view::*;
 
+#[cfg(test)]
+mod cycle_tests;
 #[cfg(test)]
 mod tests;
