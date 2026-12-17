@@ -792,6 +792,7 @@ impl Controller {
             | Control::Groups { .. }
             | Control::SelectGroup { .. }
             | Control::Preferences { .. }
+            | Control::SetAwgExperiments { .. }
             | Control::RefreshSubscription
             | Control::ApplySubscription
             | Control::Diagnostics

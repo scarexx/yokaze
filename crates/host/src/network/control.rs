@@ -20,7 +20,69 @@ pub(super) struct Settings {
     pub app_rules: Vec<vpn_ipc::AppRule>,
 }
 
+// RC1 parses the primary preferences with deny_unknown_fields. Keep them
+// byte-compatible for rollback, never fail service startup on a broken opt-in.
+fn awg_path(settings: &Path) -> PathBuf {
+    let mut name = settings.as_os_str().to_owned();
+    name.push(".awg-experiments-v1.json");
+    PathBuf::from(name)
+}
+
+pub(super) fn read_awg_settings(settings: Option<&Path>) -> Option<vpn_ipc::AwgExperiments> {
+    let path = awg_path(settings?);
+    match path.try_exists() {
+        Ok(false) => Some(Default::default()),
+        Ok(true) => read_json(&path, 1024).ok(),
+        Err(_) => None,
+    }
+}
+
 impl NetworkLifecycle {
+    pub(super) fn save_awg_settings(
+        &mut self,
+        session: u64,
+        expected: vpn_ipc::AwgExperiments,
+        desired: vpn_ipc::AwgExperiments,
+    ) -> Result<(), &'static str> {
+        if self.rollback_pending || self.startup_recovery_error.is_some() {
+            return Err("recovery pending");
+        }
+        let path = self
+            .config
+            .settings
+            .as_deref()
+            .ok_or("preferences unavailable")?;
+        if session != self.session || self.awg_desired != Some(expected) {
+            return Err("stale AWG preferences");
+        }
+        if desired != expected {
+            let bytes = serde_json::to_vec(&desired).map_err(|_| "invalid AWG preferences")?;
+            crate::providers::write_atomic(&awg_path(path), &bytes)
+                .map_err(|_| "could not persist AWG preferences")?;
+            self.awg_desired = Some(desired);
+        }
+        Ok(())
+    }
+
+    fn awg_status(&self) -> Option<vpn_ipc::AwgExperimentStatus> {
+        if self.rollback_pending || self.startup_recovery_error.is_some() {
+            return None;
+        }
+        let desired = self.awg_desired?;
+        let live = self.live.as_ref().filter(|_| self.connected());
+        let applied = live.and_then(|policy| {
+            let name = policy.primary_node(true)?;
+            Some(policy.awg_outbounds().get(&name)?.experiments())
+        });
+        Some(vpn_ipc::AwgExperimentStatus {
+            desired,
+            applied,
+            applicable: applied.is_some(),
+            pending_reconnect: live.is_some_and(|p| !p.awg_outbounds().is_empty())
+                && desired != self.awg_applied,
+        })
+    }
+
     pub(super) fn record(&mut self, operation: Operation, success: bool) {
         self.record_with_reason(operation, success, None);
     }
@@ -299,6 +361,7 @@ impl NetworkLifecycle {
         members.truncate(16);
         connections.truncate(16);
         Box::new(Details {
+            awg_experiments: self.awg_status(),
             events: self.events.iter().cloned().collect(),
             session: self.session,
             connected_seconds: self.connected_since.map(|start| start.elapsed().as_secs()),

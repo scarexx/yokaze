@@ -1532,6 +1532,7 @@ pub(crate) fn load_offline_policy(
         false,
         None,
         source.udp_disabled_nodes(),
+        Default::default(),
     )?);
     live.publish(source.rules(&paths)?, 1);
     Ok(TunPolicy::new(live)
@@ -1546,6 +1547,7 @@ pub(crate) async fn prepare(
     selected_profile: &str,
     core: &mut CoreConfig,
     protection: Option<Arc<dyn SocketProtector>>,
+    experiments: vpn_ipc::AwgExperiments,
 ) -> io::Result<(Arc<LivePolicy>, Option<ProviderManager>)> {
     let profile = if selected_profile == "default" {
         &options.profile
@@ -1555,7 +1557,14 @@ pub(crate) async fn prepare(
             .get(selected_profile)
             .ok_or_else(|| io::Error::other("unknown Remnawave profile"))?
     };
-    prepare_source(options, RoutingSource::open(profile)?, core, protection).await
+    prepare_source(
+        options,
+        RoutingSource::open(profile)?,
+        core,
+        protection,
+        experiments,
+    )
+    .await
 }
 
 pub(super) async fn prepare_source(
@@ -1563,6 +1572,7 @@ pub(super) async fn prepare_source(
     mut source: RoutingSource,
     core: &mut CoreConfig,
     protection: Option<Arc<dyn SocketProtector>>,
+    experiments: vpn_ipc::AwgExperiments,
 ) -> io::Result<(Arc<LivePolicy>, Option<ProviderManager>)> {
     let mut excluded_builder = xray_config::DomainMatcherSet::builder();
     for entry in source.sniffer_skip_domains() {
@@ -1686,6 +1696,7 @@ pub(super) async fn prepare_source(
         false,
         protection,
         source.udp_disabled_nodes(),
+        experiments,
     )?;
     if options.import_dns {
         live.filter = source.import_dns()?;

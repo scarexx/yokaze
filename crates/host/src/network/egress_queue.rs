@@ -1,4 +1,4 @@
-//! Isolated UDP egress queue candidate for NET-01; not wired to a transport.
+//! Bounded packet ordering for the inline AWG actor’s already-ready batch.
 //! A source with a trusted, stable flow ID must own admission and cancellation.
 //! No packet parsing, timer, pacing, transport I/O or network policy belongs here.
 
@@ -72,6 +72,12 @@ impl<T: AsRef<[u8]>> EgressQueue<T> {
             clock: 0,
             state: State::Open,
         })
+    }
+
+    /// A fragment or unknown transport cannot be safely assigned a flow.
+    /// Preserve the order of the entire ready batch, including prior offers.
+    pub(super) fn preserve_order(&mut self) {
+        self.policy = Policy::Fifo;
     }
 
     pub fn occupancy(&self) -> Occupancy {

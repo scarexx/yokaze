@@ -110,7 +110,8 @@ async fn validate_and_publish(
     let preview = vpn_subscription::preview(bytes)?;
     let candidate = RoutingSource::from_bytes(bytes)?;
     candidate.require_supported_transports()?;
-    let (live, _) = tun_policy::prepare_source(options, candidate, &mut core, None).await?;
+    let (live, _) =
+        tun_policy::prepare_source(options, candidate, &mut core, None, Default::default()).await?;
     let mut built = Core::new(core)
         .map_err(|_| io::Error::other("could not initialize the candidate Rust profile"))?;
     for (name, awg) in live.awg_outbounds() {

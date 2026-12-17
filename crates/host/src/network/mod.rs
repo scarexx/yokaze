@@ -347,6 +347,8 @@ pub struct NetworkLifecycle {
     selected: Option<String>,
     selected_profile: String,
     session: u64,
+    awg_desired: Option<vpn_ipc::AwgExperiments>,
+    awg_applied: vpn_ipc::AwgExperiments,
     connected_since: Option<std::time::Instant>,
     gaming: Arc<std::sync::atomic::AtomicBool>,
     route_mode: Arc<std::sync::atomic::AtomicU8>,
@@ -577,6 +579,8 @@ impl NetworkLifecycle {
             domain_rules: Arc::new(std::sync::RwLock::new(initial_domain_rules)),
             app_rules: Arc::new(std::sync::RwLock::new(initial_app_rules)),
             session: 0,
+            awg_desired: control::read_awg_settings(config.settings.as_deref()),
+            awg_applied: Default::default(),
             connected_since: None,
             config,
             original_backend,
@@ -1041,6 +1045,7 @@ impl NetworkLifecycle {
                     &self.selected_profile,
                     &mut profile,
                     protection.clone(),
+                    self.awg_desired.unwrap_or_default(),
                 )
                 .await?;
                 (Some(live), providers)
@@ -1192,6 +1197,7 @@ impl NetworkLifecycle {
             });
         }
         self.live = live;
+        self.awg_applied = self.awg_desired.unwrap_or_default();
         self.tun_policy = active_policy;
         self.selected = candidate.map(str::to_owned);
         self.session = rand::random();
@@ -1237,6 +1243,7 @@ impl NetworkLifecycle {
             &self.selected_profile,
             &mut profile,
             protection.clone(),
+            self.awg_applied, // subscription refresh is not a user-requested reconnect
         )
         .await?;
 
@@ -1673,7 +1680,7 @@ impl NetworkLifecycle {
                                 Control::Select { .. } | Control::SelectGroup { .. } => {
                                     Some(Operation::Switch)
                                 }
-                                Control::Preferences { .. } => Some(Operation::Preferences),
+                                Control::Preferences { .. } | Control::SetAwgExperiments { .. } => Some(Operation::Preferences),
                                 Control::UseProfile { .. } => Some(Operation::UseProfile),
                                 Control::CloseConnection { .. } => {
                                     Some(Operation::CloseConnection)
@@ -1966,6 +1973,11 @@ impl NetworkLifecycle {
                 Ok(())
             }
             Control::CloseConnection { session, id } => self.close_flow(session, id),
+            Control::SetAwgExperiments {
+                session,
+                expected,
+                desired,
+            } => self.save_awg_settings(session, expected, desired),
             Control::Preferences {
                 gaming,
                 auto_connect,
@@ -2581,6 +2593,89 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn awg_runtime_is_atomic_session_guarded_and_never_implicitly_connects() {
+        use vpn_ipc::AwgExperiments;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let original = br#"{"gaming":false,"auto_connect":false}"#;
+        std::fs::write(&settings, original).unwrap();
+        let open = || {
+            let config = serde_json::from_value(serde_json::json!({
+                "backend":{
+                    "mode":"wintun",
+                    "dll":dir.path().join("not-executed.dll"),
+                    "uplink_index":1,
+                    "routes":{"journal":dir.path().join("lease.json"),"addresses":["192.0.2.1/32"]},
+                },
+                "awg_profile":dir.path().join("never-opened.conf"),
+                "settings":settings,
+            }))
+            .unwrap();
+            NetworkLifecycle::new(config).unwrap()
+        };
+        let mut host = open();
+        let off = AwgExperiments::default();
+        assert_eq!(host.awg_desired, Some(off));
+        let mut expected = off;
+        for (tx, fair) in [(true, false), (true, true), (false, true), (false, false)] {
+            let desired = AwgExperiments { tx, fair };
+            let session = host.session;
+            assert!(
+                host.save_awg_settings(session.wrapping_add(1), expected, desired)
+                    .is_err()
+            );
+            let command = Control::SetAwgExperiments {
+                session,
+                expected,
+                desired,
+            };
+            let status = host
+                .apply_control(command, &mut |network| {
+                    assert_eq!(network, NetworkState::Disconnected);
+                })
+                .await
+                .unwrap();
+            let details = status.details.unwrap();
+            let reported = details.awg_experiments.unwrap();
+            assert_eq!(reported.desired, desired);
+            assert_eq!(reported.applied, None);
+            assert!(!reported.applicable && !reported.pending_reconnect);
+            assert_eq!(details.session, session);
+            assert!(!host.connected());
+            assert!(host.save_awg_settings(session, expected, expected).is_err());
+            assert_eq!(std::fs::read(&settings).unwrap(), original);
+            assert_eq!(open().awg_desired, Some(desired));
+            expected = desired;
+        }
+        let sidecar = dir.path().join("settings.json.awg-experiments-v1.json");
+        std::fs::write(&sidecar, b"corrupt").unwrap();
+        let mut invalid = open();
+        assert_eq!(invalid.awg_desired, None);
+        assert!(
+            invalid
+                .save_awg_settings(invalid.session, off, off)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"corrupt");
+        let mut no_storage = open();
+        no_storage.awg_desired = Some(off);
+        no_storage.config.settings = Some(dir.path().join("missing").join("settings.json"));
+        assert!(
+            no_storage
+                .save_awg_settings(
+                    no_storage.session,
+                    off,
+                    AwgExperiments {
+                        tx: true,
+                        fair: true
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(no_storage.awg_desired, Some(off));
+    }
+
+    #[tokio::test]
     async fn startup_stop_is_honored_before_recovery_or_auto_connect() {
         let dir = tempfile::tempdir().unwrap();
         let lease = dir.path().join("lease.json");
@@ -2700,6 +2795,11 @@ mod tests {
             for command in [
                 Control::Connect { outbound: None },
                 Control::Disconnect,
+                Control::SetAwgExperiments {
+                    session: 0,
+                    expected: Default::default(),
+                    desired: Default::default(),
+                },
                 Control::RefreshSubscription,
                 Control::SetMode {
                     mode: vpn_ipc::BackendMode::SystemProxy,
@@ -2746,9 +2846,10 @@ rules: ['MATCH,REJECT']
             serde_json::from_value(serde_json::json!({"profile":profile,"import_dns":true}))
                 .unwrap();
         let mut profile=xray_config::parse_xray_json(r#"{"inbounds":[{"protocol":"tun"}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"udp","ip":["127.0.0.1/32"]}]}}]}"#).unwrap().config;
-        let (live, _) = tun_policy::prepare(&options, "default", &mut profile, None)
-            .await
-            .unwrap();
+        let (live, _) =
+            tun_policy::prepare(&options, "default", &mut profile, None, Default::default())
+                .await
+                .unwrap();
         assert_eq!(live.bootstrap.len(), 1);
         let mut core = Core::new(profile).unwrap();
         core.set_tun_router(Arc::new(tun_policy::TunPolicy::new(live)))
@@ -2957,9 +3058,10 @@ rules: ['DOMAIN,route.example,group', 'MATCH,REJECT']
         )
         .unwrap()
         .config;
-        let (live, _) = tun_policy::prepare(&options, "default", &mut config, None)
-            .await
-            .unwrap();
+        let (live, _) =
+            tun_policy::prepare(&options, "default", &mut config, None, Default::default())
+                .await
+                .unwrap();
         let mut core = Core::new(config).unwrap();
         core.set_tun_router(Arc::new(tun_policy::TunPolicy::new(live)))
             .unwrap();

@@ -1,11 +1,9 @@
 //! Single-peer raw IP mode. No local proxy or second network adapter.
-#[cfg(feature = "experimental-awg-fair")]
 #[path = "egress_queue.rs"]
 mod egress_queue;
 
 // Inline netstack allocates a unique local port per flow. Only order the
 // current ready batch. Never await new traffic to fill it.
-#[cfg(feature = "experimental-awg-fair")]
 fn egress_flow(pkt: &[u8]) -> egress_queue::FlowId {
     let (version, proto, offset) = match pkt.first().map(|b| b >> 4) {
         Some(4) if pkt.len() >= 28 && pkt[0] == 0x45 && pkt[6] & 0x3f == 0 && pkt[7] == 0 => {
@@ -245,6 +243,7 @@ pub(super) struct Peer {
     allowed: Vec<IpNet>,
     local: Vec<IpAddr>,
     pub traffic: Arc<Traffic>,
+    fair: bool,
 }
 
 struct Prelude {
@@ -474,6 +473,7 @@ impl Peer {
             allowed,
             local: c.addresses,
             traffic: Arc::default(),
+            fair: false,
         };
         // Authenticate before publishing a route or reporting connected.
         peer.drive(None, None, None).await?;
@@ -512,6 +512,7 @@ impl Peer {
             allowed,
             local: c.addresses,
             traffic: Arc::default(),
+            fair: false,
         };
         tokio::time::timeout(Duration::from_secs(8), peer.drive(None, None, None))
             .await
@@ -822,12 +823,17 @@ impl Peer {
                     }
                 }
                 Trigger::Outbound(first_packet) => {
-                    #[cfg(feature = "experimental-awg-fair")]
-                    let mut batch = {
+                    // Inline only. Use existing ready credits, never wait for
+                    // a full batch or run a second producer/consumer channel.
+                    let (mut packet, mut batch) = if self.fair {
                         use egress_queue::{EgressQueue, Policy};
                         let mut q = EgressQueue::new(9000, Policy::FairByBytes).unwrap();
                         let mut push = |pkt: Bytes| {
-                            q.offer(egress_flow(&pkt), pkt)
+                            let flow = egress_flow(&pkt);
+                            if flow == egress_queue::FlowId(0) {
+                                q.preserve_order();
+                            }
+                            q.offer(flow, pkt)
                                 .map_err(|_| io::Error::other("invalid AWG batch"))
                         };
                         push(first_packet)?;
@@ -838,12 +844,10 @@ impl Peer {
                             }
                         }
                         q.finish_input();
-                        q
+                        (q.take().expect("first packet admitted").1, Some(q))
+                    } else {
+                        (first_packet, None)
                     };
-                    #[cfg(feature = "experimental-awg-fair")]
-                    let mut packet = batch.take().unwrap().1;
-                    #[cfg(not(feature = "experimental-awg-fair"))]
-                    let mut packet = first_packet;
                     for i in 0..BATCH_LIMIT {
                         if Tunn::dst_address(&packet)
                             .is_some_and(|dst| self.allowed.iter().any(|n| n.contains(&dst)))
@@ -867,16 +871,14 @@ impl Peer {
                         if i + 1 == BATCH_LIMIT {
                             break;
                         }
-                        #[cfg(feature = "experimental-awg-fair")]
-                        {
-                            let Some((_, next)) = batch.take() else { break };
+                        if let Some(q) = &mut batch {
+                            let Some((_, next)) = q.take() else { break };
                             packet = next;
+                            continue;
                         }
-                        #[cfg(not(feature = "experimental-awg-fair"))]
                         let Some((rx, _)) = channels.as_mut() else {
                             break;
                         };
-                        #[cfg(not(feature = "experimental-awg-fair"))]
                         match rx.try_recv() {
                             Ok(next) => packet = next,
                             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1069,6 +1071,7 @@ impl Drop for AwgSession {
 }
 
 struct AwgOwner {
+    experiments: vpn_ipc::AwgExperiments,
     config: Standalone,
     allowed: Vec<IpNet>,
     remote_dns: Vec<IpAddr>,
@@ -1088,6 +1091,18 @@ impl AwgNetstackOutbound {
     pub fn new(
         config: Standalone,
         default_protector: Option<Arc<dyn SocketProtector>>,
+    ) -> io::Result<Self> {
+        Self::with_experiments(config, default_protector, Default::default())
+    }
+
+    pub(crate) fn experiments(&self) -> vpn_ipc::AwgExperiments {
+        self.0.experiments
+    }
+
+    pub(crate) fn with_experiments(
+        config: Standalone,
+        default_protector: Option<Arc<dyn SocketProtector>>,
+        experiments: vpn_ipc::AwgExperiments,
     ) -> io::Result<Self> {
         tunnel(&config)?;
         let allowed = config
@@ -1116,6 +1131,7 @@ impl AwgNetstackOutbound {
             Vec::new()
         };
         Ok(Self(Arc::new(AwgOwner {
+            experiments,
             config,
             allowed,
             remote_dns,
@@ -1193,13 +1209,14 @@ impl AwgNetstackOutbound {
         let protector = dialer
             .socket_protector_arc()
             .or_else(|| self.0.default_protector.clone());
-        let peer = Peer::connect_inline(
+        let mut peer = Peer::connect_inline(
             self.0.config.clone(),
             self.0.allowed.clone(),
             endpoint,
             protector,
         )
         .await?;
+        peer.fair = self.0.experiments.fair;
         let traffic = Arc::clone(&peer.traffic);
         let last_traffic = traffic.total();
         let mtu = self.0.config.mtu.clamp(1280, 9000);
@@ -1387,10 +1404,13 @@ impl ExternalOutbound for AwgNetstackOutbound {
                 .resolve_destinations(target, tunnel_dns.as_ref(), destination)
                 .await?;
             let addr = addresses[0];
-            #[cfg(feature = "experimental-awg-tx")]
-            let session = netstack.open_udp_direct_tx(addr).await?;
-            #[cfg(not(feature = "experimental-awg-tx"))]
-            let session = netstack.open_udp(addr).await?;
+            // The chosen path is immutable per session. Never retry a send on
+            // the other implementation: once submitted it could be duplicated.
+            let session = if self.0.experiments.tx {
+                netstack.open_udp_direct_tx(addr).await?
+            } else {
+                netstack.open_udp(addr).await?
+            };
             Ok(Box::new(AwgUdpSession(session)) as Box<dyn ExternalUdpSession>)
         })
         .await
@@ -1460,7 +1480,36 @@ mod tests {
             allowed: vec!["198.18.0.0/16".parse().unwrap()],
             local: c.addresses,
             traffic: Arc::default(),
+            fair: false,
         }
+    }
+
+    #[test]
+    fn awg_runtime_classifies_only_known_inner_packets_and_preserves_opaque_batch_order() {
+        use egress_queue::{EgressQueue, FlowId, Policy};
+        let mut a = [0u8; 28];
+        a[0] = 0x45;
+        a[9] = 17;
+        a[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        let mut b = a;
+        b[9] = 6;
+        let mut c = [0u8; 48];
+        c[0] = 0x60;
+        c[6] = 17;
+        c[40..42].copy_from_slice(&1234u16.to_be_bytes());
+        assert_ne!(egress_flow(&a), FlowId(0));
+        assert_ne!(egress_flow(&a), egress_flow(&b));
+        assert_ne!(egress_flow(&a), egress_flow(&c));
+        let mut q = EgressQueue::new(1400, Policy::FairByBytes).unwrap();
+        q.offer(egress_flow(&c), c.to_vec()).unwrap();
+        q.offer(egress_flow(&a), a.to_vec()).unwrap();
+        b[6] = 0x20;
+        assert_eq!(egress_flow(&b), FlowId(0));
+        q.preserve_order();
+        assert_eq!(q.take().unwrap().1, c);
+        assert_eq!(q.take().unwrap().1, a);
+        c[6] = 44;
+        assert_eq!(egress_flow(&c), FlowId(0));
     }
 
     #[test]
@@ -1576,6 +1625,14 @@ mod tests {
     // the second idle deadline. Exercise the same timer on Tokio's virtual clock.
     #[tokio::test(start_paused = true)]
     async fn inline_awg_netstack_outbound_relays_udp_over_loopback() {
+        for tx in [false, true] {
+            for fair in [false, true] {
+                assert_inline_loopback(vpn_ipc::AwgExperiments { tx, fair }).await;
+            }
+        }
+    }
+
+    async fn assert_inline_loopback(experiments: vpn_ipc::AwgExperiments) {
         let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server_sock.local_addr().unwrap();
 
@@ -1623,7 +1680,9 @@ mod tests {
             }
         });
 
-        let outbound = AwgNetstackOutbound::new(client_cfg, None).unwrap();
+        let outbound =
+            AwgNetstackOutbound::with_experiments(client_cfg, None, experiments).unwrap();
+        assert_eq!(outbound.experiments(), experiments);
         let dialer = TransportDialer::system().unwrap();
         let target = Target::new(
             TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 3))),

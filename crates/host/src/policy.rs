@@ -88,6 +88,7 @@ impl LivePolicy {
             true,
             None,
             source.udp_disabled_nodes(),
+            Default::default(),
         )
     }
 
@@ -97,6 +98,7 @@ impl LivePolicy {
         redirect: bool,
         protection: Option<Arc<dyn SocketProtector>>,
         udp_disabled: BTreeSet<String>,
+        experiments: vpn_ipc::AwgExperiments,
     ) -> io::Result<Self> {
         let selection_file = selections.map(Path::to_owned);
         let selections = selections
@@ -156,7 +158,11 @@ impl LivePolicy {
                     "AWG node requires an unsupported redirected carrier",
                 ));
             }
-            let outbound = Arc::new(AwgNetstackOutbound::new(standalone, protection.clone())?);
+            let outbound = Arc::new(AwgNetstackOutbound::with_experiments(
+                standalone,
+                protection.clone(),
+                experiments,
+            )?);
             let relay =
                 TcpRelay::from_external(outbound.clone(), "AmneziaWG").map_err(io::Error::other)?;
             awg_outbounds.insert(name.clone(), outbound);
