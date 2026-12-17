@@ -21,6 +21,8 @@ pub use auth::*;
 pub use device_http::*;
 #[cfg(feature = "github-https")]
 pub use github_https::*;
+pub mod install_journal;
+
 pub use helper::*;
 pub use manifest::*;
 pub use policy::*;
