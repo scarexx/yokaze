@@ -16,3 +16,11 @@
 - Mock/observer, проверка ZIP/MSI без запуска и тесты целостности не доказывают живые Device Flow, обновление службы, бесшовность и восстановление после сбоя питания.
 - Нажатие «Обновить сейчас» не разрешает незаметно отключать VPN. При активном, неизвестном или восстанавливающемся туннеле установка откладывается.
 - Без назначенных открытых ключей, одобренной конфигурации и доверенного Windows-помощника клиент остаётся закрытым для применения обновлений. Не обходить эти условия test mode, временным токеном или настройкой в профиле.
+
+## Local candidate provenance
+
+Base: e823028. C: 2195120 + 0388378 + 8f50daf (device-flow/release adapters, verified staging, cancelable queue, and apply/recovery contracts). D: 66b0ecb + 2eaf8d7 (capability-aware GUI and release factory). E: b21c3ca (offline prebuilt packaging and stand plan).
+
+This candidate still constructs an offline port. Setting only a client ID and keys does not wire a real updater. Before enabling it, a shipping UpdateDriver implementation must compose the device/release adapters, session state, and transport-specific cancellation. Refresh persistence must be connected and verified, and installation must use a separate trusted native backend. The portable and MSI apply paths need an actual protected staging/backup/journal, privileged identity and ACL checks, and read-only revalidation before the first write, signed-package binding, rollback, and a live service/IPC health check. Do not route update commands through the old service setup/elevation entry point.
+
+Compile-only scope: default Windows workspace, updater github-https compile path and test targets (cargo test --no-run). This list specifies commands to run, not their results. Local artifact receipts are outside Git. See [updater behavior](../crates/updater/WORKER.md) and [offline packaging and stand plan](../packaging/RC2-STAND.md).
