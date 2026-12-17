@@ -1484,6 +1484,84 @@ mod tests {
         }
     }
 
+    /// Independent RFC 1071 checksum over software-generated raw packets.
+    /// No driver, endpoint or host network state required.
+    #[tokio::test]
+    async fn awg_runtime_direct_tx_preserves_udp_boundaries_and_checksums() {
+        fn sum(bytes: &[u8]) -> u16 {
+            let mut s = bytes
+                .chunks(2)
+                .map(|p| u16::from_be_bytes([p[0], p.get(1).copied().unwrap_or(0)]) as u32)
+                .sum::<u32>();
+            while s > 65535 {
+                s = (s & 65535) + (s >> 16);
+            }
+            s as u16
+        }
+        let (stack, mut packets) = Netstack::start(
+            vec!["198.18.0.2".parse().unwrap(), "fd00::2".parse().unwrap()],
+            1280,
+        )
+        .unwrap();
+        for destination in ["198.18.0.3:5353", "[fd00::3]:5353"] {
+            let addr: SocketAddr = destination.parse().unwrap();
+            let session = stack.open_udp_direct_tx(addr).await.unwrap();
+            let header = if addr.is_ipv4() { 20 } else { 40 };
+            let max = 1280 - header - 8;
+            assert_eq!(session.max_payload(), max);
+            assert!(matches!(
+                session.send(&vec![1; max + 1]).await,
+                Err(xray_wireguard::Error::PacketTooLarge)
+            ));
+            let mut src_port = None;
+            for n in [0, 1, 7, 128, max - 1, max] {
+                let payload = vec![n as u8; n];
+                session.send(&payload).await.unwrap();
+                let frame = timeout(Duration::from_secs(2), packets.outgoing.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.len(), header + 8 + n);
+                let mut pseudo = if addr.is_ipv4() {
+                    assert_eq!(frame[0], 0x45);
+                    assert_eq!(frame[9], 17);
+                    assert_eq!(sum(&frame[..20]), 65535);
+                    assert_eq!(&frame[16..20], &[198, 18, 0, 3]);
+                    let mut p = frame[12..20].to_vec();
+                    p.extend([0, 17]);
+                    p.extend(((n + 8) as u16).to_be_bytes());
+                    p
+                } else {
+                    assert_eq!(frame[0] >> 4, 6);
+                    assert_eq!(frame[6], 17);
+                    assert_eq!(
+                        &frame[24..40],
+                        &"fd00::3".parse::<std::net::Ipv6Addr>().unwrap().octets()
+                    );
+                    let mut p = frame[8..40].to_vec();
+                    p.extend(((n + 8) as u32).to_be_bytes());
+                    p.extend([0, 0, 0, 17]);
+                    p
+                };
+                let udp = &frame[header..];
+                let port = u16::from_be_bytes([udp[0], udp[1]]);
+                assert_ne!(port, 0);
+                assert_eq!(*src_port.get_or_insert(port), port);
+                assert_eq!(&udp[2..4], &5353u16.to_be_bytes());
+                assert_eq!(&udp[4..6], &((n + 8) as u16).to_be_bytes());
+                assert_ne!(&udp[6..8], &[0, 0]);
+                assert_eq!(&udp[8..], payload.as_slice());
+                pseudo.extend_from_slice(udp);
+                assert_eq!(sum(&pseudo), 65535);
+            }
+            assert!(matches!(
+                packets.outgoing.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        stack.shutdown().await;
+    }
+
     #[test]
     fn awg_runtime_classifies_only_known_inner_packets_and_preserves_opaque_batch_order() {
         use egress_queue::{EgressQueue, FlowId, Policy};

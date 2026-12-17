@@ -2637,6 +2637,10 @@ mod tests {
                 .unwrap();
             let details = status.details.unwrap();
             let reported = details.awg_experiments.unwrap();
+            let mut legacy = serde_json::to_value(&details).unwrap();
+            legacy.as_object_mut().unwrap().remove("awg_experiments");
+            let decoded: vpn_ipc::Details = serde_json::from_value(legacy).unwrap();
+            assert!(decoded.awg_experiments.is_none());
             assert_eq!(reported.desired, desired);
             assert_eq!(reported.applied, None);
             assert!(!reported.applicable && !reported.pending_reconnect);
