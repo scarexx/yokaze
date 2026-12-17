@@ -188,8 +188,8 @@ impl Ui {
                 Change::Fair,
                 self.t("Балансировка трафика", "Traffic balancing"),
                 self.t(
-                    "Чередует потоки, чтобы одна загрузка не занимала всю очередь.",
-                    "Shares the queue between flows so a single download cannot monopolize it.",
+                    "Чередует уже принятые пакеты разных потоков AmneziaWG.",
+                    "Schedules already queued AmneziaWG packets across flows.",
                 ),
             ),
         ] {
