@@ -5593,6 +5593,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -7203,10 +7204,15 @@ dependencies = [
 name = "vpn-updater"
 version = "0.2.0-rc.2"
 dependencies = [
+ "reqwest",
  "ring",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
+ "url",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
