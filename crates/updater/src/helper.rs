@@ -42,9 +42,14 @@ pub trait ApplyBackend {
     fn checkpoint(&mut self, phase: Checkpoint) -> Result<(), HelperError>;
     /// A native future implementation must check independent trust, architecture,
     /// package internals and ACLs before giving bytes execution authority.
+    /// Acquire explicit privilege or confirmation without replacing anything.
+    /// Only this pre-mutation boundary may map UacRejected to NoMutation.
+    fn authorize_pre_mutation(&mut self) -> Result<(), HelperError> {
+        Err(HelperError::NotProvisioned)
+    }
+
     /// No arbitrary helper/image paths or CLI arguments are ever accepted here.
-    /// UacRejected is only valid when the backend can prove it made no change:
-    /// once writes might have begun use Interrupted, never UacRejected.
+    /// All failures after ReplacementStarted take the recovery path.
     fn replace(
         &mut self,
         manifest: &crate::VerifiedManifest,
@@ -94,6 +99,18 @@ impl StagedPackage {
         {
             return ApplyResult::FailedBeforeReplacement(e);
         }
+        match backend.authorize_pre_mutation() {
+            Ok(()) => {}
+            Err(HelperError::NotProvisioned) => return ApplyResult::VerifiedButUnavailable,
+            Err(HelperError::UacRejected) => {
+                return if backend.checkpoint(Checkpoint::NoMutation).is_ok() {
+                    ApplyResult::FailedBeforeReplacement(HelperError::UacRejected)
+                } else {
+                    ApplyResult::ManualRecovery
+                };
+            }
+            Err(error) => return ApplyResult::FailedBeforeReplacement(error),
+        }
         // Never perform an implicit disconnect. The native backend must also
         // hold its service-side guard across this last check and replacement.
         if backend.link_state() != LinkState::ConfirmedDisconnected {
@@ -104,13 +121,6 @@ impl StagedPackage {
         }
         let (manifest, reader) = self.install_evidence();
         let result = backend.replace(manifest, &target, kind, reader);
-        if matches!(result, Err(HelperError::UacRejected)) {
-            return if backend.checkpoint(Checkpoint::NoMutation).is_ok() {
-                ApplyResult::FailedBeforeReplacement(HelperError::UacRejected)
-            } else {
-                ApplyResult::ManualRecovery
-            };
-        }
         if let Ok(health) = result {
             if backend.checkpoint(Checkpoint::AwaitingHealth).is_ok()
                 && self.verified.health_decision(

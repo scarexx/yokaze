@@ -295,6 +295,13 @@ impl ApplyBackend for Installer {
     fn available_space(&mut self) -> Result<(u64, u64), HelperError> {
         Ok((1000, 0))
     }
+    fn authorize_pre_mutation(&mut self) -> Result<(), HelperError> {
+        if self.result == ApplyOutcome::Rejected {
+            Err(HelperError::UacRejected)
+        } else {
+            Ok(())
+        }
+    }
     fn verify_backup(&mut self, _: &Version) -> Result<(), HelperError> {
         Ok(())
     }
@@ -315,9 +322,6 @@ impl ApplyBackend for Installer {
         data.read_to_end(&mut b).unwrap();
         assert_eq!(b, super::tests::ZIP);
         assert_eq!(k, PackageKind::Portable);
-        if self.result == ApplyOutcome::Rejected {
-            return Err(HelperError::UacRejected);
-        }
         Ok(ConfirmedHealth {
             outcome: self.result,
             client: v.clone(),
@@ -392,9 +396,9 @@ fn helper_busy_no_native_execution_and_verified_restore() {
         ApplyResult::FailedBeforeReplacement(HelperError::UacRejected)
     );
     assert_eq!(backend.phase.last(), Some(&Checkpoint::NoMutation));
-    assert_eq!((backend.replaced, backend.restored), (1, 0));
+    assert_eq!((backend.replaced, backend.restored), (0, 0));
     backend.result = ApplyOutcome::Interrupted;
     assert_eq!(s.apply(&mut backend), ApplyResult::RolledBack);
-    assert_eq!((backend.replaced, backend.restored), (2, 1));
+    assert_eq!((backend.replaced, backend.restored), (1, 1));
     assert_eq!(backend.phase.last(), Some(&Checkpoint::Restored));
 }
