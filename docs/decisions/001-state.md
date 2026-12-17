@@ -9,3 +9,5 @@
 [006. Область действия счётчиков потерь](006-loss.md)
 
 Связанное решение — [007. Проверка основного узла](007-primary-check.md).
+
+[008. RC2: confirmed and desired settings](008-rc2-runtime.md)

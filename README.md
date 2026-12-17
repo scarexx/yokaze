@@ -1,5 +1,7 @@
 [Windows 0.2.0 RC1 · Установка и обновления](docs/RC1.md) · [Приватные релизы](https://github.com/scarexx/yokaze/releases) · [План сети](docs/NETWORK_ROADMAP.md)
 
+[RC2: local candidate, integration map and test gates](docs/RC2.md)
+
 # yokaze (夜風)
 
 Windows 11 x64 workspace for a native GPUI VPN client. The service supports SCM, foreground mode and an embedded Rust network core. The network backend is selected with a local service configuration.

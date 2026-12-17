@@ -1,5 +1,7 @@
 # Gemini · Yokaze
 
+[RC2: local candidate and test gates](docs/RC2.md)
+
 Сначала прочитай [AGENTS.md](AGENTS.md). Для задач по качеству сети открой [план NET](docs/NETWORK_ROADMAP.md) и [порядок работы](docs/WORKFLOW.md). План — список задач по запросу пользователя. При запросе «продолжи план NET» выбери первую незакрытую доступную часть с учётом зависимостей и журнала.
 
 1. Сверь `rtk git status -sb`, `rtk git worktree list` и текущий HEAD. Для новой задачи следуй workflow, например `rtk proxy python tools/flow.py new core udp-baseline` для NET-01. Продолжай в выведенной папке. Для существующей задачи используй её текущую ветку.
