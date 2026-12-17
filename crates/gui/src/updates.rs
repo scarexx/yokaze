@@ -2,8 +2,8 @@
 //! Never infer trust, GitHub authorization or progress from UI state.
 use super::*;
 use vpn_updater::{
-    Channel, DeviceAuthorization, OfflineUpdatePort, UpdateCommand, UpdatePort, UpdateRequest,
-    UpdateSettings, UpdateSnapshot, UpdateState,
+    Channel, DeviceAuthorization, UpdateCommand, UpdatePort, UpdateRequest, UpdateSettings,
+    UpdateSnapshot, UpdateState, release_update_port,
 };
 
 pub(crate) type UpdateSender = std::sync::mpsc::SyncSender<UpdateRequest>;
@@ -50,7 +50,7 @@ fn poll(s: &UpdateSnapshot) -> bool {
 // offline/fail-closed. A backend must make dispatch nonblocking w.r.t. long jobs
 // so cancellation and authoritative state sampling can continue on this worker.
 fn run_worker(
-    mut port: impl UpdatePort,
+    port: &mut dyn UpdatePort,
     requests: std::sync::mpsc::Receiver<UpdateRequest>,
     events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) {
@@ -108,7 +108,10 @@ pub(super) fn start_worker(
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("yokaze-updater".into())
-        .spawn(move || run_worker(OfflineUpdatePort::default(), receiver, events))
+        .spawn(move || {
+            let mut port = release_update_port();
+            run_worker(port.as_mut(), receiver, events);
+        })
         .ok()?;
     Some(sender)
 }
@@ -1027,7 +1030,7 @@ mod tests {
             })
             .unwrap();
         drop(sender);
-        run_worker(mock, receiver, events);
+        run_worker(&mut mock, receiver, events);
         assert!(
             matches!(rx.try_recv().unwrap(),Event::Update(UpdateEvent::Snapshot(ref s))
             if s.state==UpdateState::Ready && s.operation_id==0)
