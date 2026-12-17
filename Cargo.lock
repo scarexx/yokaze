@@ -7128,6 +7128,7 @@ dependencies = [
  "vpn-host",
  "vpn-ipc",
  "vpn-subscription",
+ "vpn-updater",
  "windows-service",
  "windows-sys 0.61.2",
 ]
