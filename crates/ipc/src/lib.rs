@@ -117,6 +117,26 @@ pub struct AppRule {
     pub target: String,
 }
 
+/// Independent next-connect options for inline AWG. Plain RC1 retains its
+/// old profile schema; the service persists these in a separate sidecar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwgExperiments {
+    pub tx: bool,
+    pub fair: bool,
+}
+
+/// Presence is the capability advertisement. Absence does not mean "off".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwgExperimentStatus {
+    pub desired: AwgExperiments,
+    /// Published policy for the selected inline AWG UDP path, not a ping
+    /// result or a claim that the latest datagram used the fast path.
+    pub applied: Option<AwgExperiments>,
+    pub applicable: bool,
+    pub pending_reconnect: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
@@ -151,6 +171,11 @@ pub enum Control {
     Preferences {
         gaming: bool,
         auto_connect: bool,
+    },
+    SetAwgExperiments {
+        session: u64,
+        expected: AwgExperiments,
+        desired: AwgExperiments,
     },
     SetMode {
         mode: BackendMode,
@@ -294,6 +319,8 @@ pub struct DiagnosticEvent {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Details {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg_experiments: Option<AwgExperimentStatus>,
     #[serde(default)]
     pub events: Vec<DiagnosticEvent>,
     pub session: u64,
@@ -611,5 +638,33 @@ mod tests {
         let round_tripped: Connection =
             serde_json::from_slice(&serde_json::to_vec(&enriched_conn).unwrap()).unwrap();
         assert_eq!(round_tripped, enriched_conn);
+    }
+}
+
+#[cfg(test)]
+mod awg_runtime_tests {
+    use super::*;
+    #[test]
+    fn awg_experiments_are_default_off_and_require_both_bits() {
+        let off = AwgExperiments::default();
+        assert!(!off.tx && !off.fair);
+        for tx in [false, true] {
+            for fair in [false, true] {
+                let desired = AwgExperiments { tx, fair };
+                let cmd = Control::SetAwgExperiments {
+                    session: 7,
+                    expected: off,
+                    desired,
+                };
+                let wire = serde_json::to_vec(&cmd).unwrap();
+                assert!(matches!(serde_json::from_slice::<Control>(&wire).unwrap(),
+                    Control::SetAwgExperiments {session:7, expected, desired: flags} if expected==off && flags==desired));
+            }
+        }
+        assert!(serde_json::from_str::<AwgExperiments>(r#"{"tx":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<AwgExperiments>(r#"{"tx":true,"fair":true,"hidden":true}"#)
+                .is_err()
+        );
     }
 }
