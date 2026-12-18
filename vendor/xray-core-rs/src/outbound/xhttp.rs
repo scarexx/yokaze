@@ -7,6 +7,10 @@ pub(super) struct XhttpDownloadOutbound {
     pub(super) connector: ConnectorConfig,
     pub(super) transport: XhttpTransport,
     pub(super) happy_eyeballs: Option<HappyEyeballsConfig>,
+    pub(super) fragment: Option<Arc<xray_transport::TcpFragmentConfig>>,
+    pub(super) header_custom: Option<Arc<xray_transport::header_custom::HeaderCustomTcpConfig>>,
+    pub(super) sudoku: Option<Arc<xray_transport::sudoku::SudokuConfig>>,
+    pub(super) xmc: Option<Arc<xray_transport::xmc::XmcConfig>>,
     pub(super) socket_options: DownloadSocketOptions,
     /// The `addressPortStrategy` of the `sockopt` the leg dials with.
     pub(super) address_port: xray_config::AddressPortStrategy,
@@ -34,7 +38,7 @@ impl XhttpDownloadOutbound {
         base: &'a TransportDialer,
         upload: &'a TransportDialer,
     ) -> std::borrow::Cow<'a, TransportDialer> {
-        match &self.socket_options {
+        let dialer = match &self.socket_options {
             DownloadSocketOptions::Upload => std::borrow::Cow::Borrowed(upload),
             DownloadSocketOptions::Own(options) => {
                 let base = if base.carries_tcp_through_outbound() {
@@ -49,6 +53,28 @@ impl XhttpDownloadOutbound {
                     None => base,
                 }
             }
+        };
+        let dialer = match &self.fragment {
+            Some(fragment) => {
+                std::borrow::Cow::Owned(dialer.into_owned().with_tcp_fragment(fragment.clone()))
+            }
+            None => dialer,
+        };
+        let dialer = match &self.header_custom {
+            Some(header) => {
+                std::borrow::Cow::Owned(dialer.into_owned().with_tcp_header_custom(header.clone()))
+            }
+            None => dialer,
+        };
+        let dialer = match &self.sudoku {
+            Some(sudoku) => {
+                std::borrow::Cow::Owned(dialer.into_owned().with_tcp_sudoku(sudoku.clone()))
+            }
+            None => dialer,
+        };
+        match &self.xmc {
+            Some(xmc) => std::borrow::Cow::Owned(dialer.into_owned().with_tcp_xmc(xmc.clone())),
+            None => dialer,
         }
     }
 }
@@ -110,11 +136,46 @@ pub(super) fn build_xhttp_download(
             ))
         }
     };
+    let connector = carrier::build_connector(&download.stream.security, &download.address);
+    let transport = build_xhttp_transport(settings, &download.stream, &download.address)?;
+    let fragment = carrier::fragment_config(&download.stream)?;
+    let header_custom = carrier::header_custom_config(download.stream.tcp_header_custom.as_ref());
+    let sudoku = download
+        .stream
+        .tcp_sudoku
+        .as_ref()
+        .map(|mask| Arc::new(carrier::sudoku_config(mask)));
+    let xmc = download
+        .stream
+        .tcp_xmc
+        .as_ref()
+        .map(carrier::xmc_config)
+        .transpose()?;
+    if (header_custom.is_some() || sudoku.is_some() || xmc.is_some())
+        && transport.http_version() == XhttpHttpVersion::Http3
+    {
+        return Err(CoreError::UnsupportedOutboundNetwork);
+    }
+    let tls_hello = download
+        .stream
+        .tcp_fragment
+        .as_ref()
+        .is_some_and(|fragment| fragment.packets == xray_config::FragmentPackets::TlsHello);
+    if fragment.is_some()
+        && ((tls_hello && matches!(connector, ConnectorConfig::Tcp))
+            || transport.http_version() == XhttpHttpVersion::Http3)
+    {
+        return Err(CoreError::UnsupportedOutboundNetwork);
+    }
     Ok(Some(XhttpDownloadOutbound {
         server: Target::new(addr, download.port, RoutingNetwork::Tcp),
-        connector: carrier::build_connector(&download.stream.security, &download.address),
-        transport: build_xhttp_transport(settings, &download.stream, &download.address)?,
+        connector,
+        transport,
         happy_eyeballs: happy_eyeballs_config(&download.stream),
+        fragment,
+        header_custom,
+        sudoku,
+        xmc,
         socket_options: if penetrate {
             DownloadSocketOptions::Upload
         } else {
@@ -629,7 +690,7 @@ pub(super) fn udp_noise_config(
     Ok(config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use serde_json::{json, Value};

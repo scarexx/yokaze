@@ -7,14 +7,21 @@ members = [
     "crates/driver-contract",
     "crates/subscription",
     "crates/vless",
+    "crates/updater",
 ]
 resolver = "3"
-exclude = ["vendor/xray-core-rs"]
+exclude = [
+    "vendor/xray-core-rs",
+    "vendor/xray-transport",
+    "vendor/shaped-rustls",
+    "vendor/xray-proxy",
+    "vendor/xray-wireguard",
+]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.1.0"
+version = "0.2.0-rc.2"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
@@ -25,5 +32,11 @@ tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time", "macr
 [profile.dev]
 debug = 0
 
+[patch.crates-io]
+shaped-rustls = { path = "vendor/shaped-rustls" }
+
 [patch."https://github.com/aimalygin/xray-rust.git"]
 xray-core-rs = { path = "vendor/xray-core-rs" }
+xray-transport = { path = "vendor/xray-transport" }
+xray-proxy = { path = "vendor/xray-proxy" }
+xray-wireguard = { path = "vendor/xray-wireguard" }

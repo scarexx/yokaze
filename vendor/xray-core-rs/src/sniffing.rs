@@ -452,10 +452,10 @@ struct HttpRequest {
     attributes: Option<ContentAttributes>,
 }
 
-/// Reads a request as Xray-core's `SniffHTTP` does. Every line after the
-/// first, split at `\n`, is a header when it holds a colon, up to an empty
-/// line: past the `\r` line that ends headers written with `\r\n`, into the
-/// body. A header's name is lowercased but not trimmed, and its value is
+/// Reads an HTTP request header block. Every line after the first, split at
+/// `\n` with any trailing `\r` stripped, is a header when it holds a colon, up
+/// to an empty line (`\r\n\r\n` or `\n\n`), so request bodies are never parsed
+/// as headers. A header's name is lowercased but not trimmed, and its value is
 /// trimmed; a later header replaces an earlier one of the same name. A `Host`
 /// that does not parse rules HTTP out and ends the reading. Only then does
 /// the request line give `:method` and `:path`, when it has exactly three
@@ -466,6 +466,7 @@ fn sniff_http_request(payload: &[u8], record_attributes: bool) -> HttpRequest {
     let request_line = lines.next().unwrap_or_default();
     let mut host = None;
     for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             break;
         }
@@ -1211,7 +1212,7 @@ fn tls13_hkdf_label(length: u16, label: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use xray_config::SniffingDestination;
     use xray_routing::Network;
@@ -1291,7 +1292,7 @@ mod tests {
     }
 
     fn chrome_parrot_datagrams() -> Vec<Vec<u8>> {
-        include_str!("../../../tests/fixtures/quic/xray-chrome-parrot-client-initials.hex")
+        include_str!("test_fixtures/quic/xray-chrome-parrot-client-initials.hex")
             .lines()
             .map(|line| {
                 (0..line.len())
@@ -1662,9 +1663,9 @@ mod tests {
             );
         }
 
-        // The last `Host` counts, even one past the headers; a name is not
-        // trimmed; neither the method's case nor the request line's shape
-        // matters.
+        // The last `Host` header counts, stopping at `\r\n\r\n` before any
+        // body; a name is not trimmed; neither the method's case nor the
+        // request line's shape matters.
         let named = |domain: &str| Some(Some(domain.to_owned()));
         assert_eq!(
             sniff(b"GET / HTTP/1.1\r\nHost: first.example\r\nHost: last.example\r\n\r\n"),
@@ -1672,7 +1673,7 @@ mod tests {
         );
         assert_eq!(
             sniff(b"POST / HTTP/1.1\r\nHost: header.example\r\n\r\nhost: body.example"),
-            named("body.example")
+            named("header.example")
         );
         assert_eq!(
             sniff(b"GET / HTTP/1.1\r\nHost : spaced.example\r\n\r\n"),
@@ -1725,9 +1726,10 @@ mod tests {
         assert_eq!(attributes.get("host"), Some("Routed.Example"));
         assert_eq!(attributes.get("user-agent"), Some("curl/8.7"));
         assert_eq!(attributes.get("x-dup"), Some("two"));
-        // Names are not trimmed, and lines past the headers count too.
+        // Names are not trimmed, and lines in the body past `\r\n\r\n` are
+        // ignored.
         assert_eq!(attributes.get("weird name "), Some("v"));
-        assert_eq!(attributes.get("body"), Some("line"));
+        assert_eq!(attributes.get("body"), None);
 
         // Without exactly three parts the request line records nothing, nor
         // does it after a `Host` that does not parse, where reading stops.
@@ -1880,7 +1882,7 @@ mod tests {
     #[test]
     fn sniffs_rfc9369_v2_client_initial_and_rejects_corruption() {
         // RFC 9369 Appendix A.2: independently published authenticated packet.
-        let hex = include_str!("../../../tests/fixtures/quic/rfc9369-client-initial.hex");
+        let hex = include_str!("test_fixtures/quic/rfc9369-client-initial.hex");
         let mut packet: Vec<u8> = hex
             .split_whitespace()
             .flat_map(|word| {
@@ -1913,7 +1915,7 @@ mod tests {
         // RFC 9001 Appendix A.2: the v1 counterpart, so the v1 salt, labels and
         // header protection are checked against a published packet rather
         // than one this module built itself.
-        let hex = include_str!("../../../tests/fixtures/quic/rfc9001-client-initial.hex");
+        let hex = include_str!("test_fixtures/quic/rfc9001-client-initial.hex");
         let mut packet: Vec<u8> = hex
             .split_whitespace()
             .flat_map(|word| {
@@ -2004,7 +2006,7 @@ mod tests {
         handshake
     }
 
-    fn tls_client_hello_with_sni(host: &str) -> Vec<u8> {
+    pub(crate) fn tls_client_hello_with_sni(host: &str) -> Vec<u8> {
         let handshake = tls_client_hello_handshake_with_sni(host);
 
         let mut record = Vec::new();
@@ -2023,7 +2025,7 @@ mod tests {
         frame
     }
 
-    fn quic_initial_packet_with_sni(host: &str) -> Vec<u8> {
+    pub(crate) fn quic_initial_packet_with_sni(host: &str) -> Vec<u8> {
         quic_initial_packet(
             0,
             &crypto_frame(0, &tls_client_hello_handshake_with_sni(host)),

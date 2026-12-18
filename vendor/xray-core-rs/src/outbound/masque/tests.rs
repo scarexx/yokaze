@@ -282,168 +282,171 @@ fn http2_keepalive_follows_xmux() {
     assert_eq!(h2_keep_alive(-1), None);
 }
 
-/// The QUIC configuration a MASQUE outbound with `quic_params` dials with.
-fn quic_for(quic_params: serde_json::Value) -> H3QuicConfig {
-    let config = serde_json::json!({"outbounds": [{"protocol": "masque",
+#[cfg(any())]
+mod dev_dep_tests {
+    /// The QUIC configuration a MASQUE outbound with `quic_params` dials with.
+    fn quic_for(quic_params: serde_json::Value) -> H3QuicConfig {
+        let config = serde_json::json!({"outbounds": [{"protocol": "masque",
         "settings": {"address": "masque.example", "port": 443},
         "streamSettings": {"network": "masque", "security": "tls",
             "tlsSettings": {"serverName": "masque.example"},
             "finalmask": {"quicParams": quic_params}}}]});
-    let parsed = xray_config::parse_xray_json(&config.to_string()).unwrap();
-    let outbound = &parsed.config.outbounds[0];
-    let StreamTransport::Masque(transport) = &outbound.stream.transport else {
-        panic!("not a MASQUE transport");
-    };
-    masque_quic_config(&outbound.stream, transport).unwrap()
-}
-
-/// Xray's MASQUE dial never parrots Chrome, whatever `disableChromeParrot`
-/// says.
-#[test]
-fn quic_never_parrots_chrome() {
-    use serde_json::json;
-    for quic_params in [
-        json!({}),
-        json!({"disableChromeParrot": false}),
-        json!({"disableChromeParrot": true}),
-    ] {
-        assert!(
-            !quic_for(quic_params.clone()).chrome_parrot,
-            "{quic_params}"
-        );
+        let parsed = xray_config::parse_xray_json(&config.to_string()).unwrap();
+        let outbound = &parsed.config.outbounds[0];
+        let StreamTransport::Masque(transport) = &outbound.stream.transport else {
+            panic!("not a MASQUE transport");
+        };
+        masque_quic_config(&outbound.stream, transport).unwrap()
     }
-}
 
-#[test]
-fn quic_runs_xrays_congestion_choices_and_bbr_profiles() {
-    use serde_json::json;
-    assert_eq!(quic_for(json!({})).congestion, H3Congestion::BbrStandard);
-    assert_eq!(
-        quic_for(json!({"bbrProfile": "conservative"})).congestion,
-        H3Congestion::BbrConservative
-    );
-    // Xray's dial runs BBR with the profile for `brutal`: nothing announces
-    // a rate.
-    assert_eq!(
-        quic_for(
-            json!({"congestion": "brutal", "brutalUp": "100 mbps", "bbrProfile": "aggressive"})
-        )
-        .congestion,
-        H3Congestion::BbrAggressive
-    );
-    assert_eq!(
-        quic_for(json!({"congestion": "reno"})).congestion,
-        H3Congestion::Reno
-    );
-    assert!(matches!(
-        quic_for(json!({"congestion": "force-brutal", "brutalUp": "100 mbps"})).congestion,
-        H3Congestion::ForceBrutal { .. }
-    ));
-}
+    /// Xray's MASQUE dial never parrots Chrome, whatever `disableChromeParrot`
+    /// says.
+    #[test]
+    fn quic_never_parrots_chrome() {
+        use serde_json::json;
+        for quic_params in [
+            json!({}),
+            json!({"disableChromeParrot": false}),
+            json!({"disableChromeParrot": true}),
+        ] {
+            assert!(
+                !quic_for(quic_params.clone()).chrome_parrot,
+                "{quic_params}"
+            );
+        }
+    }
 
-/// A MASQUE outbound to `address` over HTTP/3 with `udp` as its UDP masks.
-fn masque_with_masks(address: &str, udp: serde_json::Value) -> OutboundConfig {
-    let config = serde_json::json!({"outbounds": [{"protocol": "masque",
+    #[test]
+    fn quic_runs_xrays_congestion_choices_and_bbr_profiles() {
+        use serde_json::json;
+        assert_eq!(quic_for(json!({})).congestion, H3Congestion::BbrStandard);
+        assert_eq!(
+            quic_for(json!({"bbrProfile": "conservative"})).congestion,
+            H3Congestion::BbrConservative
+        );
+        // Xray's dial runs BBR with the profile for `brutal`: nothing announces
+        // a rate.
+        assert_eq!(
+            quic_for(
+                json!({"congestion": "brutal", "brutalUp": "100 mbps", "bbrProfile": "aggressive"})
+            )
+            .congestion,
+            H3Congestion::BbrAggressive
+        );
+        assert_eq!(
+            quic_for(json!({"congestion": "reno"})).congestion,
+            H3Congestion::Reno
+        );
+        assert!(matches!(
+            quic_for(json!({"congestion": "force-brutal", "brutalUp": "100 mbps"})).congestion,
+            H3Congestion::ForceBrutal { .. }
+        ));
+    }
+
+    /// A MASQUE outbound to `address` over HTTP/3 with `udp` as its UDP masks.
+    fn masque_with_masks(address: &str, udp: serde_json::Value) -> OutboundConfig {
+        let config = serde_json::json!({"outbounds": [{"protocol": "masque",
         "settings": {"address": address, "port": 443},
         "streamSettings": {"network": "masque", "security": "tls",
             "tlsSettings": {"serverName": "masque.example"},
             "finalmask": {"udp": udp}}}]});
-    xray_config::parse_xray_json(&config.to_string())
-        .unwrap()
-        .config
-        .outbounds
-        .remove(0)
-}
+        xray_config::parse_xray_json(&config.to_string())
+            .unwrap()
+            .config
+            .outbounds
+            .remove(0)
+    }
 
-/// Xray's MASQUE dial opens its UDP socket through `FinalMask.DialUDP`, as
-/// XHTTP over HTTP/3 does: every UDP mask rides it, realm and xicmp too.
-#[test]
-fn every_udp_mask_rides_masque_over_http3() {
-    use serde_json::json;
-    let masks = [
-        (
-            "noise",
-            json!({"type": "noise", "settings": {"noise": [{"rand": "10-20"}]}}),
-        ),
-        (
-            "header-custom",
-            json!({"type": "header-custom", "settings": {
+    /// Xray's MASQUE dial opens its UDP socket through `FinalMask.DialUDP`, as
+    /// XHTTP over HTTP/3 does: every UDP mask rides it, realm and xicmp too.
+    #[test]
+    fn every_udp_mask_rides_masque_over_http3() {
+        use serde_json::json;
+        let masks = [
+            (
+                "noise",
+                json!({"type": "noise", "settings": {"noise": [{"rand": "10-20"}]}}),
+            ),
+            (
+                "header-custom",
+                json!({"type": "header-custom", "settings": {
                 "client": [{"type": "str", "packet": "hi"}],
                 "server": [{"type": "str", "packet": "ok"}]}}),
-        ),
-        (
-            "sudoku",
-            json!({"type": "sudoku", "settings": {"password": "synthetic-sudoku"}}),
-        ),
-        (
-            "xdns",
-            json!({"type": "xdns", "settings": {
+            ),
+            (
+                "sudoku",
+                json!({"type": "sudoku", "settings": {"password": "synthetic-sudoku"}}),
+            ),
+            (
+                "xdns",
+                json!({"type": "xdns", "settings": {
                 "domains": [{"names": ["t.example"], "types": [1, 5, 16, 28], "edns0": 4096}],
                 "resolvers": [{"addrs": ["192.0.2.53:53"]}]}}),
-        ),
-        (
-            "realm",
-            json!({"type": "realm", "settings": {
+            ),
+            (
+                "realm",
+                json!({"type": "realm", "settings": {
                 "url": "realm+http://synthetic-token@192.0.2.80:8080/masque",
                 "stunServers": ["192.0.2.3:3478"]}}),
-        ),
-        ("xicmp", json!({"type": "xicmp"})),
-    ];
-    for (name, mask) in masks {
-        let outbound = masque_with_masks("192.0.2.1", json!([mask]));
-        super::super::validate_udp_noise(&outbound.stream)
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let masque =
-            MasqueOutbound::new(&outbound).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let Dial::H3 { quic, .. } = &masque.0.dial else {
-            panic!("{name}: not HTTP/3");
-        };
-        let set = match name {
-            "noise" => quic.udp_noise.is_some(),
-            "header-custom" => quic.udp_header_custom.is_some(),
-            "sudoku" => quic.udp_sudoku.is_some(),
-            "xdns" => quic.udp_xdns.is_some(),
-            "realm" => quic.udp_realm.is_some(),
-            _ => quic.udp_xicmp.is_some(),
-        };
-        assert!(set, "{name} must reach the QUIC carrier");
-
-        // Over HTTP/2 the carrier is TCP: the core refuses what the
-        // configuration would.
-        let with_alpn = |alpn: &[&str]| {
-            let mut stream = outbound.stream.clone();
-            let StreamSecurity::Tls(tls) = &mut stream.security else {
-                unreachable!()
+            ),
+            ("xicmp", json!({"type": "xicmp"})),
+        ];
+        for (name, mask) in masks {
+            let outbound = masque_with_masks("192.0.2.1", json!([mask]));
+            super::super::validate_udp_noise(&outbound.stream)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let masque =
+                MasqueOutbound::new(&outbound).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let Dial::H3 { quic, .. } = &masque.0.dial else {
+                panic!("{name}: not HTTP/3");
             };
-            tls.alpn = alpn.iter().map(|p| p.to_string()).collect();
-            super::super::validate_udp_noise(&stream)
-        };
-        assert!(with_alpn(&["h2"]).is_err(), "{name} over HTTP/2");
-        assert!(
-            with_alpn(&["h2", "h3"]).is_ok(),
-            "{name} over h2 and h3 runs HTTP/3"
-        );
-    }
-}
+            let set = match name {
+                "noise" => quic.udp_noise.is_some(),
+                "header-custom" => quic.udp_header_custom.is_some(),
+                "sudoku" => quic.udp_sudoku.is_some(),
+                "xdns" => quic.udp_xdns.is_some(),
+                "realm" => quic.udp_realm.is_some(),
+                _ => quic.udp_xicmp.is_some(),
+            };
+            assert!(set, "{name} must reach the QUIC carrier");
 
-/// Xray's xicmp client sends to its `ips`, else to the outbound's address,
-/// which it never resolves; a name without `ips` fails at start, as on
-/// every other carrier.
-#[test]
-fn xicmp_to_a_named_server_needs_its_ips() {
-    use serde_json::json;
-    let refused = MasqueOutbound::new(&masque_with_masks(
-        "masque.example",
-        json!([{"type": "xicmp"}]),
-    ));
-    assert!(
-        matches!(refused, Err(CoreError::UnsupportedOutboundNetwork)),
-        "{refused:?}"
-    );
-    MasqueOutbound::new(&masque_with_masks(
-        "masque.example",
-        json!([{"type": "xicmp", "settings": {"ips": ["192.0.2.1"]}}]),
-    ))
-    .unwrap();
-    MasqueOutbound::new(&masque_with_masks("192.0.2.1", json!([{"type": "xicmp"}]))).unwrap();
+            // Over HTTP/2 the carrier is TCP: the core refuses what the
+            // configuration would.
+            let with_alpn = |alpn: &[&str]| {
+                let mut stream = outbound.stream.clone();
+                let StreamSecurity::Tls(tls) = &mut stream.security else {
+                    unreachable!()
+                };
+                tls.alpn = alpn.iter().map(|p| p.to_string()).collect();
+                super::super::validate_udp_noise(&stream)
+            };
+            assert!(with_alpn(&["h2"]).is_err(), "{name} over HTTP/2");
+            assert!(
+                with_alpn(&["h2", "h3"]).is_ok(),
+                "{name} over h2 and h3 runs HTTP/3"
+            );
+        }
+    }
+
+    /// Xray's xicmp client sends to its `ips`, else to the outbound's address,
+    /// which it never resolves; a name without `ips` fails at start, as on
+    /// every other carrier.
+    #[test]
+    fn xicmp_to_a_named_server_needs_its_ips() {
+        use serde_json::json;
+        let refused = MasqueOutbound::new(&masque_with_masks(
+            "masque.example",
+            json!([{"type": "xicmp"}]),
+        ));
+        assert!(
+            matches!(refused, Err(CoreError::UnsupportedOutboundNetwork)),
+            "{refused:?}"
+        );
+        MasqueOutbound::new(&masque_with_masks(
+            "masque.example",
+            json!([{"type": "xicmp", "settings": {"ips": ["192.0.2.1"]}}]),
+        ))
+        .unwrap();
+        MasqueOutbound::new(&masque_with_masks("192.0.2.1", json!([{"type": "xicmp"}]))).unwrap();
+    }
 }

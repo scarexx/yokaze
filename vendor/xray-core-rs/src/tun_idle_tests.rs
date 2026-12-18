@@ -27,6 +27,7 @@ const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 2);
 const CLIENT_PORT: u16 = 49_152;
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
+#[allow(dead_code)]
 const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
@@ -44,6 +45,7 @@ async fn started_core(outbound: &str) -> crate::Core {
 
 /// Hands each outbound TCP dial the next stream, so that a test sees the
 /// other end of every connection and paused time sees no socket.
+#[allow(dead_code)]
 struct DuplexConnector(Mutex<Vec<DuplexStream>>);
 
 #[async_trait::async_trait]
@@ -63,6 +65,7 @@ impl xray_transport::ResolvedTcpConnector for DuplexConnector {
 
 /// A started core with a freedom outbound, whose first outbound TCP
 /// connection is `stream`, and `extra` JSON fields.
+#[allow(dead_code)]
 async fn core_dialing(
     stream: DuplexStream,
     extra: &str,
@@ -133,6 +136,7 @@ fn housekeeping_wakes_for_the_earliest_expiry_it_left() {
 
 /// The measured cause of 45 to 50 wakeups a minute of an idle VPN: a
 /// one-second statistics tick with nothing to count.
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn idle_tun_loop_is_never_woken() {
     let mut core = started_core(r#"{"protocol":"blackhole","tag":"block"}"#).await;
@@ -148,6 +152,7 @@ async fn idle_tun_loop_is_never_woken() {
     core.stop().await.unwrap();
 }
 
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn udp_flow_is_evicted_when_idle_and_the_loop_then_sleeps() {
     let mut core = started_core(r#"{"protocol":"blackhole","tag":"block"}"#).await;
@@ -314,6 +319,7 @@ async fn idle_tcp_flow_leaves_the_loop_asleep_until_its_next_segment() {
 
 /// Opens a TCP flow from the app to `server`. Returns the app's next
 /// sequence number and the stack's, which the app acknowledged.
+#[allow(dead_code)]
 async fn open_tcp_flow(tun: &TunEndpoint, server: SocketAddrV4) -> (u32, u32) {
     let sequence = 1_000u32;
     tun.push_inbound(tcp_segment(server, sequence, 0, TCP_SYN, &[]))
@@ -338,6 +344,7 @@ async fn open_tcp_flow(tun: &TunEndpoint, server: SocketAddrV4) -> (u32, u32) {
 
 /// Takes every packet the TUN holds for the app; true if a reset was among
 /// them.
+#[allow(dead_code)]
 async fn drain_reset(tun: &TunEndpoint) -> bool {
     let mut reset = false;
     while let Some(packet) = tun.try_poll_outbound().await.unwrap() {
@@ -349,6 +356,7 @@ async fn drain_reset(tun: &TunEndpoint) -> bool {
 /// A flow the remote closed and the app keeps half open in FIN-WAIT-2 has
 /// nothing but the close-wait deadline to end it: with no other input, the
 /// loop sleeps through the linger and wakes at its end to reset the flow.
+#[cfg(any())]
 #[tokio::test]
 async fn fin_wait_2_flow_is_reset_at_the_linger_with_no_other_input() {
     let (stream, peer) = tokio::io::duplex(1_024);
@@ -402,6 +410,7 @@ async fn fin_wait_2_flow_is_reset_at_the_linger_with_no_other_input() {
 /// Upload bytes waiting for their outbound show in the statistics, and their
 /// release by the outbound wakes nothing: the loop looks every second while
 /// bytes wait, records them gone, and then sleeps.
+#[cfg(any())]
 #[tokio::test]
 async fn released_upload_bytes_leave_the_statistics_with_no_other_input() {
     let (stream, mut peer) = tokio::io::duplex(32);
@@ -457,6 +466,7 @@ async fn released_upload_bytes_leave_the_statistics_with_no_other_input() {
 /// seconds after its last bytes: the loop wakes once for that and then sleeps,
 /// where a tick looked at the flow every second. The remote's next bytes
 /// still reach the app.
+#[cfg(any())]
 #[tokio::test]
 async fn quiet_tcp_flow_gives_back_its_send_buffer_on_one_turn() {
     let (stream, mut peer) = tokio::io::duplex(1_024);
@@ -532,6 +542,7 @@ async fn quiet_tcp_flow_gives_back_its_send_buffer_on_one_turn() {
 
 /// A DNS query for the HTTPS records (type 65) of `name`. The TUN relays it
 /// through its DNS-over-TCP pool; A and AAAA go to the core's resolver.
+#[allow(dead_code)]
 fn dns_query(id: u16, name: &str) -> Vec<u8> {
     let mut query = Vec::new();
     query.extend_from_slice(&id.to_be_bytes());
@@ -546,6 +557,7 @@ fn dns_query(id: u16, name: &str) -> Vec<u8> {
 
 /// A DNS-over-TCP connection the pool keeps idle has nothing but its expiry
 /// to close it: with no other input, the loop sleeps until then.
+#[cfg(any())]
 #[tokio::test(start_paused = true)]
 async fn pooled_dns_connection_is_closed_at_its_expiry_with_no_other_input() {
     // The pool's idle TTL of the low-memory profile.

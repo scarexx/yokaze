@@ -692,6 +692,7 @@ pub(crate) struct DnsOutboundRuntime {
     fake_ip_mapper: Option<Arc<Mutex<FakeIpMapper>>>,
     static_hosts: Arc<DomainHostIndex<DnsHostTarget>>,
     operation_permits: Arc<Semaphore>,
+    tun_router: Option<Arc<dyn crate::TunFlowRouter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,7 +750,22 @@ impl DnsOutboundRuntime {
             fake_ip_mapper,
             static_hosts,
             operation_permits: Arc::new(Semaphore::new(max_concurrent_operations.max(1))),
+            tun_router: None,
         }
+    }
+
+    pub(crate) fn with_tun_router(
+        mut self,
+        tun_router: Option<Arc<dyn crate::TunFlowRouter>>,
+    ) -> Self {
+        self.tun_router = tun_router;
+        self
+    }
+
+    fn ipv6_dns_disabled(&self) -> bool {
+        self.tun_router
+            .as_ref()
+            .is_some_and(|router| router.disable_ipv6_dns())
     }
 
     pub(crate) fn static_host_target(&self, domain: &str) -> Option<DnsHostTarget> {
@@ -765,7 +781,7 @@ impl DnsOutboundRuntime {
     /// method, so DNS bootstrap and outbound server addresses cannot recurse
     /// through FakeDNS state.
     pub(crate) fn restore_client_target(&self, target: &Target) -> RestoredClientTarget {
-        let TargetAddr::Ip(IpAddr::V4(ip)) = target.addr else {
+        let TargetAddr::Ip(ip) = target.addr else {
             return RestoredClientTarget {
                 target: target.clone(),
                 provenance: FakeIpTargetProvenance::Outside,
@@ -780,7 +796,7 @@ impl DnsOutboundRuntime {
         let lookup = mapper
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lookup_ipv4(ip);
+            .lookup_ip(ip);
         match lookup {
             FakeIpLookup::Mapped(domain) => RestoredClientTarget {
                 target: Target::new(
@@ -837,6 +853,15 @@ impl DnsOutboundRuntime {
                     }
                 };
                 let payload_limit = client_transport.response_payload_limit(&parsed);
+                if parsed.qtype() == DNS_TYPE_AAAA && self.ipv6_dns_disabled() {
+                    let response = build_hijack_response(
+                        &query,
+                        &parsed,
+                        HijackResolution::NoData,
+                        payload_limit,
+                    );
+                    return dns_reply_or_servfail(&query, response);
+                }
                 let response = if let Some(resolution) = self.resolve_fake_ip_hijack(&parsed) {
                     build_hijack_response(&query, &parsed, resolution, payload_limit)
                 } else {
@@ -857,6 +882,20 @@ impl DnsOutboundRuntime {
                     return crate::build_refused_response(&query)
                         .ok()
                         .map_or(DnsMessageOutcome::Drop, DnsMessageOutcome::Reply);
+                }
+                if self.ipv6_dns_disabled() {
+                    if let Ok(parsed) = parse_dns_query(&query) {
+                        if parsed.qtype() == DNS_TYPE_AAAA {
+                            let payload_limit = client_transport.response_payload_limit(&parsed);
+                            let response = build_hijack_response(
+                                &query,
+                                &parsed,
+                                HijackResolution::NoData,
+                                payload_limit,
+                            );
+                            return dns_reply_or_servfail(&query, response);
+                        }
+                    }
                 }
                 let Some(_permit) = Arc::clone(&self.operation_permits).try_acquire_owned().ok()
                 else {
@@ -904,6 +943,13 @@ impl DnsOutboundRuntime {
         if parsed.domain() == "." {
             return Some(HijackResolution::NoData);
         }
+        if self
+            .tun_router
+            .as_ref()
+            .is_some_and(|router| router.real_dns(parsed.domain()))
+        {
+            return None;
+        }
 
         let answers = |ipv6| {
             mapper
@@ -941,7 +987,19 @@ impl DnsOutboundRuntime {
                     ttl: mapper.ttl(),
                 },
             )),
-            DNS_TYPE_AAAA => Some(HijackResolution::NoData),
+            DNS_TYPE_AAAA => {
+                if !mapper.has_ipv6_pool() {
+                    Some(HijackResolution::NoData)
+                } else {
+                    Some(mapper.allocate_ipv6(&fake_domain).map_or(
+                        HijackResolution::ServerFailure,
+                        |address| HijackResolution::Answers {
+                            addresses: vec![IpAddr::V6(address)],
+                            ttl: mapper.ttl(),
+                        },
+                    ))
+                }
+            }
             _ => Some(HijackResolution::ServerFailure),
         }
     }

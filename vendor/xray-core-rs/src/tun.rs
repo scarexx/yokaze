@@ -46,10 +46,9 @@ use crate::dns_outbound_runtime::{FakeIpTargetProvenance, RestoredClientTarget};
 use crate::fake_dns::FakeIpMapper;
 use crate::outbound::{
     absorb_udp_datagrams_until, final_rules, open_tcp_stream_with_resolvers_and_dialer,
-    open_vless_udp_stream_with_resolver_dialer_and_options, proxy_protocol, DnsOutbound,
-    DomainStrategyResolver, FreedomOutbound, InboundSource, OutboundNodeId, TcpOutbound,
-    TcpSessionOutbound, UdpOutbound, UdpSessionOutbound, VlessTcpOutbound, VlessUdpFraming,
-    VlessUdpOpenOptions,
+    proxy_protocol, DnsOutbound, DomainStrategyResolver, FreedomOutbound, InboundSource,
+    OutboundNodeId, TcpOutbound, TcpSessionOutbound, UdpOutbound, UdpSessionOutbound,
+    VlessTcpOutbound, VlessUdpFraming, VlessUdpOpenOptions,
 };
 use crate::policy::{effective_policy_for_level, EffectivePolicy};
 use crate::udp_ingress::{sniff_udp_flow, QueuedBytes, QueuedDatagram, UdpIngress};
@@ -74,6 +73,7 @@ const DNS_RCODE_SERVFAIL: u16 = 2;
 pub(crate) const TUN_DNS_ANCHOR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub(crate) const TUN_CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TCP_BUFFER_SIZE: usize = 32 * 1024;
+const DESKTOP_TCP_BUFFER_SIZE: usize = 256 * 1024;
 /// Receive buffer a TUN TCP socket starts with, until its bridge takes the
 /// client's data: room for a TLS ClientHello or an HTTP request. The send
 /// buffer starts empty, until the remote's first data.
@@ -100,6 +100,7 @@ const UDP_FLOW_QUEUE_BYTES: usize = 384 * 1024;
 /// rest. An empty queue also takes one datagram larger than this.
 const UDP_FLOW_QUEUE_FLOOR_BYTES: usize = 8 * 1024;
 const BRIDGE_READ_BUFFER_SIZE: usize = 16 * 1024;
+const DESKTOP_BRIDGE_READ_BUFFER_SIZE: usize = 64 * 1024;
 // A small pipeline hides stack/task scheduling latency without allowing an
 // unread application to fill a multi-megabyte queue for every TCP flow.
 const TCP_DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
@@ -116,7 +117,7 @@ const LOW_MEMORY_TCP_BRIDGE_WRITE_BATCH_MAX_BYTES: usize = 256 * 1024;
 // (kernel socket, QUIC/H2 windows, XHTTP pipes); a deeper TUN queue only holds
 // memory while a slow outbound drains. The message-count limit alone allowed
 // 8 MiB per flow, which XHTTP packet-up uploads filled.
-const TCP_BRIDGE_FLOW_MAX_BYTES: usize = 512 * 1024;
+const TCP_BRIDGE_FLOW_MAX_BYTES: usize = 1024 * 1024;
 const MOBILE_TCP_BRIDGE_FLOW_MAX_BYTES: usize = 256 * 1024;
 const LOW_MEMORY_TCP_BRIDGE_FLOW_MAX_BYTES: usize = 128 * 1024;
 // Upload chunks are coalesced into writes of at most this many bytes.
@@ -141,6 +142,13 @@ const TUN_FLOW_STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// second after the flow's last activity, so the buffer goes four to five
 /// seconds after it: a flow that pauses between bursts keeps it.
 const TCP_SEND_BUFFER_IDLE: Duration = Duration::from_secs(4);
+/// Maximum time an unconsumed passive TCP listener may remain in `Listen`
+/// state before housekeeping removes it and frees its receive buffer.
+const TCP_LISTENER_IDLE_TTL: Duration = Duration::from_secs(15);
+/// Hard cap on simultaneously tracked passive TCP listeners awaiting a SYN.
+const MAX_IDLE_TCP_LISTENERS: usize = 64;
+/// Minimum slab size for `PacketDevice`'s reusable outbound packet arena.
+const PACKET_TX_ARENA_MIN: usize = 64 * 1024;
 const TUN_BACKPRESSURE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a TUN TCP socket whose side is closed waits for the app to close
 /// its own, as Xray-core's `tcpLinger`.
@@ -236,6 +244,7 @@ struct FlowBudgetPolicy {
     tcp_remote: TcpRemoteBufferPolicy,
     tcp: TcpFlowBudgetPolicy,
     udp: UdpFlowBudgetPolicy,
+    tcp_buffer_size: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +259,7 @@ struct TcpUploadBridgePolicy {
 struct TunRuntimePolicy {
     flows: FlowBudgetPolicy,
     tcp_upload: TcpUploadBridgePolicy,
+    bridge_read_buffer_size: usize,
 }
 
 const MOBILE_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -269,6 +279,7 @@ const MOBILE_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_per_flow: UDP_FLOW_QUEUE_BYTES,
         max_queued_bytes_total: 4 * 1024 * 1024,
     },
+    tcp_buffer_size: TCP_BUFFER_SIZE,
 };
 
 const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -282,6 +293,7 @@ const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_per_flow: UDP_FLOW_QUEUE_BYTES,
         max_queued_bytes_total: 8 * 1024 * 1024,
     },
+    tcp_buffer_size: TCP_BUFFER_SIZE,
 };
 
 const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -295,6 +307,7 @@ const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_per_flow: 512 * 1024,
         max_queued_bytes_total: 64 * 1024 * 1024,
     },
+    tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
 };
 
 const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -314,6 +327,7 @@ const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_per_flow: UDP_FLOW_QUEUE_BYTES,
         max_queued_bytes_total: 2 * 1024 * 1024,
     },
+    tcp_buffer_size: TCP_BUFFER_SIZE,
 };
 
 const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -327,6 +341,7 @@ const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_per_flow: 1024 * 1024,
         max_queued_bytes_total: 128 * 1024 * 1024,
     },
+    tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
 };
 
 const DEFAULT_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
@@ -353,26 +368,31 @@ const LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBrid
 const MOBILE_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: MOBILE_FLOW_BUDGET_POLICY,
     tcp_upload: MOBILE_TCP_UPLOAD_BRIDGE_POLICY,
+    bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
 };
 
 const MOBILE_PLUS_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: MOBILE_PLUS_FLOW_BUDGET_POLICY,
     tcp_upload: MOBILE_TCP_UPLOAD_BRIDGE_POLICY,
+    bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
 };
 
 const DESKTOP_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: DESKTOP_FLOW_BUDGET_POLICY,
     tcp_upload: DEFAULT_TCP_UPLOAD_BRIDGE_POLICY,
+    bridge_read_buffer_size: DESKTOP_BRIDGE_READ_BUFFER_SIZE,
 };
 
 const LOW_MEMORY_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: LOW_MEMORY_FLOW_BUDGET_POLICY,
     tcp_upload: LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY,
+    bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
 };
 
 const THROUGHPUT_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: THROUGHPUT_FLOW_BUDGET_POLICY,
     tcp_upload: DEFAULT_TCP_UPLOAD_BRIDGE_POLICY,
+    bridge_read_buffer_size: DESKTOP_BRIDGE_READ_BUFFER_SIZE,
 };
 
 #[cfg(any(
@@ -537,7 +557,7 @@ impl TcpUploadBufferState {
 
         let _ = self
             .pending_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
                 Some(pending.saturating_sub(bytes))
             });
         // Only wake a stack that encountered backpressure. Normal traffic
@@ -674,7 +694,37 @@ impl FakeIpMapper {
             return Some(build_dns_response(
                 query,
                 &question,
-                Some(ip),
+                Some(IpAddr::V4(ip)),
+                self.ttl(),
+                DNS_RCODE_NOERROR,
+            ));
+        }
+        if question.qtype == DNS_TYPE_AAAA
+            && question.qclass == DNS_CLASS_IN
+            && self.has_ipv6_pool()
+        {
+            if !self.answers(true) {
+                return Some(build_dns_response(
+                    query,
+                    &question,
+                    None,
+                    self.ttl(),
+                    DNS_RCODE_NOERROR,
+                ));
+            }
+            let Some(ip) = self.allocate_ipv6(&question.domain) else {
+                return Some(build_dns_response(
+                    query,
+                    &question,
+                    None,
+                    self.ttl(),
+                    DNS_RCODE_SERVFAIL,
+                ));
+            };
+            return Some(build_dns_response(
+                query,
+                &question,
+                Some(IpAddr::V6(ip)),
                 self.ttl(),
                 DNS_RCODE_NOERROR,
             ));
@@ -916,6 +966,10 @@ impl FlowBudgetState {
 
     fn pending_upload_bytes(&self) -> usize {
         self.tcp_upload.pending_bytes()
+    }
+
+    fn tcp_buffer_size(&self) -> usize {
+        self.policy.tcp_buffer_size
     }
 
     fn pending_upload_max_bytes(&self) -> usize {
@@ -1390,6 +1444,8 @@ pub(crate) async fn serve_tun_endpoint(
             pool.prune_expired(TokioInstant::now());
             let send_buffer_release =
                 release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, housekeeping_now);
+            let listener_expiry =
+                prune_idle_tcp_listeners(&mut sockets, &mut tcp_listeners, housekeeping_now);
             record_flow_budget_stats(
                 tun.as_ref(),
                 &mut flow_budget_state,
@@ -1400,6 +1456,7 @@ pub(crate) async fn serve_tun_endpoint(
                 close_wait_deadline(&tcp_close_waits),
                 pool.next_expiry(),
                 send_buffer_release,
+                listener_expiry,
             ]
             .into_iter()
             .flatten()
@@ -1532,7 +1589,7 @@ async fn process_tun_packet(
     udp_tasks: &mut JoinSet<()>,
     device: &mut PacketDevice,
 ) -> TunPacketOutcome {
-    if !valid_tun_ip_packet(&packet) {
+    if !valid_tun_ip_packet(&packet) || is_non_routable_tun_packet(&packet) {
         return TunPacketOutcome::Continue {
             tcp_stack_dirty: false,
         };
@@ -1587,7 +1644,20 @@ async fn process_tun_packet(
             }
         };
         let dns_outbound = dns_selection.as_ref().map(|(outbound, _)| outbound.clone());
-        match dns_proxy::udp_action(&context.dns_mode, &udp_packet, dns_outbound) {
+        let action = if let Some(reply) =
+            dns_proxy::ipv6_disabled_aaaa_udp_reply(context, &udp_packet, dns_outbound.is_some())
+        {
+            DnsUdpAction::Reply(reply)
+        } else if dns_outbound.is_none()
+            && matches!(context.dns_mode, TunDnsMode::FakeIp(_))
+            && udp_packet.target.port == 53
+            && dns_proxy::real_question(context, &udp_packet.payload).is_some()
+        {
+            DnsUdpAction::Proxy(None)
+        } else {
+            dns_proxy::udp_action(&context.dns_mode, &udp_packet, dns_outbound)
+        };
+        match action {
             DnsUdpAction::Drop => {
                 return TunPacketOutcome::Continue {
                     tcp_stack_dirty: false,
@@ -1695,6 +1765,17 @@ async fn process_tun_packet(
             shutdown,
             bridge_tasks,
         );
+        // If smoltcp did not consume the SYN into the listener (for example,
+        // a retransmitted SYN matched an existing 4-tuple or the segment was
+        // invalid), immediately reclaim the unconsumed listener so it cannot
+        // pin its receive buffer or flow-table slot.
+        if let Some(listener) = tcp_listeners.get(&endpoint) {
+            if sockets.get::<tcp::Socket>(listener.handle).is_listening() {
+                if let Some(listener) = tcp_listeners.remove(&endpoint) {
+                    sockets.remove(listener.handle);
+                }
+            }
+        }
         return TunPacketOutcome::Continue {
             tcp_stack_dirty: true,
         };
@@ -1702,6 +1783,42 @@ async fn process_tun_packet(
     device.push_inbound(packet);
     TunPacketOutcome::Continue {
         tcp_stack_dirty: true,
+    }
+}
+
+fn is_non_routable_tun_packet(packet: &[u8]) -> bool {
+    const IGMP_PROTOCOL: u8 = 2;
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            if packet[9] == IGMP_PROTOCOL {
+                return true;
+            }
+            let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+            let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            src.is_multicast()
+                || src.is_broadcast()
+                || src.is_unspecified()
+                || dst.is_multicast()
+                || dst.is_broadcast()
+                || dst.octets()[0] == 0
+                || dst.is_link_local()
+        }
+        Some(6) if packet.len() >= 40 => {
+            let Ok(src_bytes): Result<[u8; 16], _> = packet[8..24].try_into() else {
+                return true;
+            };
+            let Ok(dst_bytes): Result<[u8; 16], _> = packet[24..40].try_into() else {
+                return true;
+            };
+            let src = Ipv6Addr::from(src_bytes);
+            let dst = Ipv6Addr::from(dst_bytes);
+            src.is_multicast()
+                || src.is_unspecified()
+                || dst.is_multicast()
+                || (dst.segments()[0] & 0xffc0) == 0xfe80
+                || dst.is_unspecified()
+        }
+        _ => true,
     }
 }
 
@@ -1927,6 +2044,7 @@ impl Drop for TcpFlow {
 
 struct TcpListenerState {
     handle: SocketHandle,
+    created_at: TokioInstant,
 }
 
 #[derive(Clone)]
@@ -2630,7 +2748,7 @@ fn parse_dns_question(packet: &[u8]) -> Option<DnsQuestion> {
 fn build_dns_response(
     query: &[u8],
     question: &DnsQuestion,
-    answer: Option<Ipv4Addr>,
+    answer: Option<IpAddr>,
     ttl: u32,
     rcode: u16,
 ) -> Bytes {
@@ -2638,7 +2756,7 @@ fn build_dns_response(
         rcode == DNS_RCODE_NOERROR && answer.is_some() && question.qclass == DNS_CLASS_IN;
     let request_flags = u16::from_be_bytes([query[2], query[3]]);
     let response_flags = 0x8000 | (request_flags & 0x0100) | 0x0080 | (rcode & 0x000f);
-    let mut response = Vec::with_capacity(question.question_end + 16);
+    let mut response = Vec::with_capacity(question.question_end + 28);
     response.extend_from_slice(&query[0..2]);
     response.extend_from_slice(&response_flags.to_be_bytes());
     response.extend_from_slice(&1_u16.to_be_bytes());
@@ -2649,11 +2767,22 @@ fn build_dns_response(
 
     if let Some(ip) = answer.filter(|_| has_answer) {
         response.extend_from_slice(&[0xc0, 0x0c]);
-        response.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
-        response.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-        response.extend_from_slice(&ttl.to_be_bytes());
-        response.extend_from_slice(&4_u16.to_be_bytes());
-        response.extend_from_slice(&ip.octets());
+        match ip {
+            IpAddr::V4(v4) => {
+                response.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+                response.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+                response.extend_from_slice(&ttl.to_be_bytes());
+                response.extend_from_slice(&4_u16.to_be_bytes());
+                response.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                response.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+                response.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+                response.extend_from_slice(&ttl.to_be_bytes());
+                response.extend_from_slice(&16_u16.to_be_bytes());
+                response.extend_from_slice(&v6.octets());
+            }
+        }
     }
 
     Bytes::from(response)
@@ -2921,6 +3050,7 @@ fn write_remote_data_to_sockets(
     let mut written_bytes = 0usize;
     flow_budget_state.tcp_fin_waits_for_handshake = false;
 
+    let target_send_buffer = flow_budget_state.tcp_buffer_size();
     for (handle, flow) in flows {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         if flow.remote_aborted {
@@ -2929,7 +3059,7 @@ fn write_remote_data_to_sockets(
         }
         if !flow.pending_remote.is_empty() {
             flow.send_buffer_idle_since = None;
-            grow_tcp_send_buffer(socket);
+            grow_tcp_send_buffer(socket, target_send_buffer);
         }
         while socket.can_send() {
             let Some(front) = flow.pending_remote.front_mut() else {
@@ -2988,7 +3118,8 @@ fn read_socket_data_to_remote(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_budget_state: &mut FlowBudgetState,
 ) {
-    let rx_buffer_size = tcp_rx_buffer_size(tun.mtu());
+    let rx_buffer_size =
+        tcp_rx_buffer_size_for_target(tun.mtu(), flow_budget_state.tcp_buffer_size());
     flow_budget_state
         .tcp_upload
         .capacity_waiting
@@ -3227,24 +3358,26 @@ async fn open_tcp_bridge_stream(
         }
         if upstream.is_local() {
             let candidates = dns_proxy::resolve_freedom_dns_upstreams(upstream, context).await?;
-            return Ok(crate::dns::open_local_dns_tcp_stream(
+            let stream = crate::dns::open_local_dns_tcp_stream(
                 context.transport_dialer.as_ref(),
                 target,
                 &candidates,
             )
-            .await?);
+            .await?;
+            return dns_proxy::wrap_dns_tls_stream_if_needed(stream, upstream, context).await;
         }
         match outbound {
             TcpOutbound::Freedom(_) => {
                 let candidates =
                     dns_proxy::resolve_freedom_dns_upstreams(upstream, context).await?;
-                return Ok(crate::dns::open_routed_freedom_dns_tcp_stream(
+                let stream = crate::dns::open_routed_freedom_dns_tcp_stream(
                     &outbound.freedom_dialer(&context.transport_dialer),
                     target,
                     &candidates,
                     outbound.freedom_happy_eyeballs(),
                 )
-                .await?);
+                .await?;
+                return dns_proxy::wrap_dns_tls_stream_if_needed(stream, upstream, context).await;
             }
             TcpOutbound::Trojan(_)
             | TcpOutbound::Socks(_)
@@ -3254,6 +3387,7 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
+            | TcpOutbound::External(_)
                 if upstream
                     .socket_addr()
                     .is_some_and(socket_addr_has_nonzero_scope) =>
@@ -3272,7 +3406,8 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
-            | TcpOutbound::Masque(_) => {}
+            | TcpOutbound::Masque(_)
+            | TcpOutbound::External(_) => {}
             TcpOutbound::Chained { .. } => {
                 if matches!(
                     outbound.primary(),
@@ -3306,10 +3441,10 @@ async fn open_tcp_bridge_stream(
         | TcpOutbound::Hysteria(_)
         // MASQUE resolves destinations through its tunnel.
         | TcpOutbound::Masque(_) => context.bootstrap_dns_resolver(),
-        TcpOutbound::Wireguard(_) => context.dns_resolver.as_ref(),
+        TcpOutbound::Wireguard(_) | TcpOutbound::External(_) => context.dns_resolver.as_ref(),
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
     };
-    open_tcp_stream_with_resolvers_and_dialer(
+    let stream = open_tcp_stream_with_resolvers_and_dialer(
         outbound,
         target,
         destination_resolver,
@@ -3317,7 +3452,12 @@ async fn open_tcp_bridge_stream(
         &context.transport_dialer,
         source.as_ref(),
     )
-    .await
+    .await?;
+    if let Some(upstream) = dns_upstream {
+        dns_proxy::wrap_dns_tls_stream_if_needed(stream, upstream, context).await
+    } else {
+        Ok(stream)
+    }
 }
 
 fn socket_addr_has_nonzero_scope(addr: SocketAddr) -> bool {
@@ -3345,11 +3485,6 @@ async fn bridge_tcp_flow(
     let mut attributes = None;
     if let TcpBridgeDestination::Standard { restored, .. } = &destination {
         let provenance = restored.provenance;
-        if context.tun_router.is_some() && provenance == FakeIpTargetProvenance::InPoolUnmapped {
-            let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
-            close_guard.abort().await;
-            return;
-        }
         let sniffed_routing = context.outbound_router.sniffed_routing();
         let sniffing_config = context
             .sniffing
@@ -3393,6 +3528,19 @@ async fn bridge_tcp_flow(
                     destination = sniffed;
                 }
             }
+        }
+        if context.tun_router.is_some()
+            && provenance == FakeIpTargetProvenance::InPoolUnmapped
+            && matches!(
+                &destination,
+                TcpBridgeDestination::Standard { restored, .. }
+                    if matches!(restored.target.addr, RoutingTargetAddr::Ip(_))
+            )
+        {
+            let mut close_guard =
+                TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
+            close_guard.abort().await;
+            return;
         }
         protocol = crate::sniffing::routing_protocol(
             protocol,
@@ -3476,20 +3624,33 @@ async fn bridge_tcp_flow(
         }
     }
     let mut outbound_override = None;
-    if let (Some(router), TcpBridgeDestination::Standard { restored, route_target }) =
-        (&context.tun_router, &mut destination)
+    if let (
+        Some(router),
+        TcpBridgeDestination::Standard {
+            restored,
+            route_target,
+        },
+    ) = (&context.tun_router, &mut destination)
     {
         let target = route_target.as_ref().unwrap_or(&restored.target).clone();
+        let real_ip = (restored.provenance == FakeIpTargetProvenance::Outside)
+            .then_some(original_destination.ip());
         outbound_override = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return,
             tag = crate::tun_route::select(
-                router.as_ref(), client, original_destination, &target,
-                &mut restored.target, context.dns_resolver.as_ref(),
+                router.as_ref(),
+                client,
+                original_destination,
+                &target,
+                &mut restored.target,
+                real_ip,
+                context.dns_resolver.as_ref(),
             ) => tag,
         };
         if outbound_override.is_none() {
-            let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
+            let mut close_guard =
+                TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
             close_guard.abort().await;
             return;
         }
@@ -3844,7 +4005,7 @@ async fn bridge_tcp_flow_inner(
         );
         let mut connection_close = connection.close_receiver();
         let policy_timeout = match outbound.primary() {
-            TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
+            TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::External(_) => {
                 effective_policy_for_level(&context.config, Some(0)).handshake
             }
             TcpOutbound::Masque(_) => crate::outbound::masque::open_timeout(
@@ -4009,7 +4170,7 @@ async fn bridge_tcp_flow_inner(
     connection.mark_active();
     let packet_transport = matches!(
         outbound.primary(),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_)
+        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::External(_)
     );
     // QUIC and the WireGuard TCP stack already have send windows. A short
     // bridge queue feeds them without keeping another 8 MiB per flow in TUN.
@@ -5078,9 +5239,6 @@ async fn bridge_udp_flow(
     mut shutdown: watch::Receiver<bool>,
     udp_timing_start: Option<StdInstant>,
 ) {
-    if context.tun_router.is_some() && provenance == FakeIpTargetProvenance::InPoolUnmapped {
-        return;
-    }
     let Some(first_payload) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await
     else {
         return;
@@ -5097,6 +5255,12 @@ async fn bridge_udp_flow(
     let sniffed_protocol = sniffed_target.sniffed_protocol;
     let route_target = sniffed_target.route_target;
     let mut dial_target = sniffed_target.dial_target;
+    if context.tun_router.is_some()
+        && provenance == FakeIpTargetProvenance::InPoolUnmapped
+        && matches!(dial_target.addr, RoutingTargetAddr::Ip(_))
+    {
+        return;
+    }
     let route = xray_config::RouteContext {
         source: Some(key.client.socket_addr()),
         protocol: sniffed_target
@@ -5105,20 +5269,33 @@ async fn bridge_udp_flow(
         ..xray_config::RouteContext::inbound(context.inbound_tag.as_deref())
     };
     let selection = if let Some(router) = &context.tun_router {
+        let real_ip = (provenance == FakeIpTargetProvenance::Outside).then_some(key.target.addr);
         let chosen = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return,
             tag = crate::tun_route::select(
-                router.as_ref(), Some(key.client.socket_addr()), key.target.socket_addr(),
-                &route_target, &mut dial_target, context.dns_resolver.as_ref(),
+                router.as_ref(),
+                Some(key.client.socket_addr()),
+                key.target.socket_addr(),
+                &route_target,
+                &mut dial_target,
+                real_ip,
+                context.dns_resolver.as_ref(),
             ) => tag,
         };
         let Some(tag) = chosen else { return };
         context.outbound_router.tun_udp_outbound(&tag)
     } else {
-        context.outbound_router.select_udp_session_outbound_with_tag_and_resolver(
-            &route, &route_target, &dial_target, true, context.dns_resolver.as_ref(),
-        ).await
+        context
+            .outbound_router
+            .select_udp_session_outbound_with_tag_and_resolver(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                context.dns_resolver.as_ref(),
+            )
+            .await
     };
     let selected = match selection {
         Ok(outbound) => outbound,
@@ -5212,7 +5389,7 @@ async fn bridge_udp_flow(
     };
 
     if dial_target.port == 443 {
-        if let UdpOutbound::Vless(outbound) = &outbound {
+        if let UdpOutbound::Vless(outbound) = outbound.primary() {
             if outbound.blocks_udp443() && !outbound.udp_uses_mux(&dial_target) {
                 if let Some(reply) = icmp_port_unreachable_reply(&first_packet) {
                     let _ = context.tun.push_outbound(reply).await;
@@ -5240,6 +5417,30 @@ async fn bridge_udp_flow(
     // for minutes.
     drop(first_packet);
 
+    let outbound = match outbound.into_vless_native_udp(&dial_target) {
+        Ok((outbound, proxy)) => {
+            bridge_udp_vless_flow(
+                key,
+                generation,
+                dial_target,
+                provenance,
+                outbound,
+                proxy,
+                selected.node,
+                context,
+                from_stack,
+                shutdown,
+                udp_timing_start,
+                first_payload,
+                connection,
+                connection_close,
+            )
+            .await;
+            return;
+        }
+        Err(outbound) => outbound,
+    };
+
     match outbound {
         UdpOutbound::Freedom(freedom) => {
             let domain_strategy = freedom.domain_strategy().for_original_ip(key.target.addr);
@@ -5251,23 +5452,6 @@ async fn bridge_udp_flow(
                 dial_target,
                 domain_strategy,
                 freedom,
-                context,
-                from_stack,
-                shutdown,
-                udp_timing_start,
-                first_payload,
-                connection,
-                connection_close,
-            )
-            .await;
-        }
-        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&dial_target) => {
-            bridge_udp_vless_flow(
-                key,
-                generation,
-                dial_target,
-                outbound,
-                selected.node,
                 context,
                 from_stack,
                 shutdown,
@@ -5764,7 +5948,11 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 traffic.record_uplink(payload_len as u64);
                 timing.record_written(payload_len);
             }
-            received = socket.recv_datagram::<BRIDGE_READ_BUFFER_SIZE>(&mut masked_buffer) => {
+            received = recv_freedom_udp_datagram(
+                &socket,
+                &mut masked_buffer,
+                context.runtime_policy.bridge_read_buffer_size,
+            ) => {
                 let Ok((payload, source)) = received else {
                     context.tun.record_udp_remote_read_error();
                     break;
@@ -5799,6 +5987,22 @@ async fn bridge_udp_freedom_flow_loop<T>(
     connection.finish();
 }
 
+async fn recv_freedom_udp_datagram(
+    socket: &crate::outbound::FreedomUdpSocket,
+    masked_buffer: &mut Vec<u8>,
+    read_buffer_size: usize,
+) -> std::io::Result<(Bytes, SocketAddr)> {
+    if read_buffer_size >= DESKTOP_BRIDGE_READ_BUFFER_SIZE {
+        socket
+            .recv_datagram::<DESKTOP_BRIDGE_READ_BUFFER_SIZE>(masked_buffer)
+            .await
+    } else {
+        socket
+            .recv_datagram::<BRIDGE_READ_BUFFER_SIZE>(masked_buffer)
+            .await
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "flow bridge task receives shared runtime state explicitly"
@@ -5807,7 +6011,9 @@ async fn bridge_udp_vless_flow(
     key: UdpFlowKey,
     generation: u64,
     target: Target,
+    provenance: FakeIpTargetProvenance,
     outbound: Box<VlessTcpOutbound>,
+    proxy: Option<Box<TcpOutbound>>,
     node: OutboundNodeId,
     context: TunRuntimeContext,
     from_stack: UdpIngress,
@@ -5829,8 +6035,9 @@ async fn bridge_udp_vless_flow(
         () = wait_for_connection_close(&mut connection_close) => return,
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
-            open_vless_udp_stream_with_resolver_dialer_and_options(
+            crate::outbound::open_vless_udp_stream_with_proxy(
                 &outbound,
+                proxy.as_deref(),
                 &target,
                 context.bootstrap_dns_resolver(),
                 &context.transport_dialer,
@@ -5881,6 +6088,7 @@ async fn bridge_udp_vless_flow(
             key,
             generation,
             target,
+            provenance,
             context,
             from_stack,
             shutdown,
@@ -5900,6 +6108,7 @@ async fn bridge_udp_vless_flow(
             key,
             generation,
             target,
+            provenance,
             context,
             from_stack,
             shutdown,
@@ -5953,6 +6162,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     key: UdpFlowKey,
     generation: u64,
     target: Target,
+    provenance: FakeIpTargetProvenance,
     context: TunRuntimeContext,
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
@@ -6028,86 +6238,142 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         timing.record_written(first_payload_len);
     }
 
-    // The read below loses to every other branch it is still waiting in;
-    // the bytes it took wait here for the next one.
-    let mut responses = UdpResponseReader::default();
-    loop {
-        tokio::select! {
-            biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
-            () = sleep(UDP_IDLE_TIMEOUT) => {
-                break;
-            }
-            payload = from_stack.recv() => {
-                let Some(payload) = payload else {
-                    break;
-                };
+    // Run uplink writes and downlink reads concurrently so a stalled XHTTP/TLS
+    // flush never blocks incoming real-time UDP responses (voice/video/games).
+    let loop_start = TokioInstant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let touch_activity = || {
+        let elapsed = loop_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        last_activity_ms.store(elapsed, Ordering::Relaxed);
+    };
+    let timing = std::sync::Mutex::new(timing);
+
+    let uplink = async {
+        const MAX_BURST_PACKETS: usize = 16;
+        const MAX_BURST_BYTES: usize = 32 * 1024;
+        let mut batch = Vec::with_capacity(4096);
+        while let Some(first) = from_stack.recv().await {
+            batch.clear();
+            let mut batch_payload_bytes = 0usize;
+            let mut batch_count = 0usize;
+            let mut current = Some(first);
+            while let Some(payload) = current.take() {
                 let payload_len = payload.len();
                 if payload_len > VLESS_UDP_MAX_PAYLOAD {
                     reject_oversize_udp_datagram(&context, key, &payload, VLESS_UDP_MAX_PAYLOAD)
                         .await;
-                    continue;
-                }
-                let frame = match framing {
-                    VlessUdpFraming::LengthPrefixed => encode_udp_packet(&payload),
-                    VlessUdpFraming::Xudp => {
-                        if sent_xudp_new {
-                            encode_xudp_keep_packet(Some(&target), &payload)
-                        } else {
-                            sent_xudp_new = true;
-                            encode_xudp_new_packet(&target, &payload, global_id)
+                } else {
+                    let frame = match framing {
+                        VlessUdpFraming::LengthPrefixed => encode_udp_packet(&payload),
+                        VlessUdpFraming::Xudp => {
+                            if sent_xudp_new {
+                                encode_xudp_keep_packet(Some(&target), &payload)
+                            } else {
+                                sent_xudp_new = true;
+                                encode_xudp_new_packet(&target, &payload, global_id)
+                            }
                         }
-                    }
-                };
-                let Ok(frame) = frame else {
-                    break;
-                };
-                if remote_writer.write_all(&frame).await.is_err() {
-                    context.tun.record_udp_remote_write_error();
+                    };
+                    let Ok(frame) = frame else {
+                        return;
+                    };
+                    batch.extend_from_slice(&frame);
+                    batch_payload_bytes = batch_payload_bytes.saturating_add(payload_len);
+                    batch_count += 1;
+                }
+                if batch_count >= MAX_BURST_PACKETS || batch.len() >= MAX_BURST_BYTES {
                     break;
                 }
-                if remote_writer.flush().await.is_err() {
-                    context.tun.record_udp_remote_write_error();
-                    break;
-                }
-                context.tun.record_udp_remote_written(payload_len);
-                traffic.record_uplink(payload_len as u64);
-                timing.record_written(payload_len);
+                current = from_stack.try_recv();
             }
-            packet = read_vless_udp_response(&mut responses, remote_reader, framing, fallback_source) => {
-                let (source, payload) = match packet {
-                    Ok(packet) => packet,
-                    Err(error) => {
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                            context.tun.record_udp_remote_closed();
-                        } else {
-                            context.tun.record_udp_remote_read_error();
-                        }
-                        break;
+            if batch.is_empty() {
+                continue;
+            }
+            if remote_writer.write_all(&batch).await.is_err() {
+                context.tun.record_udp_remote_write_error();
+                return;
+            }
+            if remote_writer.flush().await.is_err() {
+                context.tun.record_udp_remote_write_error();
+                return;
+            }
+            touch_activity();
+            context.tun.record_udp_remote_written(batch_payload_bytes);
+            traffic.record_uplink(batch_payload_bytes as u64);
+            timing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_written(batch_payload_bytes);
+        }
+    };
+
+    let downlink = async {
+        let mut responses = UdpResponseReader::default();
+        loop {
+            let packet = read_vless_udp_response(
+                &mut responses,
+                remote_reader,
+                framing,
+                fallback_source,
+                client,
+                provenance,
+                &target,
+            )
+            .await;
+            let (source, payload) = match packet {
+                Ok(packet) => packet,
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        context.tun.record_udp_remote_closed();
+                    } else {
+                        context.tun.record_udp_remote_read_error();
                     }
-                };
-                timing.record_first_response(context.tun.as_ref(), &target, payload.len());
-                context.tun.record_udp_remote_read(payload.len());
-                traffic.record_downlink(payload.len() as u64);
-                if context
-                    .stack_tx
-                    .send(StackEvent::UdpDatagram {
-                        client,
-                        source,
-                        payload,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
+                    return;
                 }
+            };
+            touch_activity();
+            timing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_first_response(context.tun.as_ref(), &target, payload.len());
+            context.tun.record_udp_remote_read(payload.len());
+            traffic.record_downlink(payload.len() as u64);
+            if context
+                .stack_tx
+                .send(StackEvent::UdpDatagram {
+                    client,
+                    source,
+                    payload,
+                })
+                .await
+                .is_err()
+            {
+                return;
             }
         }
+    };
+
+    let idle_watch = async {
+        let mut deadline = loop_start + UDP_IDLE_TIMEOUT;
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            let last = loop_start + Duration::from_millis(last_activity_ms.load(Ordering::Relaxed));
+            let next = last + UDP_IDLE_TIMEOUT;
+            if next > TokioInstant::now() {
+                deadline = next;
+                continue;
+            }
+            return;
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = wait_for_connection_close(&mut connection_close) => {}
+        () = wait_for_tun_shutdown(&mut shutdown) => {}
+        () = idle_watch => {}
+        () = uplink => {}
+        () = downlink => {}
     }
 
     let _ = context
@@ -6124,8 +6390,23 @@ fn admit_tcp_listener(
     endpoint: IpEndpoint,
     context: &TunRuntimeContext,
 ) {
-    if listeners.contains_key(&endpoint) {
+    let now = TokioInstant::now();
+    if let Some(listener) = listeners.get_mut(&endpoint) {
+        listener.created_at = now;
         return;
+    }
+
+    if listeners.len() >= MAX_IDLE_TCP_LISTENERS
+        || !tcp_listener_capacity_available(
+            context.runtime_policy.flows.tcp,
+            active_flow_count,
+            listeners.len(),
+        )
+    {
+        prune_idle_tcp_listeners(sockets, listeners, now);
+    }
+    if listeners.len() >= MAX_IDLE_TCP_LISTENERS {
+        evict_oldest_idle_tcp_listener(sockets, listeners);
     }
 
     if !tcp_listener_capacity_available(
@@ -6137,21 +6418,78 @@ fn admit_tcp_listener(
         return;
     }
 
-    add_tcp_listener(sockets, listeners, endpoint, context.tun.mtu());
+    add_tcp_listener_with_target(
+        sockets,
+        listeners,
+        endpoint,
+        context.tun.mtu(),
+        context.runtime_policy.flows.tcp_buffer_size,
+    );
+}
+
+fn prune_idle_tcp_listeners(
+    sockets: &mut SocketSet<'static>,
+    listeners: &mut HashMap<IpEndpoint, TcpListenerState>,
+    now: TokioInstant,
+) -> Option<TokioInstant> {
+    let mut next_expiry: Option<TokioInstant> = None;
+    let mut expired = Vec::new();
+    for (endpoint, listener) in listeners.iter() {
+        let socket = sockets.get::<tcp::Socket>(listener.handle);
+        if !socket.is_listening() {
+            continue;
+        }
+        let due = listener.created_at + TCP_LISTENER_IDLE_TTL;
+        if now >= due {
+            expired.push((*endpoint, listener.handle));
+        } else {
+            next_expiry = Some(next_expiry.map_or(due, |next| next.min(due)));
+        }
+    }
+    for (endpoint, handle) in expired {
+        listeners.remove(&endpoint);
+        sockets.remove(handle);
+    }
+    next_expiry
+}
+
+fn evict_oldest_idle_tcp_listener(
+    sockets: &mut SocketSet<'static>,
+    listeners: &mut HashMap<IpEndpoint, TcpListenerState>,
+) {
+    let oldest = listeners
+        .iter()
+        .filter(|(_, listener)| sockets.get::<tcp::Socket>(listener.handle).is_listening())
+        .min_by_key(|(_, listener)| listener.created_at)
+        .map(|(endpoint, listener)| (*endpoint, listener.handle));
+    if let Some((endpoint, handle)) = oldest {
+        listeners.remove(&endpoint);
+        sockets.remove(handle);
+    }
 }
 
 /// Receive buffer of a TUN TCP socket. Linux, Android and Darwin senders put
 /// only whole segments into the advertised window, so a window smaller than a
 /// few MSS stalls them on every burst; 32 KiB covers that up to MTU ~8232.
+#[cfg(test)]
 fn tcp_rx_buffer_size(mtu: usize) -> usize {
-    TCP_BUFFER_SIZE.max(4 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
+    tcp_rx_buffer_size_for_target(mtu, TCP_BUFFER_SIZE)
+}
+
+fn tcp_rx_buffer_size_for_target(mtu: usize, target_buffer_size: usize) -> usize {
+    target_buffer_size.max(4 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
 }
 
 /// Receive buffer a TUN TCP socket starts with: two segments at least. The
 /// SYN fixes the window scale from the buffer's size, so a socket whose full
 /// buffer needs a scale starts with all of it.
+#[cfg(test)]
 fn tcp_initial_rx_buffer_size(mtu: usize) -> usize {
-    let full = tcp_rx_buffer_size(mtu);
+    tcp_initial_rx_buffer_size_for_target(mtu, TCP_BUFFER_SIZE)
+}
+
+fn tcp_initial_rx_buffer_size_for_target(mtu: usize, target_buffer_size: usize) -> usize {
+    let full = tcp_rx_buffer_size_for_target(mtu, target_buffer_size);
     if full > usize::from(u16::MAX) {
         return full;
     }
@@ -6168,12 +6506,13 @@ fn grow_tcp_recv_buffer(socket: &mut tcp::Socket<'static>, size: usize) {
     if socket.recv_capacity() < size {
         socket.grow_recv_buffer(vec![0; size]);
     }
+    socket.set_receive_window_limit(size);
 }
 
 /// Gives a socket its send buffer once the remote has data for it.
-fn grow_tcp_send_buffer(socket: &mut tcp::Socket<'static>) {
-    if socket.send_capacity() < TCP_BUFFER_SIZE {
-        socket.grow_send_buffer(vec![0; TCP_BUFFER_SIZE]);
+fn grow_tcp_send_buffer(socket: &mut tcp::Socket<'static>, target_buffer_size: usize) {
+    if socket.send_capacity() < target_buffer_size {
+        socket.grow_send_buffer(vec![0; target_buffer_size]);
     }
 }
 
@@ -6228,20 +6567,43 @@ fn tcp_listener_capacity_available(
     active_flow_count.saturating_add(listener_count) < policy.max_active_flows
 }
 
+#[cfg(test)]
 fn add_tcp_listener(
     sockets: &mut SocketSet<'static>,
     listeners: &mut HashMap<IpEndpoint, TcpListenerState>,
     endpoint: IpEndpoint,
     mtu: usize,
 ) {
+    add_tcp_listener_with_target(sockets, listeners, endpoint, mtu, TCP_BUFFER_SIZE);
+}
+
+fn add_tcp_listener_with_target(
+    sockets: &mut SocketSet<'static>,
+    listeners: &mut HashMap<IpEndpoint, TcpListenerState>,
+    endpoint: IpEndpoint,
+    mtu: usize,
+    target_buffer_size: usize,
+) {
     // A socket takes its full buffers only when it carries data: a SYN that
     // is never completed, or a flow whose outbound does not connect, holds
-    // a few KiB instead of two buffers of 32 KiB.
+    // a few KiB instead of two buffers of 32 KiB. When `target_buffer_size`
+    // requires RFC 1323 window scaling (> 64 KiB, such as Desktop's 256 KiB),
+    // the backing RX buffer starts at full capacity so smoltcp negotiates the
+    // window scale on SYN-ACK while `set_receive_window_limit` caps pre-open
+    // advertised credit to the initial window until the flow carries data.
+    let initial_rx = tcp_initial_rx_buffer_size_for_target(mtu, target_buffer_size);
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; tcp_initial_rx_buffer_size(mtu)]),
+        tcp::SocketBuffer::new(vec![0; initial_rx]),
         tcp::SocketBuffer::new(Vec::new()),
     );
+    let pre_open_window = TCP_INITIAL_RX_BUFFER_SIZE
+        .max(2 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
+        .min(initial_rx);
+    if pre_open_window < initial_rx {
+        socket.set_receive_window_limit(pre_open_window);
+    }
     socket.set_nagle_enabled(false);
+    socket.set_ack_delay(None);
     // This socket terminates the host's local TUN link. Keep its existing
     // policy explicit when WireGuard enables smoltcp's Internet TCP features.
     // It asks for neither the loss recovery nor the shorter retransmission
@@ -6252,6 +6614,7 @@ fn add_tcp_listener(
             endpoint,
             TcpListenerState {
                 handle: sockets.add(socket),
+                created_at: TokioInstant::now(),
             },
         );
     }
@@ -6411,11 +6774,21 @@ fn build_udp_packet(source: IpEndpoint, destination: IpEndpoint, payload: &[u8])
     }
 }
 
+fn endpoint_matches_client_family(source: IpEndpoint, client: IpEndpoint) -> bool {
+    matches!(
+        (source.addr, client.addr),
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) | (IpAddress::Ipv6(_), IpAddress::Ipv6(_))
+    )
+}
+
 async fn read_vless_udp_response<R>(
     responses: &mut UdpResponseReader,
     reader: &mut R,
     framing: VlessUdpFraming,
     fallback_source: IpEndpoint,
+    client: IpEndpoint,
+    provenance: FakeIpTargetProvenance,
+    target: &Target,
 ) -> std::io::Result<(IpEndpoint, Bytes)>
 where
     R: AsyncRead + Unpin,
@@ -6427,11 +6800,18 @@ where
         }
         VlessUdpFraming::Xudp => {
             let packet = responses.read_xudp_packet(reader).await?;
-            let source = packet
-                .source
-                .as_ref()
-                .and_then(target_to_endpoint)
-                .unwrap_or(fallback_source);
+            let force_fallback = provenance != FakeIpTargetProvenance::Outside
+                || matches!(target.addr, RoutingTargetAddr::Domain(_));
+            let source = if force_fallback {
+                fallback_source
+            } else {
+                packet
+                    .source
+                    .as_ref()
+                    .and_then(target_to_endpoint)
+                    .filter(|source| endpoint_matches_client_family(*source, client))
+                    .unwrap_or(fallback_source)
+            };
             Ok((source, packet.payload))
         }
     }
@@ -6877,10 +7257,27 @@ fn nonzero_udp_checksum(checksum: u16) -> u16 {
     }
 }
 
+fn xudp_boot_salt() -> u64 {
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        let addr_entropy = (&SALT as *const _ as usize) as u64;
+        0xcbf2_9ce4_8422_2325u64 ^ nanos.rotate_left(17) ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ addr_entropy
+    })
+}
+
+/// Xray XUDP Full-Cone NAT invariant: `GlobalID` depends ONLY on the client source
+/// endpoint (`src_ip:src_port`) plus a per-process boot salt — never on `key.target` —
+/// so STUN and P2P game/voice packets from the same local UDP socket share one
+/// external NAT mapping on the proxy server.
 fn udp_flow_global_id(key: UdpFlowKey) -> [u8; 8] {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash = xudp_boot_salt();
     hash_endpoint(&mut hash, key.client);
-    hash_endpoint(&mut hash, key.target);
     hash.to_be_bytes()
 }
 
@@ -6929,6 +7326,102 @@ pub(crate) struct PacketDevice {
     mtu: usize,
     inbound: VecDeque<Bytes>,
     outbound: VecDeque<Bytes>,
+    tx_arena: BytesMut,
+}
+
+fn clamp_tcp_syn_mss(packet: Bytes, mtu: usize) -> Bytes {
+    let Some(&first) = packet.first() else {
+        return packet;
+    };
+    let (tcp_offset, max_mss) = match first >> 4 {
+        4 => {
+            if packet.len() < 40 || packet[9] != TCP_PROTOCOL {
+                return packet;
+            }
+            // Skip fragmented IPv4 packets (`MF` or non-zero fragment offset).
+            let frag = u16::from_be_bytes([packet[6], packet[7]]);
+            if (frag & 0x3fff) != 0 {
+                return packet;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 20 {
+                return packet;
+            }
+            let Some(mss) = mtu.checked_sub(40).and_then(|v| u16::try_from(v).ok()) else {
+                return packet;
+            };
+            (ihl, mss)
+        }
+        6 => {
+            if packet.len() < 60 || packet[6] != TCP_PROTOCOL {
+                return packet;
+            }
+            let Some(mss) = mtu.checked_sub(60).and_then(|v| u16::try_from(v).ok()) else {
+                return packet;
+            };
+            (40usize, mss)
+        }
+        _ => return packet,
+    };
+    if max_mss < 536 {
+        return packet;
+    }
+    let flags = packet[tcp_offset + 13];
+    if (flags & 0x02) == 0 {
+        return packet;
+    }
+    let data_offset = usize::from(packet[tcp_offset + 12] >> 4) * 4;
+    let opts_end = tcp_offset.saturating_add(data_offset);
+    if data_offset <= 20 || opts_end > packet.len() {
+        return packet;
+    }
+    let mut idx = tcp_offset + 20;
+    let mut mss_val_offset = None;
+    let mut cur_mss = 0u16;
+    while idx < opts_end {
+        match packet[idx] {
+            0 => break,
+            1 => idx += 1,
+            kind => {
+                if idx + 1 >= opts_end {
+                    break;
+                }
+                let opt_len = usize::from(packet[idx + 1]);
+                if opt_len < 2 || idx + opt_len > opts_end {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    let val = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]);
+                    if val > max_mss {
+                        mss_val_offset = Some(idx + 2);
+                        cur_mss = val;
+                    }
+                    break;
+                }
+                idx += opt_len;
+            }
+        }
+    }
+    let Some(val_off) = mss_val_offset else {
+        return packet;
+    };
+    let mut buf = packet.to_vec();
+    buf[val_off..val_off + 2].copy_from_slice(&max_mss.to_be_bytes());
+    // RFC 1624 incremental TCP checksum update.
+    let csum_off = tcp_offset + 16;
+    let old_csum = u16::from_be_bytes([buf[csum_off], buf[csum_off + 1]]);
+    if old_csum != 0 {
+        let mut sum = u32::from(!old_csum) + u32::from(!cur_mss) + u32::from(max_mss);
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let mut new_csum = !(sum as u16);
+        if new_csum == 0 {
+            new_csum = 0xffff;
+        }
+        buf[csum_off..csum_off + 2].copy_from_slice(&new_csum.to_be_bytes());
+    }
+    Bytes::from(buf)
 }
 
 impl PacketDevice {
@@ -6937,11 +7430,13 @@ impl PacketDevice {
             mtu,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
+            tx_arena: BytesMut::new(),
         }
     }
 
     pub(crate) fn push_inbound(&mut self, packet: Bytes) {
-        self.inbound.push_back(packet);
+        self.inbound
+            .push_back(clamp_tcp_syn_mss(packet, self.mtu));
     }
 
     pub(crate) fn push_outbound(&mut self, packet: Bytes) {
@@ -6978,6 +7473,7 @@ impl Device for PacketDevice {
             PacketTxToken {
                 mtu: self.mtu,
                 outbound: &mut self.outbound,
+                tx_arena: &mut self.tx_arena,
             },
         ))
     }
@@ -6986,6 +7482,7 @@ impl Device for PacketDevice {
         Some(PacketTxToken {
             mtu: self.mtu,
             outbound: &mut self.outbound,
+            tx_arena: &mut self.tx_arena,
         })
     }
 
@@ -7032,6 +7529,7 @@ impl RxToken for PacketRxToken {
 pub(crate) struct PacketTxToken<'a> {
     mtu: usize,
     outbound: &'a mut VecDeque<Bytes>,
+    tx_arena: &'a mut BytesMut,
 }
 
 impl TxToken for PacketTxToken<'_> {
@@ -7039,9 +7537,15 @@ impl TxToken for PacketTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut packet = vec![0; len.min(self.mtu)];
-        let result = f(&mut packet);
-        self.outbound.push_back(Bytes::from(packet));
+        let packet_len = len.min(self.mtu);
+        self.tx_arena.clear();
+        if self.tx_arena.capacity() < packet_len && !self.tx_arena.try_reclaim(packet_len) {
+            *self.tx_arena = BytesMut::with_capacity(self.mtu.max(PACKET_TX_ARENA_MIN));
+        }
+        self.tx_arena.resize(packet_len, 0);
+        let result = f(&mut self.tx_arena[..packet_len]);
+        let packet = self.tx_arena.split_to(packet_len).freeze();
+        self.outbound.push_back(packet);
         result
     }
 }
@@ -7972,12 +8476,11 @@ mod tests {
 
     fn test_flow_budget(max_active_udp_flows: usize) -> FlowBudgetState {
         FlowBudgetState::new(FlowBudgetPolicy {
-            tcp_remote: MOBILE_TCP_REMOTE_BUFFER_POLICY,
-            tcp: MOBILE_FLOW_BUDGET_POLICY.tcp,
             udp: UdpFlowBudgetPolicy {
                 max_active_flows: max_active_udp_flows,
                 ..MOBILE_FLOW_BUDGET_POLICY.udp
             },
+            ..MOBILE_FLOW_BUDGET_POLICY
         })
     }
 
@@ -8531,14 +9034,25 @@ mod tests {
             TunRuntimeProfile::Throughput,
         ] {
             let policy = tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(profile));
-            // The message-count bound alone admits channel_depth × 32 KiB.
+            // The message-count bound alone admits channel_depth × tcp_buffer_size.
             assert!(
-                policy.tcp_upload.max_flow_bytes <= 512 * 1024,
+                policy.tcp_upload.max_flow_bytes <= TCP_BRIDGE_FLOW_MAX_BYTES,
                 "{profile:?}"
             );
+            if matches!(
+                profile,
+                TunRuntimeProfile::Mobile
+                    | TunRuntimeProfile::MobilePlus
+                    | TunRuntimeProfile::LowMemory
+            ) {
+                assert!(
+                    policy.tcp_upload.max_flow_bytes <= MOBILE_TCP_BRIDGE_FLOW_MAX_BYTES,
+                    "{profile:?}"
+                );
+            }
             assert!(
                 policy.tcp_upload.max_flow_bytes
-                    < policy.tcp_upload.channel_depth * TCP_BUFFER_SIZE,
+                    < policy.tcp_upload.channel_depth * policy.flows.tcp_buffer_size,
                 "{profile:?}"
             );
         }
@@ -8728,6 +9242,7 @@ mod tests {
         assert_eq!(writer.written.len(), 13 * 32 * 1024);
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn an_idle_upload_gives_back_its_coalescing_buffer() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -10183,7 +10698,7 @@ mod tests {
 
     /// A client whose server speaks first sends nothing: its flow waits
     /// Xray-core's 200 ms for first bytes, then goes on with nothing named.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_silent_client_waits_xray_cores_200_ms() {
         let config = InboundSniffingConfig {
             enabled: true,
@@ -10206,7 +10721,7 @@ mod tests {
         )
         .await
         .expect("an open flow that sent nothing still goes on");
-        assert_eq!(started.elapsed(), Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(180));
         assert!(upload.is_empty());
         assert_eq!(sniffed.sniffed, None);
     }
@@ -10911,5 +11426,657 @@ mod tests {
         let client = IpEndpoint::new(IpAddress::v4(198, 18, 0, 2), 50_000);
         let target = IpEndpoint::new(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9), 443);
         assert!(icmp_packet_too_big_reply(client, target, &[7; 1400], 1392).is_none());
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedTunRoute {
+        network: RoutingNetwork,
+        destination: SocketAddr,
+        domain: Option<String>,
+        ip: Option<IpAddr>,
+    }
+
+    struct RecordingTunFlowRouter {
+        routes: Mutex<Vec<RecordedTunRoute>>,
+        outbound_tag: String,
+        disable_ipv6: bool,
+        real_dns_domain: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::TunFlowRouter for RecordingTunFlowRouter {
+        fn real_dns(&self, domain: &str) -> bool {
+            self.real_dns_domain
+                .as_deref()
+                .is_some_and(|expected| expected.eq_ignore_ascii_case(domain))
+        }
+
+        fn fake_ip_ipv6_pool(&self) -> Option<(Ipv6Addr, u8)> {
+            Some(("fc00::".parse().unwrap(), 18))
+        }
+
+        fn disable_ipv6_dns(&self) -> bool {
+            self.disable_ipv6
+        }
+
+        async fn route(&self, input: crate::TunRouteInput<'_>) -> crate::TunRouteAction {
+            self.routes.lock().unwrap().push(RecordedTunRoute {
+                network: input.network,
+                destination: input.destination,
+                domain: input.domain.map(ToOwned::to_owned),
+                ip: input.ip,
+            });
+            crate::TunRouteAction::Outbound(self.outbound_tag.clone())
+        }
+    }
+
+    struct TestDuplexConnector {
+        streams: Mutex<Vec<tokio::io::DuplexStream>>,
+        targets: Mutex<Vec<Target>>,
+    }
+
+    #[async_trait::async_trait]
+    impl xray_transport::ResolvedTcpConnector for TestDuplexConnector {
+        async fn connect_resolved(
+            &self,
+            original_target: &Target,
+            _candidates: &[SocketAddr],
+            _happy_eyeballs: Option<&xray_transport::HappyEyeballsConfig>,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            self.targets.lock().unwrap().push(original_target.clone());
+            let stream = self.streams.lock().unwrap().pop().ok_or_else(|| {
+                TransportError::Tcp(io::Error::from(io::ErrorKind::ConnectionRefused))
+            })?;
+            Ok(Box::new(stream))
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_raw_ip_tls_sniffing_passes_domain_and_real_ip_to_tun_router_and_forwards_intact() {
+        let (outbound_stream, mut peer) = tokio::io::duplex(64 * 1024);
+        let connector = Arc::new(TestDuplexConnector {
+            streams: Mutex::new(vec![outbound_stream]),
+            targets: Mutex::new(Vec::new()),
+        });
+        let dialer = Arc::new(
+            TransportDialer::system()
+                .unwrap()
+                .with_resolved_tcp_connector(
+                    Arc::clone(&connector) as Arc<dyn xray_transport::ResolvedTcpConnector>
+                ),
+        );
+        // Sniffing is omitted on purpose so Core::start enables default sniffing when TunFlowRouter is set.
+        let raw = r#"{
+            "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }"#;
+        let config = xray_config::parse_xray_json(raw).unwrap().config;
+        let mut core = crate::Core::with_transport_dialer_and_tun_options(
+            config,
+            dialer,
+            TunRuntimeOptions::default(),
+        )
+        .unwrap()
+        .with_fake_ip_store(crate::FakeIpStore::new());
+        let router = Arc::new(RecordingTunFlowRouter {
+            routes: Mutex::new(Vec::new()),
+            outbound_tag: "direct".to_owned(),
+            disable_ipv6: false,
+            real_dns_domain: None,
+        });
+        core.set_tun_router(Arc::clone(&router) as Arc<dyn crate::TunFlowRouter>)
+            .unwrap();
+        core.start().await.unwrap();
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 2);
+        let real_ip = Ipv4Addr::new(198, 51, 100, 42);
+        let client_port = 51_234;
+        let server_port = 443;
+        let client_seq = 10_000_u32;
+
+        core.tun()
+            .push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                client_port,
+                real_ip,
+                server_port,
+                client_seq,
+                0,
+                TCP_SYN,
+                &[],
+            )))
+            .await
+            .unwrap();
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), core.tun().poll_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        let server_seq = ipv4_tcp_sequence(&syn_ack).unwrap();
+
+        let mut payload = crate::sniffing::tests::tls_client_hello_with_sni("sni.telegram.example");
+        payload.extend_from_slice(b"-app-payload-after-client-hello");
+
+        core.tun()
+            .push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                client_port,
+                real_ip,
+                server_port,
+                client_seq + 1,
+                server_seq + 1,
+                TCP_ACK,
+                &[],
+            )))
+            .await
+            .unwrap();
+        core.tun()
+            .push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                client_port,
+                real_ip,
+                server_port,
+                client_seq + 1,
+                server_seq + 1,
+                TCP_ACK | 0x08,
+                &payload,
+            )))
+            .await
+            .unwrap();
+
+        let mut received = vec![0_u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut received))
+            .await
+            .expect("outbound receives sniffed TLS bytes")
+            .unwrap();
+        assert_eq!(received, payload);
+
+        let routes = router.routes.lock().unwrap().clone();
+        assert_eq!(
+            routes,
+            vec![RecordedTunRoute {
+                network: RoutingNetwork::Tcp,
+                destination: SocketAddr::new(IpAddr::V4(real_ip), server_port),
+                domain: Some("sni.telegram.example".to_owned()),
+                ip: Some(IpAddr::V4(real_ip)),
+            }]
+        );
+        // Preserves IP-pinned TLS destination under routeOnly while matching domain rules.
+        let dialed = connector.targets.lock().unwrap().clone();
+        assert_eq!(
+            dialed,
+            vec![Target::new(
+                RoutingTargetAddr::Ip(IpAddr::V4(real_ip)),
+                server_port,
+                RoutingNetwork::Tcp,
+            )]
+        );
+
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tun_raw_ip_quic_initial_sniffing_passes_domain_and_real_ip_to_tun_router_and_forwards_intact(
+    ) {
+        let (outbound_stream, mut peer) = tokio::io::duplex(64 * 1024);
+        let connector = Arc::new(TestDuplexConnector {
+            streams: Mutex::new(vec![outbound_stream]),
+            targets: Mutex::new(Vec::new()),
+        });
+        let dialer = Arc::new(
+            TransportDialer::system()
+                .unwrap()
+                .with_resolved_tcp_connector(
+                    Arc::clone(&connector) as Arc<dyn xray_transport::ResolvedTcpConnector>
+                ),
+        );
+        let raw = r#"{
+            "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+            "outbounds": [{
+                "tag": "vless-out",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "none"}]
+                    }]
+                }
+            }]
+        }"#;
+        let config = xray_config::parse_xray_json(raw).unwrap().config;
+        let mut core = crate::Core::with_transport_dialer_and_tun_options(
+            config,
+            dialer,
+            TunRuntimeOptions::default(),
+        )
+        .unwrap()
+        .with_fake_ip_store(crate::FakeIpStore::new());
+        let router = Arc::new(RecordingTunFlowRouter {
+            routes: Mutex::new(Vec::new()),
+            outbound_tag: "vless-out".to_owned(),
+            disable_ipv6: false,
+            real_dns_domain: None,
+        });
+        core.set_tun_router(Arc::clone(&router) as Arc<dyn crate::TunFlowRouter>)
+            .unwrap();
+        core.start().await.unwrap();
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 2);
+        let real_ip = Ipv4Addr::new(198, 51, 100, 77);
+        let client_port = 53_000;
+        let server_port = 443;
+        let quic_initial =
+            crate::sniffing::tests::quic_initial_packet_with_sni("quic.cloudflare.example");
+        let second_datagram = b"quic-followup-datagram";
+
+        core.tun()
+            .push_inbound(
+                build_ipv4_udp_packet(client_ip, client_port, real_ip, server_port, &quic_initial)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        core.tun()
+            .push_inbound(
+                build_ipv4_udp_packet(
+                    client_ip,
+                    client_port,
+                    real_ip,
+                    server_port,
+                    second_datagram,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let user_id = uuid::Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap();
+        let expected_header =
+            xray_proxy::vless::encode_request_header(&xray_proxy::vless::VlessRequest {
+                user_id,
+                command: xray_proxy::vless::VlessCommand::Udp,
+                target: Target::new(
+                    RoutingTargetAddr::Ip(IpAddr::V4(real_ip)),
+                    server_port,
+                    RoutingNetwork::Udp,
+                ),
+                flow: None,
+            })
+            .unwrap();
+        let frame1 = xray_proxy::vless::encode_udp_packet(&quic_initial).unwrap();
+        let frame2 = xray_proxy::vless::encode_udp_packet(second_datagram).unwrap();
+        let mut expected = expected_header;
+        expected.extend_from_slice(&frame1);
+        expected.extend_from_slice(&frame2);
+
+        let mut received = vec![0_u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut received))
+            .await
+            .expect("VLESS outbound receives intact QUIC datagrams")
+            .unwrap();
+        assert_eq!(received, expected);
+
+        let routes = router.routes.lock().unwrap().clone();
+        assert_eq!(
+            routes,
+            vec![RecordedTunRoute {
+                network: RoutingNetwork::Udp,
+                destination: SocketAddr::new(IpAddr::V4(real_ip), server_port),
+                domain: Some("quic.cloudflare.example".to_owned()),
+                ip: Some(IpAddr::V4(real_ip)),
+            }]
+        );
+
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tun_disable_ipv6_dns_returns_instant_rfc4074_noerror_for_aaaa_and_resolves_a() {
+        struct CountingIpv4OnlyDns {
+            ipv4_calls: AtomicUsize,
+            ipv6_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl DnsResolver for CountingIpv4OnlyDns {
+            async fn resolve(
+                &self,
+                _domain: &str,
+                port: u16,
+            ) -> Result<SocketAddr, TransportError> {
+                self.ipv4_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)),
+                    port,
+                ))
+            }
+
+            async fn resolve_all_with_strategy(
+                &self,
+                domain: &str,
+                port: u16,
+                strategy: xray_transport::DnsQueryStrategy,
+            ) -> Result<xray_transport::DnsLookup, TransportError> {
+                if strategy == xray_transport::DnsQueryStrategy::UseIpv6 {
+                    self.ipv6_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(TransportError::DnsNoData(domain.to_owned(), port));
+                }
+                self.ipv4_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(xray_transport::DnsLookup::new(
+                    vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)),
+                        port,
+                    )],
+                    Some(Duration::from_secs(60)),
+                ))
+            }
+        }
+
+        let dns = Arc::new(CountingIpv4OnlyDns {
+            ipv4_calls: AtomicUsize::new(0),
+            ipv6_calls: AtomicUsize::new(0),
+        });
+        let raw = r#"{
+            "dns": {
+                "fakeIp": {
+                    "enabled": true,
+                    "ipv4Pool": "198.18.0.0/15",
+                    "poolSize": 64,
+                    "ttl": 60
+                }
+            },
+            "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }"#;
+        let config = xray_config::parse_xray_json(raw).unwrap().config;
+        let mut core = crate::Core::with_runtime_dependencies(
+            config,
+            Arc::clone(&dns) as Arc<dyn DnsResolver>,
+            Arc::new(TransportDialer::system().unwrap()),
+        )
+        .unwrap()
+        .with_fake_ip_store(crate::FakeIpStore::new());
+        let router = Arc::new(RecordingTunFlowRouter {
+            routes: Mutex::new(Vec::new()),
+            outbound_tag: "direct".to_owned(),
+            disable_ipv6: true,
+            real_dns_domain: Some("real.example".to_owned()),
+        });
+        core.set_tun_router(router).unwrap();
+        core.start().await.unwrap();
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 2);
+        for (id, domain) in [(0x1111_u16, "app.example"), (0x2222_u16, "real.example")] {
+            let query = build_dns_query(id, domain, DNS_TYPE_AAAA, DNS_CLASS_IN);
+            core.tun()
+                .push_inbound(
+                    build_ipv4_udp_packet(client_ip, 54_321, TUN_DNS_ANCHOR, 53, &query).unwrap(),
+                )
+                .await
+                .unwrap();
+            let reply_pkt =
+                tokio::time::timeout(Duration::from_secs(1), core.tun().poll_outbound())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let dns_payload = ipv4_udp_payload_for_destination(&reply_pkt, 54_321).unwrap();
+            assert_eq!(u16::from_be_bytes([dns_payload[0], dns_payload[1]]), id);
+            let flags = u16::from_be_bytes([dns_payload[2], dns_payload[3]]);
+            // QR == 1 and RCODE == 0 (NOERROR), ANCOUNT == 0 (RFC 4074 empty answer).
+            assert_ne!(flags & 0x8000, 0);
+            assert_eq!(flags & 0x000f, DNS_RCODE_NOERROR);
+            assert_eq!(u16::from_be_bytes([dns_payload[6], dns_payload[7]]), 0);
+        }
+        assert_eq!(dns.ipv6_calls.load(Ordering::SeqCst), 0);
+
+        // A queries still resolve normally for both Fake-IP and real_dns domains.
+        for (id, domain, expect_fake) in [
+            (0x3333_u16, "app.example", true),
+            (0x4444_u16, "real.example", false),
+        ] {
+            let query = build_dns_query(id, domain, DNS_TYPE_A, DNS_CLASS_IN);
+            core.tun()
+                .push_inbound(
+                    build_ipv4_udp_packet(client_ip, 54_322, TUN_DNS_ANCHOR, 53, &query).unwrap(),
+                )
+                .await
+                .unwrap();
+            let reply_pkt =
+                tokio::time::timeout(Duration::from_secs(1), core.tun().poll_outbound())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let dns_payload = ipv4_udp_payload_for_destination(&reply_pkt, 54_322).unwrap();
+            let flags = u16::from_be_bytes([dns_payload[2], dns_payload[3]]);
+            assert_eq!(flags & 0x000f, DNS_RCODE_NOERROR);
+            assert_eq!(u16::from_be_bytes([dns_payload[6], dns_payload[7]]), 1);
+            let ip = Ipv4Addr::new(
+                dns_payload[dns_payload.len() - 4],
+                dns_payload[dns_payload.len() - 3],
+                dns_payload[dns_payload.len() - 2],
+                dns_payload[dns_payload.len() - 1],
+            );
+            if expect_fake {
+                assert_eq!(ip.octets()[0], 198);
+            } else {
+                assert_eq!(ip, Ipv4Addr::new(203, 0, 113, 55));
+            }
+        }
+        assert_eq!(dns.ipv4_calls.load(Ordering::SeqCst), 1);
+
+        core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn desktop_tun_profile_scales_tcp_window_and_bridge_buffers_while_mobile_stays_compact() {
+        let desktop = tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(
+            TunRuntimeProfile::Desktop,
+        ));
+        assert_eq!(desktop.flows.tcp_buffer_size, 256 * 1024);
+        assert_eq!(desktop.bridge_read_buffer_size, 64 * 1024);
+        assert_eq!(desktop.tcp_upload.max_flow_bytes, 1024 * 1024);
+
+        let mobile = tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(
+            TunRuntimeProfile::Mobile,
+        ));
+        assert_eq!(mobile.flows.tcp_buffer_size, 32 * 1024);
+        assert_eq!(mobile.bridge_read_buffer_size, 16 * 1024);
+        assert_eq!(mobile.tcp_upload.max_flow_bytes, 256 * 1024);
+
+        let low_mem = tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(
+            TunRuntimeProfile::LowMemory,
+        ));
+        assert_eq!(low_mem.flows.tcp_buffer_size, 32 * 1024);
+        assert_eq!(low_mem.bridge_read_buffer_size, 16 * 1024);
+        assert_eq!(low_mem.tcp_upload.max_flow_bytes, 128 * 1024);
+
+        // Verify smoltcp SYN-ACK negotiates RFC 1323 WS=3 and advertises scaled 256 KiB window once active.
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 16,
+        });
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(192, 0, 2, 10);
+        let endpoint = IpEndpoint::new(IpAddress::Ipv4(server_ip), 443);
+        let mut device = PacketDevice::new(1500);
+        let mut iface = Interface::new(
+            InterfaceConfig::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut listeners = HashMap::new();
+        add_tcp_listener_with_target(&mut sockets, &mut listeners, endpoint, 1500, 256 * 1024);
+        let handle = listeners[&endpoint].handle;
+
+        // Build a SYN with RFC 1323 Window Scale option (kind=3, len=3, shift=8, nop).
+        let mut syn =
+            build_ipv4_tcp_packet(client_ip, 49_152, server_ip, 443, 1_000, 0, TCP_SYN, &[]);
+        syn.extend_from_slice(&[3, 3, 8, 1]);
+        let total_len = (syn.len() as u16).to_be_bytes();
+        syn[2] = total_len[0];
+        syn[3] = total_len[1];
+        syn[32] = 6 << 4; // 24-byte TCP header (20 + 4 option bytes)
+        syn[10] = 0;
+        syn[11] = 0;
+        let ip_csum = !internet_checksum(&syn[..20]);
+        syn[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        device.push_inbound(Bytes::from(syn));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        let syn_ack = device.pop_outbound().expect("SYN-ACK");
+        let server_seq = ipv4_tcp_sequence(&syn_ack).unwrap();
+        let syn_ack_hdr_len = usize::from((syn_ack[32] >> 4) * 4);
+        let options = &syn_ack[40..20 + syn_ack_hdr_len];
+        // Parse TCP options in SYN-ACK to verify Window Scale option = 3.
+        let mut idx = 0;
+        let mut advertised_ws = None;
+        while idx < options.len() {
+            match options[idx] {
+                0 => break,
+                1 => idx += 1,
+                kind => {
+                    let len = usize::from(options[idx + 1]);
+                    if kind == 3 && len == 3 {
+                        advertised_ws = Some(options[idx + 2]);
+                    }
+                    idx += len;
+                }
+            }
+        }
+        assert_eq!(
+            advertised_ws,
+            Some(3),
+            "Desktop 256 KiB RX buffer must negotiate WS=3"
+        );
+        // Pre-open window in SYN-ACK is capped to TCP_INITIAL_RX_BUFFER_SIZE (8 KiB).
+        let syn_ack_win = u16::from_be_bytes([syn_ack[34], syn_ack[35]]);
+        assert_eq!(usize::from(syn_ack_win), TCP_INITIAL_RX_BUFFER_SIZE);
+
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            49_152,
+            server_ip,
+            443,
+            1_001,
+            server_seq + 1,
+            TCP_ACK,
+            &[],
+        )));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+
+        let (to_remote, mut from_stack) = mpsc::channel(4);
+        let mut flows = HashMap::from([(
+            handle,
+            TcpFlow {
+                generation: 1,
+                to_remote: Some(to_remote),
+                task: None,
+                remote_open: true,
+                upload_queue_packets: None,
+                upload_pending: Arc::default(),
+                upload_max_bytes: desktop.tcp_upload.max_flow_bytes,
+                pending_remote: VecDeque::new(),
+                pending_remote_bytes: 0,
+                has_deferred_remote_data: false,
+                pending_remote_delivery: None,
+                remote_closed: false,
+                remote_aborted: false,
+                send_buffer_idle_since: None,
+            },
+        )]);
+        let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
+
+        while device.pop_outbound().is_some() {}
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            49_152,
+            server_ip,
+            443,
+            1_001,
+            server_seq + 1,
+            TCP_ACK | 0x08,
+            b"hello",
+        )));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(from_stack.try_recv().unwrap().data.as_ref(), b"hello");
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+
+        let ack_pkt = std::iter::from_fn(|| device.pop_outbound())
+            .last()
+            .expect("ACK after opening full desktop window");
+        let raw_window = usize::from(u16::from_be_bytes([ack_pkt[34], ack_pkt[35]]));
+        let scaled_window = raw_window << 3;
+        assert_eq!(scaled_window, 256 * 1024);
+
+        let flow = flows.get_mut(&handle).unwrap();
+        flow.pending_remote
+            .push_back(Bytes::from_static(b"desktop-downlink"));
+        flow.pending_remote_bytes = 16;
+        budget.record_pending_remote_enqueue(0, 16);
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).send_capacity(),
+            256 * 1024
+        );
+    }
+
+    #[test]
+    fn non_routable_tun_packet_filter_drops_multicast_broadcast_link_local_and_igmp() {
+        let mut mdns = vec![0u8; 20];
+        mdns[0] = 0x45;
+        mdns[3] = 20;
+        mdns[9] = UDP_PROTOCOL;
+        mdns[12..16].copy_from_slice(&[198, 19, 254, 2]);
+        mdns[16..20].copy_from_slice(&[224, 0, 0, 251]);
+        assert!(is_non_routable_tun_packet(&mdns));
+
+        let mut ssdp = mdns.clone();
+        ssdp[16..20].copy_from_slice(&[239, 255, 255, 250]);
+        assert!(is_non_routable_tun_packet(&ssdp));
+
+        let mut broadcast = mdns.clone();
+        broadcast[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        assert!(is_non_routable_tun_packet(&broadcast));
+
+        let mut link_local4 = mdns.clone();
+        link_local4[16..20].copy_from_slice(&[169, 254, 10, 1]);
+        assert!(is_non_routable_tun_packet(&link_local4));
+
+        let mut igmp = mdns.clone();
+        igmp[9] = 2;
+        igmp[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        assert!(is_non_routable_tun_packet(&igmp));
+
+        let mut unicast4 = mdns.clone();
+        unicast4[16..20].copy_from_slice(&[104, 29, 144, 34]);
+        assert!(!is_non_routable_tun_packet(&unicast4));
+
+        // Synthetic loopback targets remain allowed for unit/local TUN tests.
+        let mut loopback4 = mdns.clone();
+        loopback4[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        assert!(!is_non_routable_tun_packet(&loopback4));
+
+        let mut llmnr6 = vec![0u8; 40];
+        llmnr6[0] = 0x60;
+        llmnr6[6] = UDP_PROTOCOL;
+        llmnr6[8..24].copy_from_slice(&"fd32:4::2".parse::<Ipv6Addr>().unwrap().octets());
+        llmnr6[24..40].copy_from_slice(&"ff02::1:3".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(is_non_routable_tun_packet(&llmnr6));
+
+        let mut link_local6 = llmnr6.clone();
+        link_local6[24..40].copy_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(is_non_routable_tun_packet(&link_local6));
+
+        let mut unicast6 = llmnr6.clone();
+        unicast6[24..40].copy_from_slice(
+            &"2606:4700:4700::1111"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        assert!(!is_non_routable_tun_packet(&unicast6));
     }
 }

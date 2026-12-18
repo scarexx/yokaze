@@ -24,9 +24,8 @@ use xray_transport::{
 
 use crate::dns_outbound_runtime::DnsDirectExecutor;
 use crate::outbound::{
-    open_tcp_stream_with_resolver_and_dialer, open_vless_udp_stream_with_resolver_and_dialer,
-    DnsHappyEyeballsMode, DnsOutbound, SelectedTcpOutbound, TcpOutbound, UdpOutbound,
-    VlessUdpFraming,
+    open_tcp_stream_with_resolver_and_dialer, DnsHappyEyeballsMode, DnsOutbound,
+    SelectedTcpOutbound, TcpOutbound, UdpOutbound, VlessUdpFraming,
 };
 use crate::OutboundRouter;
 
@@ -55,6 +54,7 @@ const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
 /// upstream or proxy server needed to open it.
 #[derive(Clone)]
 pub(crate) struct RuntimeDnsResolvers {
+    pub(crate) listener_policy: Option<Arc<dyn crate::TunFlowRouter>>,
     pub(crate) destination: Arc<dyn DnsResolver>,
     pub(crate) bootstrap: Arc<dyn DnsResolver>,
     pub(crate) outbound: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
@@ -77,6 +77,7 @@ pub(crate) struct RoutedDnsQueryTransport {
     /// The DoH and DoQ connections kept between queries. They follow the
     /// dialer's network changes and close with this transport.
     connections: DnsConnectionPools,
+    tun_router: Option<Arc<dyn crate::TunFlowRouter>>,
 }
 
 /// The way one DNS TCP stream leaves, chosen once so that the connection
@@ -180,10 +181,19 @@ impl RoutedDnsQueryTransport {
             tls_connector: TlsConnector::system()
                 .map(Arc::new)
                 .map_err(|error| error.to_string()),
+            tun_router: None,
         }
     }
 
-    #[cfg(test)]
+    pub(crate) fn with_tun_router(
+        mut self,
+        tun_router: Option<Arc<dyn crate::TunFlowRouter>>,
+    ) -> Self {
+        self.tun_router = tun_router;
+        self
+    }
+
+    #[cfg(all(test, any()))]
     fn with_tls_connector(mut self, tls_connector: Arc<TlsConnector>) -> Self {
         self.tls_connector = Ok(tls_connector);
         self
@@ -305,35 +315,38 @@ impl RoutedDnsQueryTransport {
                 .exchange_selected_dns_outbound(&target, &outbound, query)
                 .await;
         }
-        let outbound = self
-            .outbound_router
-            .select_udp_outbound_for_session(metadata.inbound_tag, &target)
-            .map_err(io::Error::other)?;
+        let outbound = match (&self.tun_router, metadata.inbound_tag) {
+            (Some(router), Some(tag)) => match router.dns_outbound_tag(tag) {
+                Some(outbound_tag) => self
+                    .outbound_router
+                    .select_udp_outbound_for_tag(&outbound_tag)
+                    .map_err(io::Error::other)?,
+                None => self
+                    .outbound_router
+                    .select_udp_outbound_for_session(metadata.inbound_tag, &target)
+                    .map_err(io::Error::other)?,
+            },
+            _ => self
+                .outbound_router
+                .select_udp_outbound_for_session(metadata.inbound_tag, &target)
+                .map_err(io::Error::other)?,
+        };
 
-        match outbound {
-            UdpOutbound::Freedom(freedom) => {
-                let server = self.resolved_server(server).await?;
-                let _udp_exchange_permit = self.direct_executor.try_reserve_udp_exchange()?;
-                // The query socket takes freedom's socket options, as the
-                // socket Xray-core's freedom dials for it does.
-                let dialer = freedom.dialer(&self.transport_dialer);
-                if freedom.has_udp_masks() {
-                    return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
-                }
-                exchange_freedom_udp(server, query, dialer.socket_protector(), true).await
-            }
-            UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&target) => {
+        let outbound = match outbound.into_vless_native_udp(&target) {
+            Ok((outbound, proxy)) => {
                 if server_socket_has_nonzero_scope(server) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "scoped ipv6 dns server cannot be encoded in a vless target",
                     ));
                 }
-                let (mut stream, framing) = open_vless_udp_stream_with_resolver_and_dialer(
+                let (mut stream, framing) = crate::outbound::open_vless_udp_stream_with_proxy(
                     &outbound,
+                    proxy.as_deref(),
                     &target,
                     self.bootstrap_resolver.as_ref(),
                     self.transport_dialer.as_ref(),
+                    crate::outbound::VlessUdpOpenOptions::default(),
                 )
                 .await
                 .map_err(io::Error::other)?;
@@ -356,6 +369,21 @@ impl RoutedDnsQueryTransport {
                         return Ok(response.to_vec());
                     }
                 }
+            }
+            Err(outbound) => outbound,
+        };
+
+        match outbound {
+            UdpOutbound::Freedom(freedom) => {
+                let server = self.resolved_server(server).await?;
+                let _udp_exchange_permit = self.direct_executor.try_reserve_udp_exchange()?;
+                // The query socket takes freedom's socket options, as the
+                // socket Xray-core's freedom dials for it does.
+                let dialer = freedom.dialer(&self.transport_dialer);
+                if freedom.has_udp_masks() {
+                    return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
+                }
+                exchange_freedom_udp(server, query, dialer.socket_protector(), true).await
             }
             // Connection-oriented outbounds, and VLESS flows its Mux pool owns.
             outbound => {
@@ -500,6 +528,15 @@ impl RoutedDnsQueryTransport {
         if metadata.dispatch == DnsQueryDispatch::Local {
             return Ok(DnsTcpRoute::Local);
         }
+        if let (Some(router), Some(tag)) = (&self.tun_router, metadata.inbound_tag) {
+            if let Some(outbound_tag) = router.dns_outbound_tag(tag) {
+                return self
+                    .outbound_router
+                    .select_tcp_outbound_for_tag(&outbound_tag)
+                    .map(DnsTcpRoute::Outbound)
+                    .map_err(io::Error::other);
+            }
+        }
         let target = self.target(server, RoutingNetwork::Tcp);
         // Keep routed TCP name-server selection non-recursive for the same
         // SkipDNSResolve reason as the UDP path above.
@@ -572,7 +609,8 @@ impl RoutedDnsQueryTransport {
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
             | TcpOutbound::Wireguard(_)
-            | TcpOutbound::Masque(_)) => {
+            | TcpOutbound::Masque(_)
+            | TcpOutbound::External(_)) => {
                 if server_socket_has_nonzero_scope(server) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -1264,14 +1302,11 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[allow(unused_imports)]
     use bytes::{Bytes, BytesMut};
-    use http::{header, Method, Response};
-    use rcgen::{generate_simple_self_signed, CertifiedKey};
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::oneshot;
-    use tokio_rustls::TlsAcceptor;
     use xray_config::{
         compile_dns_domain_matchers, CoreConfig, DnsConfig, DnsHostTarget, DnsOutboundRule,
         DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsServerConfig,
@@ -1280,6 +1315,7 @@ mod tests {
         StreamSecurity, StreamSettings, StreamTransport, TargetAddr as ConfigTargetAddr,
         TlsSettings,
     };
+    #[allow(unused_imports)]
     use xray_transport::{
         DnsQueryMetadata, DnsQueryTransportKind, SocketHandle, SocketProtector, TlsConnector,
         TransportError,
@@ -1560,6 +1596,7 @@ mod tests {
             .expect("default outbound should be DNS")
     }
 
+    #[cfg(any())]
     fn dns_tls_configs(
         server_name: &str,
     ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
@@ -1590,6 +1627,7 @@ mod tests {
         (Arc::new(client_config), Arc::new(server_config))
     }
 
+    #[cfg(any())]
     fn dns_https_tls_configs(
         server_name: &str,
     ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
@@ -1603,6 +1641,7 @@ mod tests {
         (Arc::new(client_config), Arc::new(server_config))
     }
 
+    #[cfg(any())]
     async fn spawn_dns_tls_server(
         server_config: Arc<rustls::ServerConfig>,
         expected_query: Vec<u8>,
@@ -1639,6 +1678,7 @@ mod tests {
         (address, task)
     }
 
+    #[cfg(any())]
     async fn spawn_dns_https_server(
         server_config: Arc<rustls::ServerConfig>,
         expected_path: &'static str,
@@ -2213,6 +2253,7 @@ mod tests {
     /// A query routed through freedom over UDP leaves on a socket with
     /// freedom's socket options, as the socket Xray-core's freedom dials for
     /// it does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn routed_freedom_dns_over_udp_takes_freedoms_socket_options() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -2549,6 +2590,7 @@ mod tests {
             .expect("join direct DNS TCP server");
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn direct_dns_tcp_applies_explicit_tls_and_allow_insecure() {
         let query = dns_query(0x6655, "explicit-tls.test");
@@ -2620,6 +2662,7 @@ mod tests {
             .expect("join DNS TLS server");
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn direct_dns_tcp_derives_tls_sni_from_rewritten_domain() {
         let rewritten_domain = "derived-sni.test";
@@ -2695,6 +2738,7 @@ mod tests {
             .expect("join derived-SNI DNS TLS server");
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn direct_dns_tcp_transfer_keeps_tls_and_preserves_multiple_messages() {
         let rewritten_domain = "transfer-sni.test";
@@ -3589,6 +3633,7 @@ mod tests {
         server.await.expect("join managed DNS TCP server");
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn managed_dns_over_tls_uses_bootstrap_and_routed_freedom() {
         let server_domain = "managed-dot.test";
@@ -3673,6 +3718,7 @@ mod tests {
         server.await.expect("join managed DNS-over-TLS server");
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn managed_dns_over_https_uses_bootstrap_routed_tls_and_h2() {
         let server_domain = "managed-doh.test";
@@ -3762,6 +3808,7 @@ mod tests {
     }
 
     /// Serves DNS over HTTPS on every connection it accepts and counts them.
+    #[cfg(any())]
     async fn spawn_counting_dns_https_server(
         server_config: Arc<rustls::ServerConfig>,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
@@ -3806,6 +3853,7 @@ mod tests {
         (address, accepted)
     }
 
+    #[cfg(any())]
     #[tokio::test]
     async fn managed_dns_over_https_reuses_one_connection_per_server_and_route() {
         let server_domain = "pooled-doh.test";

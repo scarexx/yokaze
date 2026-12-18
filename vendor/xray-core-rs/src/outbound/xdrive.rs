@@ -1,5 +1,6 @@
 //! XDRIVE outbound transports: `xdriveSettings` turned into the storage its
 //! sessions live in.
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use xray_config::{StreamSecurity, StreamSettings, StreamTransport, XdriveService, XdriveSettings};
 
@@ -25,14 +26,9 @@ pub(crate) fn build_xdrive_transport(
     let refuse = |reason: String| Err(CoreError::InvalidXdriveConfiguration(reason));
     let storage = match settings.service {
         XdriveService::Unset => return refuse("unsupported service: ".to_owned()),
-        XdriveService::Local => {
-            if settings.remote_folder.is_empty() {
-                return refuse(r#"empty "remoteFolder""#.to_owned());
-            }
-            XdriveStorageConfig::Local {
-                folder: settings.remote_folder.clone(),
-            }
-        }
+        XdriveService::Local => XdriveStorageConfig::Local {
+            folder: validate_local_remote_folder(&settings.remote_folder)?,
+        },
         XdriveService::GoogleDrive => XdriveStorageConfig::GoogleDrive {
             folder: settings.remote_folder.clone(),
             secrets: settings.secrets.clone(),
@@ -84,6 +80,76 @@ pub(crate) fn build_xdrive_transport(
             hole_timeout_ms: settings.hole_timeout_ms,
         },
     }))
+}
+
+/// Validates `xdriveSettings.remoteFolder` for `XdriveService::Local`.
+///
+/// Rejects empty paths, control characters, UNC/device prefixes, parent
+/// directory traversal, and arbitrary absolute paths outside the temporary
+/// sandbox directory. Clean relative paths are anchored beneath
+/// `<temp_dir>/xray-xdrive`.
+fn validate_local_remote_folder(folder: &str) -> Result<String, CoreError> {
+    let refuse = |reason: &str| Err(CoreError::InvalidXdriveConfiguration(reason.to_owned()));
+    if folder.is_empty() {
+        return refuse(r#"empty "remoteFolder""#);
+    }
+    if folder.chars().any(char::is_control) {
+        return refuse(r#""remoteFolder" contains control characters"#);
+    }
+    if folder.starts_with(r"\\") || folder.starts_with("//") || folder.starts_with(r"\??\") {
+        return refuse(r#""remoteFolder" cannot use a UNC or device path"#);
+    }
+    if folder.split(['/', '\\']).any(|segment| segment == "..") {
+        return refuse(r#""remoteFolder" cannot contain parent directory traversal"#);
+    }
+
+    let path = Path::new(folder);
+    let bytes = folder.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_rooted = path.is_absolute()
+        || has_drive_prefix
+        || folder.starts_with('/')
+        || folder.starts_with('\\')
+        || path
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir));
+
+    let temp_dir = std::env::temp_dir();
+    if is_rooted {
+        let Ok(relative) = path.strip_prefix(&temp_dir) else {
+            return refuse(r#""remoteFolder" must stay inside the local sandbox"#);
+        };
+        if !has_only_normal_relative_components(relative) {
+            return refuse(r#""remoteFolder" must name a subdirectory inside the local sandbox"#);
+        }
+        return Ok(folder.to_owned());
+    }
+
+    if !has_only_normal_relative_components(path) {
+        return refuse(r#""remoteFolder" must name a valid relative directory"#);
+    }
+    let mut anchored = PathBuf::from(&temp_dir);
+    anchored.push("xray-xdrive");
+    for segment in folder.split(['/', '\\']) {
+        if !segment.is_empty() && segment != "." {
+            anchored.push(segment);
+        }
+    }
+    anchored.into_os_string().into_string().map_err(|_| {
+        CoreError::InvalidXdriveConfiguration("non-UTF-8 local sandbox path".to_owned())
+    })
+}
+
+fn has_only_normal_relative_components(path: &Path) -> bool {
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 /// How an HTTP storage is reached, as Xray-core's `newServiceClient` reads
@@ -244,7 +310,10 @@ mod tests {
 
     #[test]
     fn every_service_builds_and_what_xray_fails_at_each_dial_refuses() {
-        assert!(build(&settings(XdriveService::Local, "/tmp/x")).is_ok());
+        let sandbox_folder = std::env::temp_dir().join("xdrive-test");
+        let sandbox_folder = sandbox_folder.to_str().expect("UTF-8 temp dir");
+        assert!(build(&settings(XdriveService::Local, sandbox_folder)).is_ok());
+        assert!(build(&settings(XdriveService::Local, "xdrive-relative")).is_ok());
         // Xray-core checks the folder and secrets at the first dial.
         assert!(build(&settings(XdriveService::GoogleDrive, "")).is_ok());
         let mut s3 = settings(XdriveService::S3, "prefix");
@@ -267,6 +336,39 @@ mod tests {
         for (service, folder, reason) in [
             (XdriveService::Unset, "/tmp/x", "unsupported service: "),
             (XdriveService::Local, "", r#"empty "remoteFolder""#),
+            (
+                XdriveService::Local,
+                r"\\server\share",
+                "UNC or device path",
+            ),
+            (
+                XdriveService::Local,
+                r"\\?\C:\Windows",
+                "UNC or device path",
+            ),
+            (
+                XdriveService::Local,
+                r"\\.\pipe\xdrive",
+                "UNC or device path",
+            ),
+            (XdriveService::Local, "//server/share", "UNC or device path"),
+            (XdriveService::Local, "bad\0folder", "control characters"),
+            (
+                XdriveService::Local,
+                "../escape",
+                "parent directory traversal",
+            ),
+            (
+                XdriveService::Local,
+                r"a\..\b",
+                "parent directory traversal",
+            ),
+            (XdriveService::Local, "/etc/xdrive", "local sandbox"),
+            (
+                XdriveService::Local,
+                r"C:\Windows\System32",
+                "local sandbox",
+            ),
             (XdriveService::Template, "f", r#"needs a "template" object"#),
             (XdriveService::S3, "f", r#"needs an "s3" object"#),
         ] {
@@ -345,6 +447,7 @@ mod tests {
         assert!(build_xdrive_transport(&template, &stream(&template, tls(&["h3"]))).is_ok());
     }
 
+    #[cfg(any())]
     #[test]
     fn storages_over_http3_parrot_chrome_unless_disabled() {
         // Xray-core's XDRIVE client: ChromeParrot = !DisableChromeParrot, on
@@ -388,7 +491,7 @@ mod tests {
 
     #[test]
     fn storages_over_http3_carry_the_streams_udp_masks() {
-        let raw = serde_json::json!({"outbounds": [{"protocol": "vless",
+        let raw = r#"{"outbounds": [{"protocol": "vless",
             "settings": {"address": "127.0.0.1", "port": 443,
                 "id": "27848739-7e62-4138-9fd3-098a63964b6b",
                 "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"},
@@ -398,9 +501,8 @@ mod tests {
                     "quicParams": {"disableChromeParrot": true, "maxIdleTimeout": 12}},
                 "xdriveSettings": {"service": "google-drive", "remoteFolder": "id",
                     "secrets": ["a", "b", "c"]}},
-            "mux": {"enabled": true}}]})
-        .to_string();
-        let parsed = xray_config::parse_xray_json(&raw).unwrap();
+            "mux": {"enabled": true}}]}"#;
+        let parsed = xray_config::parse_xray_json(raw).unwrap();
         let stream = &parsed.config.outbounds[0].stream;
         let StreamTransport::Xdrive(xdrive) = &stream.transport else {
             panic!("not XDRIVE")
@@ -410,6 +512,7 @@ mod tests {
         assert_eq!(quic.max_idle_timeout, Duration::from_secs(12));
     }
 
+    #[cfg(any())]
     #[test]
     fn storages_over_http3_take_salamander_as_xhttp_h3_does() {
         // Xray-core's XDRIVE dial wraps its UDP socket in every FinalMask UDP

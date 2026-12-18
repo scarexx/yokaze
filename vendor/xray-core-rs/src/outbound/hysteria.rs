@@ -161,20 +161,23 @@ impl HysteriaOutbound {
             hysteria_quic_config(config.stream.quic_params.as_ref())?;
         if let Some(quic) = &config.stream.quic_params {
             let hop = &quic.udp_hop;
-            let interval = |value: i32| -> Result<Duration, CoreError> {
-                if value == 0 {
-                    Ok(Duration::from_secs(30))
-                } else if value >= 5 {
-                    Ok(Duration::from_secs(value as u64))
-                } else {
-                    Err(CoreError::UnsupportedOutboundNetwork)
+            let (interval_min, interval_max) = match (hop.interval.from, hop.interval.to) {
+                (0, 0) => (Duration::from_secs(30), Duration::from_secs(30)),
+                (from, 0) if from >= 5 => {
+                    let single = Duration::from_secs(from as u64);
+                    (single, single)
                 }
+                (0, to) if to >= 5 => {
+                    let single = Duration::from_secs(to as u64);
+                    (single, single)
+                }
+                (from, to) if from >= 5 && to >= 5 => (
+                    Duration::from_secs(from as u64),
+                    Duration::from_secs(to as u64),
+                ),
+                _ => return Err(CoreError::UnsupportedOutboundNetwork),
             };
-            carrier.udp_hop = super::xhttp::udp_hop_config(
-                hop,
-                interval(hop.interval.from)?,
-                interval(hop.interval.to)?,
-            );
+            carrier.udp_hop = super::xhttp::udp_hop_config(hop, interval_min, interval_max);
             if carrier.udp_hop.ports.len() > 65_535
                 || carrier.udp_hop.ports.contains(&0)
                 || carrier.udp_hop.interval_max < carrier.udp_hop.interval_min

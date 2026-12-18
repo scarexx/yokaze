@@ -8,6 +8,14 @@ rust-version.workspace = true
 base64 = "0.22"
 meow-common = "=0.31.0"
 meow-rules = "=0.31.0"
+percent-encoding = "2"
+regex = "1"
+url = "2"
+uuid = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr = { version = "=3.0.0", default-features = false, features = ["deserialize"] }
+
+[target.'cfg(windows)'.dependencies]
+zeroize = "1"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

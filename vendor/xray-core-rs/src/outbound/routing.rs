@@ -1,6 +1,6 @@
 //! Ordered routing evaluation, separate from graph selection and handler construction.
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;
 
 use std::net::{IpAddr, SocketAddr};

@@ -1,0 +1,24 @@
+# Stable source hashes on Windows and CI. Binary evidence must not be rewritten.
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.wxs text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.webp binary
+*.jpg binary
+*.ico binary
+*.gif binary
+*.ttf binary
+*.woff2 binary
+*.p7s binary
+*.sig binary

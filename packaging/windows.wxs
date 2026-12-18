@@ -1,0 +1,26 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="yokaze" Language="1033" Manufacturer="yokaze" Version="$(var.Version)"
+           Scope="perMachine" UpgradeCode="D24C65B3-B540-442C-8E1B-4AFAFC19FF8A">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of yokaze is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APP" Name="yokaze">
+        <Component Id="Client" Guid="16CC42A8-087D-4D56-A987-F51A0AEFEF98">
+          <File Id="ClientExe" Source="$(var.Bundle)\yokaze.exe" KeyPath="yes">
+            <Shortcut Id="Launch" Directory="ProgramMenuFolder" Name="yokaze" WorkingDirectory="APP" Advertise="yes" />
+          </File>
+        </Component>
+        <Component Id="Service" Guid="*"><File Source="$(var.Bundle)\yokaze-service.exe" /></Component>
+        <Component Id="Cli" Guid="*"><File Source="$(var.Bundle)\yokaze-cli.exe" /></Component>
+        <Component Id="Adapter" Guid="*"><File Source="$(var.Bundle)\wintun.dll" /></Component>
+        <Component Id="License" Guid="*"><File Source="$(var.Bundle)\WINTUN-LICENSE.txt" /></Component>
+        <Component Id="ThirdParty" Guid="*"><File Source="$(var.Bundle)\THIRD_PARTY.md" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="ClientFiles">
+      <ComponentRef Id="Client" /><ComponentRef Id="Service" /><ComponentRef Id="Cli" />
+      <ComponentRef Id="Adapter" /><ComponentRef Id="License" /><ComponentRef Id="ThirdParty" />
+    </Feature>
+  </Package>
+</Wix>

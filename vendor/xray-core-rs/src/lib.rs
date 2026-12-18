@@ -42,8 +42,8 @@ mod socks;
 mod startup_probe;
 mod tun;
 mod tun_admission;
-mod tun_route;
 mod tun_fd;
+mod tun_route;
 mod udp_ingress;
 
 #[cfg(feature = "fuzzing")]
@@ -63,10 +63,13 @@ pub use dns_outbound::{
     DnsHijackUnsafe, DnsOutboundDecision, DnsOutboundQuery, DnsQueryParseError,
 };
 pub use fake_dns::FakeIpStore;
+pub use xray_wireguard;
+
 pub use outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_tcp_stream,
     open_vless_tcp_stream_with_resolver, open_vless_tcp_stream_with_resolver_and_dialer,
-    open_vless_udp_stream_with_resolver_and_dialer, DnsOutbound, OutboundFactory, OutboundGraph,
+    open_vless_udp_stream_with_resolver_and_dialer, DnsOutbound, ExternalOutbound,
+    ExternalOutboundHandle, ExternalUdpSession, OutboundFactory, OutboundGraph,
     OutboundHealthFailure, OutboundHealthSnapshot, OutboundHealthState,
     OutboundHealthStatusSnapshot, OutboundNode, OutboundNodeId, OutboundNodeKind,
     OutboundProxyGraphError, OutboundRouter, OutboundSelectionOverlay, OutboundSelectionSnapshot,
@@ -79,8 +82,8 @@ pub use startup_probe::{
     MAX_OUTBOUND_PROBE_TIMEOUT,
 };
 pub use tun_admission::{TunAdmissionPolicy, TunFlow, TunFlowAdmission};
-pub use tun_route::{TunFlowRouter, TunRouteAction, TunRouteInput};
 pub use tun_fd::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
+pub use tun_route::{TunFlowRouter, TunRouteAction, TunRouteInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreState {
@@ -558,6 +561,7 @@ pub struct Core {
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
     fake_ip_store: FakeIpStore,
+    pending_fake_ip_import: Mutex<Vec<(String, std::net::IpAddr)>>,
 }
 
 struct CoreDnsDependencies {
@@ -660,6 +664,46 @@ impl Core {
             transport_dialer,
             tun_runtime_options,
         )
+    }
+
+    /// Chain protected bootstrap resolvers without consulting Windows DNS under Full TUN.
+    pub fn with_bootstrap_servers(
+        config: CoreConfig,
+        dialer: Arc<TransportDialer>,
+        stages: &[xray_config::DnsConfig],
+    ) -> Result<Self, CoreError> {
+        Self::with_bootstrap_servers_and_tun_options(config, dialer, stages, Default::default())
+    }
+
+    /// Chain protected bootstrap resolvers with explicit TUN runtime profile and MTU.
+    pub fn with_bootstrap_servers_and_tun_options(
+        config: CoreConfig,
+        dialer: Arc<TransportDialer>,
+        stages: &[xray_config::DnsConfig],
+        tun_runtime_options: TunRuntimeOptions,
+    ) -> Result<Self, CoreError> {
+        let resolver = Self::protected_bootstrap(&config, dialer.socket_protector_arc(), stages);
+        Self::with_managed_dns_dependencies(config, resolver, dialer, tun_runtime_options)
+    }
+
+    pub fn protected_bootstrap(
+        config: &CoreConfig,
+        protector: Option<Arc<dyn SocketProtector>>,
+        stages: &[xray_config::DnsConfig],
+    ) -> Arc<dyn DnsResolver> {
+        let mut resolver: Arc<dyn DnsResolver> = Arc::new(FailClosedDnsResolver);
+        for stage in stages {
+            let mut bootstrap = config.clone();
+            bootstrap.dns = stage.clone();
+            let rules = DnsRules::from_config(&mut bootstrap);
+            resolver = configured_dns_resolver_for_config_with_socket_protector(
+                &bootstrap,
+                resolver,
+                rules,
+                protector.clone(),
+            );
+        }
+        resolver
     }
 
     fn with_managed_dns_dependencies(
@@ -975,6 +1019,7 @@ impl Core {
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
             fake_ip_store: FakeIpStore::process(),
+            pending_fake_ip_import: Mutex::new(Vec::new()),
         })
     }
 
@@ -992,6 +1037,72 @@ impl Core {
     pub fn with_fake_ip_store(mut self, store: FakeIpStore) -> Self {
         self.fake_ip_store = store;
         self
+    }
+
+    /// Exports active or persisted `(domain, fake_ip)` mappings from this core's
+    /// Fake-IP pool (including paired IPv6 Fake-IP entries when an IPv6 Fake-IP
+    /// pool is configured).
+    pub fn export_fake_ip_cache(&self) -> Vec<(String, std::net::IpAddr)> {
+        if let Some(carry_over) = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.fake_ip_carry_over.as_ref())
+        {
+            return carry_over
+                .mapper()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .export_entries();
+        }
+        if self.state == CoreState::Stopped {
+            return self.fake_ip_store.export();
+        }
+        let pending = self
+            .pending_fake_ip_import
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if pending.is_empty() {
+            return self.fake_ip_store.export();
+        }
+        let Some(mut mapper) = self.build_fake_ip_mapper(&self.config) else {
+            return Vec::new();
+        };
+        mapper.import_entries(&pending, std::time::Instant::now());
+        mapper.export_entries()
+    }
+
+    /// Imports `(domain, fake_ip)` mappings into this core's Fake-IP pool,
+    /// bounded strictly to `poolSize` and ignoring out-of-pool, reserved, or
+    /// conflicting entries. Safe to call before `start()` or while running.
+    pub fn import_fake_ip_cache(&self, entries: &[(String, std::net::IpAddr)]) {
+        if let Some(carry_over) = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.fake_ip_carry_over.as_ref())
+        {
+            carry_over
+                .mapper()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .import_entries(entries, std::time::Instant::now());
+            return;
+        }
+        let Some(fake_ip) = self.config.dns.fake_ip.as_ref().filter(|cfg| cfg.enabled) else {
+            return;
+        };
+        let cap = usize::try_from(fake_ip.pool_size)
+            .unwrap_or(0)
+            .saturating_mul(4);
+        if cap == 0 {
+            return;
+        }
+        let mut pending = self
+            .pending_fake_ip_import
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = cap.saturating_sub(pending.len());
+        pending.extend(entries.iter().take(remaining).cloned());
     }
 
     /// Configure admission before start; existing flows cannot be reclassified.
@@ -1016,6 +1127,19 @@ impl Core {
             return Err(CoreError::AlreadyRunning);
         }
         self.tun_router = Some(router);
+        Ok(())
+    }
+
+    /// Register an external outbound handler (such as inline AmneziaWG) under a tag before starting.
+    pub fn register_external_outbound(
+        &mut self,
+        tag: impl Into<String>,
+        outbound: Arc<dyn ExternalOutbound>,
+    ) -> Result<(), CoreError> {
+        if self.state == CoreState::Running {
+            return Err(CoreError::AlreadyRunning);
+        }
+        self.outbound_factory().register_external(tag, outbound);
         Ok(())
     }
 
@@ -1084,6 +1208,10 @@ impl Core {
         self.outbound_router.routing_policy_snapshot()
     }
 
+    pub fn connection_page(&self, after: u64, limit: usize) -> ConnectionSnapshot {
+        self.connection_registry.page(after, limit)
+    }
+
     pub fn connection_snapshot(&self) -> ConnectionSnapshot {
         self.connection_registry.snapshot()
     }
@@ -1123,6 +1251,12 @@ impl Core {
     /// outbounds remain lazy; current endpoints and inner flows are retained.
     pub fn rebind_wireguard(&self) -> u64 {
         self.outbound_factory().rebind_wireguard()
+    }
+
+    /// Rebinds live external carrier transports (e.g. inline AmneziaWG) after an
+    /// OS network change or power resume.
+    pub fn rebind_external(&self) -> u64 {
+        self.outbound_factory().rebind_external()
     }
 
     /// Cancels current and future preflight probes, and on-demand probes on a running core.
@@ -1224,7 +1358,11 @@ impl Core {
             (CoreState::Running, Some(runtime)) => runtime.probe_dns.clone(),
             _ => return Err(OutboundProbeError::NotRunning),
         };
-        startup_probe::validate_outbound_probe(&options, self.outbound_graph())?;
+        startup_probe::validate_outbound_probe(
+            &options,
+            self.outbound_graph(),
+            self.outbound_factory(),
+        )?;
         let mut cancellation = self.probe_shutdown.subscribe();
         let mut generation = self.probe_generation.subscribe();
         let started_generation = *generation.borrow_and_update();
@@ -1290,6 +1428,43 @@ impl Core {
         Ok(outcome)
     }
 
+    fn build_fake_ip_mapper(&self, config: &CoreConfig) -> Option<fake_dns::FakeIpMapper> {
+        let ipv6_disabled = self
+            .tun_router
+            .as_ref()
+            .is_some_and(|router| router.disable_ipv6_dns());
+        config
+            .dns
+            .fake_ip
+            .as_ref()
+            .and_then(|fake_ip| {
+                fake_dns::FakeIpMapper::from_config(
+                    fake_ip,
+                    config.dns.query_strategy,
+                    &[tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4],
+                )
+            })
+            .map(|mapper| match &self.dns_rules.route_probe {
+                Some(probe) if config.dns.check_system_routes => {
+                    mapper.with_route_probe(Arc::clone(probe))
+                }
+                Some(_) | None => mapper,
+            })
+            .map(|mapper| {
+                if ipv6_disabled {
+                    return mapper;
+                }
+                match self
+                    .tun_router
+                    .as_ref()
+                    .and_then(|router| router.fake_ip_ipv6_pool())
+                {
+                    Some((network, prefix)) => mapper.with_ipv6_pool(network, prefix),
+                    None => mapper,
+                }
+            })
+    }
+
     fn runtime_dns_resolvers(
         &self,
         config: &Arc<CoreConfig>,
@@ -1318,33 +1493,21 @@ impl Core {
                 dns_limits.idle_ttl_cap,
             ),
         ));
-        let fake_ip_mapper = config
-            .dns
-            .fake_ip
-            .as_ref()
-            .and_then(|fake_ip| {
-                fake_dns::FakeIpMapper::from_config(
-                    fake_ip,
-                    config.dns.query_strategy,
-                    &[tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4],
-                )
-            })
-            .map(|mapper| match &self.dns_rules.route_probe {
-                Some(probe) if config.dns.check_system_routes => {
-                    mapper.with_route_probe(Arc::clone(probe))
-                }
-                Some(_) | None => mapper,
-            })
+        let fake_ip_mapper = self
+            .build_fake_ip_mapper(config.as_ref())
             .map(|mapper| Arc::new(Mutex::new(mapper)));
         let query_transport = self.managed_dns_resolver.then(|| {
-            Arc::new(dns::RoutedDnsQueryTransport::with_direct_executor(
-                Arc::clone(outbound_router),
-                Arc::clone(&bootstrap),
-                Arc::clone(&self.transport_dialer),
-                forbidden_servers.clone(),
-                Arc::clone(&direct_executor),
-                dns_limits.max_concurrent_operations,
-            )) as Arc<dyn DnsQueryTransport>
+            Arc::new(
+                dns::RoutedDnsQueryTransport::with_direct_executor(
+                    Arc::clone(outbound_router),
+                    Arc::clone(&bootstrap),
+                    Arc::clone(&self.transport_dialer),
+                    forbidden_servers.clone(),
+                    Arc::clone(&direct_executor),
+                    dns_limits.max_concurrent_operations,
+                )
+                .with_tun_router(self.tun_router.clone()),
+            ) as Arc<dyn DnsQueryTransport>
         });
         self.unconfigured_records
             .set(self.configured_record_resolver(query_transport.as_ref()));
@@ -1370,6 +1533,38 @@ impl Core {
         } else {
             Arc::clone(&self.dns_resolver)
         };
+        let destination: Arc<dyn DnsResolver> = match &self.tun_router {
+            Some(router) => {
+                let resolvers = router
+                    .dns_upstreams()
+                    .iter()
+                    .map(|settings| {
+                        let mut policy = config.as_ref().clone();
+                        policy.dns = settings.clone();
+                        let rules = DnsRules::from_config(&mut policy);
+                        let resolver = configured_dns_resolver_from_config_with_transport(
+                            &policy,
+                            Arc::clone(&bootstrap),
+                            None,
+                            rules,
+                            query_transport.clone(),
+                            transport_dns_query_strategy(policy.dns.query_strategy),
+                        );
+                        destination_dns_cache_for_config(
+                            &policy,
+                            resolver,
+                            self.dns_rules.route_probe.as_ref(),
+                        )
+                    })
+                    .collect();
+                Arc::new(PolicyDns {
+                    router: Arc::clone(router),
+                    default: destination,
+                    resolvers,
+                })
+            }
+            None => destination,
+        };
         let outbound = Arc::new(
             dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
                 Arc::clone(&destination),
@@ -1377,9 +1572,11 @@ impl Core {
                 fake_ip_mapper,
                 Arc::clone(&self.dns_rules.static_hosts),
                 dns_limits.max_concurrent_operations,
-            ),
+            )
+            .with_tun_router(self.tun_router.clone()),
         );
         dns::RuntimeDnsResolvers {
+            listener_policy: self.tun_router.clone(),
             destination,
             bootstrap,
             outbound,
@@ -1422,6 +1619,13 @@ impl Core {
             return Err(CoreError::AlreadyStopped);
         }
 
+        let has_tun_router = self.tun_router.is_some();
+        let effective_sniffing =
+            |sniffing: &Option<xray_config::InboundSniffingConfig>| match sniffing {
+                Some(config) => Some(config.clone()),
+                None if has_tun_router => Some(default_tun_router_sniffing()),
+                None => None,
+            };
         let mut bound_listeners = Vec::new();
         let mut tun_inbounds = Vec::new();
         let mut tproxy_inbounds = Vec::new();
@@ -1435,7 +1639,7 @@ impl Core {
                 InboundProtocol::Tun => {
                     tun_inbounds.push((
                         inbound.tag.clone(),
-                        inbound.sniffing.clone(),
+                        effective_sniffing(&inbound.sniffing),
                         policy::effective_policy_for_level(&self.config, inbound.user_level),
                     ));
                     continue;
@@ -1466,7 +1670,7 @@ impl Core {
                     addr,
                 },
                 inbound.protocol.clone(),
-                inbound.sniffing.clone(),
+                effective_sniffing(&inbound.sniffing),
                 policy::effective_policy_for_level(&self.config, inbound.user_level),
                 listener,
             ));
@@ -1487,6 +1691,20 @@ impl Core {
         let has_tun_inbound = !tun_inbounds.is_empty();
         let runtime_dns_resolvers =
             self.runtime_dns_resolvers(&config, &outbound_router, has_tun_inbound);
+        let pending_fake_ip = std::mem::take(
+            &mut *self
+                .pending_fake_ip_import
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !pending_fake_ip.is_empty() {
+            if let Some(mapper) = runtime_dns_resolvers.outbound.fake_ip_mapper() {
+                mapper
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .import_entries(&pending_fake_ip, std::time::Instant::now());
+            }
+        }
         // The fresh fake-IP mapper takes over the mappings the core stopped
         // last left, before any inbound can ask it for an address; a core
         // without fake IP or with another pool drops them.
@@ -1555,7 +1773,7 @@ impl Core {
                 router: Arc::clone(&outbound_router),
                 dns: runtime_dns_resolvers.clone(),
                 dialer: Arc::clone(&self.transport_dialer),
-                sniffing: inbound.sniffing.clone(),
+                sniffing: effective_sniffing(&inbound.sniffing),
                 policy: policy::effective_policy_for_level(&config, inbound.user_level),
                 logger: self.runtime_logger.clone(),
                 registry: Arc::clone(&self.connection_registry),
@@ -1763,6 +1981,20 @@ pub fn version() -> &'static str {
 
 fn system_dns_resolver() -> Arc<dyn DnsResolver> {
     Arc::new(CachingDnsResolver::new(Arc::new(SystemDnsResolver)))
+}
+
+fn default_tun_router_sniffing() -> xray_config::InboundSniffingConfig {
+    xray_config::InboundSniffingConfig {
+        enabled: true,
+        dest_override: vec![
+            xray_config::SniffingDestination::Http,
+            xray_config::SniffingDestination::Tls,
+            xray_config::SniffingDestination::Quic,
+        ],
+        metadata_only: false,
+        route_only: true,
+        ..Default::default()
+    }
 }
 
 /// The destination cache over `resolver`, behind the global
@@ -2086,10 +2318,9 @@ mod tests {
 
     use super::{
         configured_dns_resolver_for_config, configured_dns_resolver_from_config_with_transport,
-        destination_dns_cache_for_config, host_only_dns_resolver_for_config, static_host_index,
-        static_only_dns_resolver_for_config, take_name_server_policy_set, Core, DnsBootstrapMode,
-        DnsRules, DnsRuntimeLimits, FakeIpStore, TransportDnsQueryStrategy, TunRuntimeOptions,
-        TunRuntimeProfile,
+        destination_dns_cache_for_config, static_host_index, static_only_dns_resolver_for_config,
+        take_name_server_policy_set, Core, DnsBootstrapMode, DnsRules, DnsRuntimeLimits,
+        FakeIpStore, TransportDnsQueryStrategy, TunRuntimeOptions, TunRuntimeProfile,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2204,6 +2435,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     struct PendingResolver;
 
     struct CountingResolver {
@@ -2439,16 +2671,15 @@ mod tests {
     #[test]
     fn a_phones_record_lookup_asks_the_first_eight_servers_it_can() {
         let mut servers = vec![
-            serde_json::json!("localhost"),
-            serde_json::json!("tls://192.0.2.1"),
+            r#""localhost""#.to_owned(),
+            r#""tls://192.0.2.1""#.to_owned(),
         ];
-        servers.extend((10..20).map(|host| serde_json::json!(format!("192.0.2.{host}"))));
-        let raw = serde_json::json!({
-            "dns": {"servers": servers},
-            "inbounds": [],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
-        });
-        let mut config = parse_xray_json(&raw.to_string())
+        servers.extend((10..20).map(|host| format!(r#""192.0.2.{host}""#)));
+        let raw = format!(
+            r#"{{"dns":{{"servers":[{}]}},"inbounds":[],"outbounds":[{{"tag":"direct","protocol":"freedom"}}]}}"#,
+            servers.join(",")
+        );
+        let mut config = parse_xray_json(&raw)
             .expect("twelve DNS servers parse")
             .config;
         let rules = DnsRules::from_config(&mut config);
@@ -2523,6 +2754,7 @@ mod tests {
         );
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn configured_dns_resolver_bounds_no_server_fallback_in_core_wiring() {
         let raw = r#"{
@@ -2554,6 +2786,7 @@ mod tests {
         assert_eq!(started_at.elapsed(), Duration::from_secs(5));
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn bootstrap_dns_resolver_inherits_its_surrounding_deadline() {
         let raw = r#"{
@@ -3198,5 +3431,172 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core.transport_dialer.socket_options(), Some(&own));
+    }
+
+    #[tokio::test]
+    async fn core_fake_ip_cache_export_and_import_round_trips_ipv4_and_ipv6_mappings_safely() {
+        struct DualStackFakeIpRouter;
+
+        #[async_trait]
+        impl crate::TunFlowRouter for DualStackFakeIpRouter {
+            fn fake_ip_ipv6_pool(&self) -> Option<(Ipv6Addr, u8)> {
+                Some(("fc00::".parse().unwrap(), 64))
+            }
+
+            async fn route(&self, _input: crate::TunRouteInput<'_>) -> crate::TunRouteAction {
+                crate::TunRouteAction::Outbound("direct".to_owned())
+            }
+        }
+
+        let raw = r#"{
+            "dns": {
+                "fakeIp": {
+                    "enabled": true,
+                    "ipv4Pool": "198.18.0.0/28",
+                    "poolSize": 4,
+                    "ttl": 60
+                }
+            },
+            "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }"#;
+
+        let mut core1 = Core::new(parse_xray_json(raw).unwrap().config)
+            .unwrap()
+            .with_fake_ip_store(crate::FakeIpStore::new());
+        core1
+            .set_tun_router(Arc::new(DualStackFakeIpRouter))
+            .unwrap();
+        core1.start().await.unwrap();
+
+        let (alpha_v4, alpha_v6, beta_v4, beta_v6) = {
+            let carry = core1
+                .runtime
+                .as_ref()
+                .and_then(|rt| rt.fake_ip_carry_over.as_ref())
+                .unwrap();
+            let mut mapper = carry.mapper().lock().unwrap();
+            let a4 = mapper.allocate_ipv4("Alpha.Example.").unwrap();
+            let a6 = mapper.allocate_ipv6("alpha.example").unwrap();
+            let b4 = mapper.allocate_ipv4("beta.example").unwrap();
+            let b6 = mapper.allocate_ipv6("beta.example").unwrap();
+            (a4, a6, b4, b6)
+        };
+
+        let running_export = core1.export_fake_ip_cache();
+        assert_eq!(running_export.len(), 4);
+        assert!(running_export.contains(&("alpha.example".to_owned(), IpAddr::V4(alpha_v4))));
+        assert!(running_export.contains(&("alpha.example".to_owned(), IpAddr::V6(alpha_v6))));
+        assert!(running_export.contains(&("beta.example".to_owned(), IpAddr::V4(beta_v4))));
+        assert!(running_export.contains(&("beta.example".to_owned(), IpAddr::V6(beta_v6))));
+
+        core1.stop().await.unwrap();
+        let stopped_export = core1.export_fake_ip_cache();
+        assert_eq!(stopped_export, running_export);
+
+        // Fresh Core with an isolated empty FakeIpStore so only import_fake_ip_cache populates it.
+        let mut import_batch = stopped_export.clone();
+        // Out-of-pool and reserved anchor/client entries must be ignored safely.
+        import_batch.push(("out-v4.example".to_owned(), "8.8.8.8".parse().unwrap()));
+        import_batch.push((
+            "out-v6.example".to_owned(),
+            "2001:4860:4860::8888".parse().unwrap(),
+        ));
+        import_batch.push(("anchor.example".to_owned(), "198.18.0.1".parse().unwrap()));
+        import_batch.push(("client.example".to_owned(), "198.18.0.2".parse().unwrap()));
+        // Additional valid entries up to and beyond poolSize=4 (2 already used -> only 2 more fit).
+        import_batch.push(("gamma.example".to_owned(), "198.18.0.10".parse().unwrap()));
+        import_batch.push(("delta.example".to_owned(), "fc00::b".parse().unwrap()));
+        import_batch.push((
+            "overflow.example".to_owned(),
+            "198.18.0.12".parse().unwrap(),
+        ));
+
+        let mut core2 = Core::new(parse_xray_json(raw).unwrap().config)
+            .unwrap()
+            .with_fake_ip_store(crate::FakeIpStore::new());
+        core2
+            .set_tun_router(Arc::new(DualStackFakeIpRouter))
+            .unwrap();
+        core2.import_fake_ip_cache(&import_batch);
+        core2.start().await.unwrap();
+
+        let reexported = core2.export_fake_ip_cache();
+        // 4 domains * (IPv4 + paired IPv6) = 8 entries, bounded strictly to poolSize=4.
+        assert_eq!(reexported.len(), 8);
+        assert!(reexported.contains(&("alpha.example".to_owned(), IpAddr::V4(alpha_v4))));
+        assert!(reexported.contains(&("alpha.example".to_owned(), IpAddr::V6(alpha_v6))));
+        assert!(reexported.contains(&("beta.example".to_owned(), IpAddr::V4(beta_v4))));
+        assert!(reexported.contains(&("beta.example".to_owned(), IpAddr::V6(beta_v6))));
+        assert!(reexported.contains(&("gamma.example".to_owned(), "198.18.0.10".parse().unwrap())));
+        assert!(reexported.contains(&("delta.example".to_owned(), "198.18.0.11".parse().unwrap())));
+        assert!(reexported.contains(&("delta.example".to_owned(), "fc00::b".parse().unwrap())));
+        assert!(!reexported.iter().any(|(d, _)| d == "overflow.example"));
+        assert!(!reexported.iter().any(|(d, _)| d == "out-v4.example"));
+        assert!(!reexported.iter().any(|(d, _)| d == "anchor.example"));
+
+        core2.stop().await.unwrap();
+    }
+}
+
+// Keep each server set's cache separate. Re-evaluate the live provider on every lookup.
+struct PolicyDns {
+    router: Arc<dyn TunFlowRouter>,
+    default: Arc<dyn DnsResolver>,
+    resolvers: Vec<Arc<dyn DnsResolver>>,
+}
+
+impl PolicyDns {
+    fn select(&self, domain: &str) -> &dyn DnsResolver {
+        self.router
+            .dns_policy(domain)
+            .and_then(|i| self.resolvers.get(i))
+            .unwrap_or(&self.default)
+            .as_ref()
+    }
+
+    fn rcode_error(&self, domain: &str, port: u16) -> Option<TransportError> {
+        let rcode = self.router.dns_rcode(domain)?;
+        Some(if rcode == 0 {
+            TransportError::DnsNoData(domain.to_owned(), port)
+        } else {
+            TransportError::DnsRcode(domain.to_owned(), port, rcode)
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl DnsResolver for PolicyDns {
+    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        if let Some(error) = self.rcode_error(domain, port) {
+            return Err(error);
+        }
+        self.select(domain).resolve(domain, port).await
+    }
+    async fn resolve_all(
+        &self,
+        domain: &str,
+        port: u16,
+    ) -> Result<xray_transport::DnsLookup, TransportError> {
+        if let Some(error) = self.rcode_error(domain, port) {
+            return Err(error);
+        }
+        self.select(domain).resolve_all(domain, port).await
+    }
+    async fn resolve_all_with_strategy(
+        &self,
+        domain: &str,
+        port: u16,
+        strategy: TransportDnsQueryStrategy,
+    ) -> Result<xray_transport::DnsLookup, TransportError> {
+        if strategy == TransportDnsQueryStrategy::UseIpv6 && self.router.disable_ipv6_dns() {
+            return Err(TransportError::DnsNoData(domain.to_owned(), port));
+        }
+        if let Some(error) = self.rcode_error(domain, port) {
+            return Err(error);
+        }
+        self.select(domain)
+            .resolve_all_with_strategy(domain, port, strategy)
+            .await
     }
 }

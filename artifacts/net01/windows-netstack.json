@@ -1,0 +1,30 @@
+{
+  "backend": "production xray-wireguard userspace Netstack / raw in-memory IP packets",
+  "cancellation": true,
+  "control": {
+    "duplicates": 1,
+    "missing_unique_ids": 0,
+    "out_of_order": 1,
+    "rx_full_delta": 0,
+    "submissions": 6,
+    "tx_full_delta": 0,
+    "unique": 5
+  },
+  "drain_and_resume": true,
+  "no_native_sockets": true,
+  "rx_barrier": {
+    "missing": 35,
+    "rx_full_delta": 35,
+    "submitted": 163,
+    "tx_full_delta": 0,
+    "unique_received": 128
+  },
+  "schema": "yokaze.net01.netstack.v1",
+  "tx_barrier": {
+    "missing": 15,
+    "rx_full_delta": 0,
+    "submitted": 111,
+    "tx_full_delta": 15,
+    "unique_received": 96
+  }
+}

@@ -79,3 +79,23 @@ __pycache__/
 !/artifacts/phase45-watchdog.json
 !/artifacts/phase45-windows-safety.json
 !/artifacts/phase45-system-proxy-regression.json
+
+# Local release work: never stage signing material, updater downloads or local reports.
+/dist/
+/updater-staging/
+/backups/
+*.bundle
+*.p7b
+*.p8
+*.pkcs8
+*.snk
+*.jks
+*.part
+*.dmp
+*.rs.bk
+*.rej
+*.swp
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db

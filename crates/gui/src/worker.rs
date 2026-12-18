@@ -1,0 +1,1008 @@
+use crate::setup::{self, Input, Plan, Result};
+use std::{
+    fs, io,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use vpn_host::system_proxy;
+use vpn_ipc::{
+    Control, ControlStatus, NetworkState,
+    pipe::{Client, DEFAULT_PIPE},
+};
+
+pub enum Job {
+    Import(Input),
+    Admin(&'static str),
+    /// A queued route update must not finish the foreground task.
+    Sync(Control),
+    Control(Control),
+    Explain {
+        host: Option<String>,
+        process: Option<String>,
+        port: Option<u16>,
+        tcp: bool,
+    },
+    Recover,
+    Lease,
+    Export(PathBuf),
+    Page(usize),
+    FetchFavicon {
+        domain: String,
+        persist: bool,
+        proxy_addr: Option<std::net::SocketAddr>,
+        allow_network: bool,
+    },
+}
+impl Job {
+    // A custom pipe is diagnostic-only. Never forward a command from
+    // an observer window to the system service, even if a menu goes stale.
+    pub fn allowed_in_observer(&self) -> bool {
+        matches!(
+            self,
+            Job::Import(_)
+                | Job::Page(_)
+                | Job::Explain { .. }
+                | Job::FetchFavicon { persist: false, .. }
+        )
+    }
+}
+pub type Notice = (&'static str, &'static str);
+pub enum Event {
+    Update(crate::updates::UpdateEvent),
+    Sample(
+        Option<ControlStatus>,
+        bool,
+        bool,
+        Option<setup::ServiceInfoView>,
+    ),
+    Explained(vpn_ipc::RouteDecision),
+    Done(std::result::Result<Notice, Notice>, bool),
+    Imported(Plan),
+    Refreshed {
+        id: u64,
+        dns: bool,
+    },
+    FaviconLoaded {
+        domain: String,
+        decoded: Option<crate::site_icons::DecodedFavicon>,
+        attempted_network: bool,
+    },
+}
+
+enum WorkerError {
+    Notice(Notice),
+    Other(Box<dyn std::error::Error>),
+}
+
+impl<E: Into<Box<dyn std::error::Error>>> From<E> for WorkerError {
+    fn from(error: E) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+pub fn admin_notice(code: &str) -> Notice {
+    match code {
+        "uac_cancelled" => (
+            "Запрос прав администратора (UAC) отменён.",
+            "Administrator prompt (UAC) was cancelled.",
+        ),
+        "recover_first" => (
+            "Остались незавершённые маршруты после прошлого сбоя. Выполните восстановление сети в Диагностике.",
+            "Pending network routes from a previous crash. Run network recovery in Diagnostics.",
+        ),
+        "service_build_mismatch" => (
+            "Версия yokaze-service.exe не совпадает с GUI. Запускайте yokaze.exe из полной папки сборки.",
+            "yokaze-service.exe does not match this GUI build. Run yokaze.exe from the full build folder.",
+        ),
+        "wintun_missing" => (
+            "Не найден или не прошёл проверку подписанный wintun.dll рядом с yokaze.exe.",
+            "Official signed wintun.dll is missing or failed verification next to yokaze.exe.",
+        ),
+        "uplink_unavailable" => (
+            "Выбранный сетевой адаптер неактивен. Выберите активный интерфейс в Настройках → Соединение.",
+            "Selected network adapter is unavailable. Pick an active interface in Settings → Network.",
+        ),
+        "foreign_installation" => (
+            "Обнаружена сторонняя служба Yokaze. Удалите её перед переустановкой.",
+            "A foreign Yokaze service installation was detected. Remove it before reinstalling.",
+        ),
+        "stop_first" => (
+            "Служба ещё останавливается. Подождите пару секунд и повторите.",
+            "The service is still stopping. Wait a moment and retry.",
+        ),
+        "awg_requires_tun" => (
+            "Для AmneziaWG требуется режим Full TUN.",
+            "AmneziaWG requires Full TUN mode.",
+        ),
+        "profile_invalid" => (
+            "Профиль содержит ошибки или устарел. Переимпортируйте профиль в Настройках → Профили.",
+            "The profile is invalid or outdated. Re-import it in Settings → Profiles.",
+        ),
+        "access_denied" => (
+            "Нет прав администратора для управления службой Windows.",
+            "Administrator permission is required to manage the Windows service.",
+        ),
+        "service_start_failed" => (
+            "Служба Windows не запустилась. Откройте Настройки → Диагностика для восстановления.",
+            "Windows service failed to start. Open Settings → Diagnostics to recover.",
+        ),
+        _ => (
+            "Операция службы не выполнена. Откройте Настройки → Диагностика.",
+            "Service operation failed. Open Settings → Diagnostics.",
+        ),
+    }
+}
+
+pub fn explain_reason(code: &str) -> Notice {
+    match code {
+        "adapter_conflict" => (
+            "Конфликт адаптера Wintun. Удалите старый адаптер или выполните восстановление в диагностике.",
+            "Wintun adapter conflict. Remove the stale adapter or run recovery in Diagnostics.",
+        ),
+        "uplink_unavailable" => (
+            "Физический интерфейс недоступен. Выберите активный адаптер в настройках.",
+            "Physical uplink unavailable. Select an active adapter in Settings.",
+        ),
+        "route_conflict" => (
+            "Конфликт маршрутов Windows. Выполните откат маршрутов и DNS в диагностике.",
+            "Windows route conflict. Run route and DNS recovery in Diagnostics.",
+        ),
+        "wintun_error" => (
+            "Ошибка драйвера Wintun. Проверьте права службы и файл wintun.dll.",
+            "Wintun driver error. Check service permissions and wintun.dll.",
+        ),
+        "awg_handshake_timeout" => (
+            "Тайм-аут рукопожатия AmneziaWG. Проверьте доступность сервера и ключи профиля.",
+            "AmneziaWG handshake timed out. Check server reachability and profile keys.",
+        ),
+        "policy_error" => (
+            "Ошибка политики маршрутизации. Проверьте правила профиля в разделе Маршруты.",
+            "Routing policy error. Check profile rules in Routing.",
+        ),
+        "core_start_failed" => (
+            "Не удалось запустить транспортное ядро. Проверьте конфигурацию профиля в диагностике.",
+            "Transport core failed to start. Check profile configuration in Diagnostics.",
+        ),
+        _ => (
+            "Сбой операции службы. Подробности доступны в диагностике.",
+            "Service operation failed. Check Diagnostics for details.",
+        ),
+    }
+}
+// Never expose raw provider errors, response bodies or subscription tokens.
+fn import_notice(error: &str) -> Notice {
+    match error {
+        "subscription HTTP 502" => (
+            "HTTP 502. Шлюз подписки не получил ответ. Проверьте полную ссылку или повторите позже.",
+            "HTTP 502. Check the full subscription URL or retry later.",
+        ),
+        "subscription HTTP 401" | "subscription HTTP 403" => (
+            "Доступ к подписке запрещён. Проверьте срок действия и права устройства.",
+            "Access denied. Check subscription expiry and device access.",
+        ),
+        "subscription HTTP 404" | "subscription HTTP 410" => (
+            "Подписка не найдена. Скопируйте полную ссылку из личного кабинета.",
+            "Subscription not found. Copy the full link from your account.",
+        ),
+        "subscription returned markup" | "empty subscription" => (
+            "Вместо профиля получена страница или пустой ответ. Скопируйте прямую ссылку подписки (Mihomo, Base64 или Happ).",
+            "Page or empty response. Copy the direct subscription URL (Mihomo, Base64, or Happ).",
+        ),
+        "subscription download failed" => (
+            "Не удалось загрузить подписку. Проверьте соединение и доступность сервера.",
+            "Download failed. Check your connection and server availability.",
+        ),
+        s if s.starts_with("subscription HTTP 3") => (
+            "Сервер перенаправляет запрос. Нужна прямая HTTPS-ссылка на подписку.",
+            "Redirect refused. Use a direct HTTPS subscription URL.",
+        ),
+        s if s.starts_with("subscription HTTP ") => (
+            "Сервер вернул ошибку HTTP. Проверьте ссылку и доступность подписки.",
+            "HTTP error. Check subscription URL and availability.",
+        ),
+        "profile includes unsupported proxy transports or providers"
+        | "unsupported VLESS carrier"
+        | "unsupported VLESS options"
+        | "unsupported proxy carrier"
+        | "unsupported proxy options"
+        | "unsupported proxy protocol" => (
+            "В профиле есть неподдерживаемые узлы или параметры транспорта.",
+            "Unsupported nodes or transport options.",
+        ),
+        _ => (
+            "Не удалось импортировать профиль. Проверьте формат и параметры узлов.",
+            "Import failed. Check profile format and node settings.",
+        ),
+    }
+}
+
+fn completion(job: &Job) -> Notice {
+    match job {
+        Job::Import(Input::Refresh(_)) => ("Подписка обновлена", "Subscription updated"),
+        Job::Import(_) => ("Профиль добавлен", "Profile added"),
+        Job::Admin("install" | "start") => (
+            "Проверяем доступность службы",
+            "Checking service availability",
+        ),
+        Job::Control(Control::SetDomainRules { .. }) => (
+            "Служба приняла правила сайтов",
+            "Service accepted website rules",
+        ),
+        Job::Control(Control::SetAppRules { .. }) => (
+            "Служба приняла правила программ",
+            "Service accepted app rules",
+        ),
+        Job::Control(Control::SetRouteMode { .. }) => (
+            "Служба приняла режим маршрутизации",
+            "Service accepted routing mode",
+        ),
+        Job::Control(Control::SelectGroup { .. } | Control::Select { .. }) => (
+            "Служба приняла выбор сервера",
+            "Service accepted server selection",
+        ),
+        Job::Control(Control::SetAwgExperiments { .. }) => (
+            "Настройки сохранены. Состояние туннеля не изменилось.",
+            "Settings saved. Tunnel unchanged.",
+        ),
+        Job::Control(Control::CheckPrimary) => ("Проверка запущена", "Check started"),
+        Job::Control(Control::CancelCheck) => ("Проверка отменена", "Check cancelled"),
+        Job::Control(Control::ProbeGroups) => (
+            "Запрос на HTTP-проверку узлов отправлен",
+            "Node HTTP check requested",
+        ),
+        Job::Control(Control::Connect { .. }) => ("Туннель подключён", "Tunnel connected"),
+        Job::Control(Control::Disconnect) => {
+            ("Запрос на отключение принят", "Disconnect request accepted")
+        }
+        _ => ("Запрос выполнен", "Request completed"),
+    }
+}
+fn explain(job: &Job) -> Notice {
+    match job {
+        Job::Control(Control::SetAwgExperiments { .. }) => (
+            "Настройки не подтверждены. Проверьте состояние службы.",
+            "Settings not confirmed. Check service status.",
+        ),
+        Job::Import(_) => (
+            "Проверьте ссылку и формат профиля.",
+            "Check the subscription link and profile format.",
+        ),
+        Job::Admin("install") => (
+            "Проверьте профиль, права и комплект сборки службы.",
+            "Check profile, permissions and matching service build.",
+        ),
+        Job::Admin(_) => (
+            "Проверьте права и состояние службы Windows.",
+            "Check permissions and Windows service state.",
+        ),
+        Job::Control(Control::SelectGroup { .. } | Control::Select { .. }) => (
+            "Узел не выбран. Проверьте селектор и доступность узла.",
+            "Selection failed. Check selector and node availability.",
+        ),
+        Job::Control(Control::Disconnect) => (
+            "Не удалось отключиться. Проверьте откат в диагностике.",
+            "Disconnect failed. Check recovery in Diagnostics.",
+        ),
+        Job::Control(Control::Connect { .. }) | Job::Lease => (
+            "Проверьте подключение и прокси Windows в диагностике.",
+            "Check the connection and Windows proxy in Diagnostics.",
+        ),
+        Job::Control(Control::SetMode { .. }) => (
+            "Не удалось переключить режим. Отключите VPN и проверьте диагностику.",
+            "Could not switch mode. Disconnect VPN and check Diagnostics.",
+        ),
+        Job::Control(Control::SetRouteMode { .. }) => (
+            "Не удалось переключить маршрутизацию. Проверьте состояние службы.",
+            "Could not switch routing mode. Check service state.",
+        ),
+        Job::Control(Control::SetDomainRules { .. }) => (
+            "Не удалось применить правила сервисов. Проверьте состояние службы.",
+            "Could not apply service rules. Check service state.",
+        ),
+        Job::Control(Control::SetAppRules { .. }) => (
+            "Не удалось применить правила приложений. Проверьте состояние службы.",
+            "Could not apply app rules. Check service state.",
+        ),
+        Job::Control(Control::CheckPrimary) => (
+            "Нужны активный узел и адрес проверки. Проверьте версию службы.",
+            "Check the selected node, health URL and service version.",
+        ),
+        Job::Control(Control::ProbeGroups) => (
+            "Не удалось запросить проверку узлов. Проверьте связь со службой.",
+            "Could not request a node check. Check the service connection.",
+        ),
+        Job::Export(_) => (
+            "Выберите новое имя файла и проверьте доступ.",
+            "Choose a new file name and check permissions.",
+        ),
+        _ => (
+            "Команда не выполнена. Откройте диагностику.",
+            "Request failed. Open Diagnostics.",
+        ),
+    }
+}
+async fn call(pipe: &str, pid: u32, c: Control) -> io::Result<ControlStatus> {
+    Client::connect_verified(pipe, pid).await?.control(c).await
+}
+pub fn journal() -> PathBuf {
+    setup::home().join("proxy-lease.json")
+}
+async fn lease(pid: u32, endpoint: std::net::SocketAddr) -> Result<()> {
+    fs::create_dir_all(setup::home())?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("--system-proxy-lease")
+        .arg("--server-pid")
+        .arg(pid.to_string())
+        .arg("--journal")
+        .arg(journal())
+        .spawn()?;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if system_proxy::matches_endpoint(endpoint)? {
+            return Ok(());
+        }
+    }
+    Err("proxy not confirmed".into())
+}
+async fn sample(pipe: &str, pid: u32, page: usize) -> io::Result<ControlStatus> {
+    let mut s = call(
+        pipe,
+        pid,
+        match page {
+            3 => Control::Profiles,
+            7 => Control::Diagnostics,
+            _ => Control::Groups { offset: 0 },
+        },
+    )
+    .await?;
+    let online = s.network == NetworkState::Connected;
+    if let Some(d) = s.details.as_mut() {
+        if matches!(page, 1 | 2 | 4 | 6) {
+            while d.more && d.members.len() < 1024 {
+                let Some(next) = call(
+                    pipe,
+                    pid,
+                    Control::Groups {
+                        offset: d.members.len(),
+                    },
+                )
+                .await?
+                .details
+                else {
+                    break;
+                };
+                if d.session != next.session || next.members.is_empty() {
+                    break;
+                }
+                d.members.extend(next.members);
+                d.more = next.more;
+            }
+        }
+        if online && page == 1 {
+            if let Ok(resp) = call(pipe, pid, Control::Connections { after: 0 }).await
+                && let Some(next) = resp.details
+                && d.session == next.session
+            {
+                let skip = next.connections.len().saturating_sub(16);
+                d.connections = next.connections.into_iter().skip(skip).collect();
+            }
+        } else if online && page == 5 {
+            let mut after = 0;
+            loop {
+                let Some(next) = call(pipe, pid, Control::Connections { after })
+                    .await?
+                    .details
+                else {
+                    break;
+                };
+                if d.session != next.session {
+                    break;
+                }
+                let Some(last) = next.connections.last() else {
+                    break;
+                };
+                if last.id <= after {
+                    break;
+                }
+                after = last.id;
+                d.connections.extend(next.connections);
+                d.more = next.more;
+                if !d.more || d.connections.len() >= 512 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(s)
+}
+async fn run(
+    job: Job,
+    tx: &UnboundedSender<Event>,
+    active_proxy: Option<std::net::SocketAddr>,
+    can_control_service: bool,
+) -> std::result::Result<(), WorkerError> {
+    match job {
+        Job::Import(i) => {
+            let refresh_id = match &i {
+                Input::Refresh(id) => Some(*id),
+                _ => None,
+            };
+            let p = setup::import(i, active_proxy).await?;
+            if let Some(id) = refresh_id {
+                if can_control_service
+                    && setup::plan().profile == id
+                    && let Some(pid) = setup::pid()
+                {
+                    let _ = call(DEFAULT_PIPE, pid, Control::RefreshSubscription).await;
+                }
+                let _ = tx.send(Event::Refreshed {
+                    id: p.profile,
+                    dns: p.dns,
+                });
+            } else {
+                let _ = tx.send(Event::Imported(p));
+            }
+        }
+        Job::Admin(a) => setup::elevate(a).map_err(|e| {
+            WorkerError::Notice(admin_notice(setup::classify_admin_error(&e.to_string())))
+        })?,
+        Job::Recover => system_proxy::recover(&journal())?,
+        Job::Page(_) | Job::FetchFavicon { .. } => {}
+        job => {
+            let pid = setup::pid().ok_or("offline")?;
+            match job {
+                Job::Export(file) => {
+                    let s = call(DEFAULT_PIPE, pid, Control::Diagnostics).await?;
+                    let d = s.details.ok_or("no data")?;
+                    let report = serde_json::json!({"network":s.network,"protection":s.protection,"rollback_pending":s.rollback_pending,"metrics":d.metrics,"events":d.events,"full_tun":d.full_tun});
+                    serde_json::to_writer_pretty(fs::File::create_new(file)?, &report)?;
+                }
+                Job::Control(c) => {
+                    let connect = matches!(c, Control::Connect { .. });
+                    match call(DEFAULT_PIPE, pid, c).await {
+                        Ok(s) => {
+                            if connect && s.network != NetworkState::Connected {
+                                if let Ok(diag) =
+                                    call(DEFAULT_PIPE, pid, Control::Diagnostics).await
+                                    && let Some(code) = diag.details.and_then(|d| d.last_error)
+                                {
+                                    return Err(WorkerError::Notice(explain_reason(&code)));
+                                }
+                                return Err(WorkerError::Other("connect failed".into()));
+                            }
+                            if connect
+                                && let Some(addr) = s.proxy_address
+                                && s.network == NetworkState::Connected
+                            {
+                                lease(pid, addr).await?;
+                            }
+                        }
+                        Err(e) => {
+                            if connect
+                                && let Ok(diag) =
+                                    call(DEFAULT_PIPE, pid, Control::Diagnostics).await
+                                && let Some(code) = diag.details.and_then(|d| d.last_error)
+                            {
+                                return Err(WorkerError::Notice(explain_reason(&code)));
+                            }
+                            return Err(WorkerError::Other(e.into()));
+                        }
+                    }
+                }
+                Job::Lease => {
+                    let s = call(DEFAULT_PIPE, pid, Control::Diagnostics).await?;
+                    lease(pid, s.proxy_address.ok_or("no proxy")?).await?
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
+fn is_safe_public_https_favicon_url(url: &url::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.contains('.')
+        && lower != "localhost"
+        && !lower.ends_with(".local")
+        && !lower.ends_with(".internal")
+        && !lower.ends_with(".lan")
+        && !lower.ends_with(".home.arpa")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaviconFetchRoute {
+    SkipOffline,
+    ViaProxy(std::net::SocketAddr),
+    DirectFullTun,
+}
+
+fn resolve_favicon_fetch_route(
+    allow_network: bool,
+    vpn_connected: bool,
+    vpn_full_tun: bool,
+    active_proxy: Option<std::net::SocketAddr>,
+    requested_proxy: Option<std::net::SocketAddr>,
+) -> FaviconFetchRoute {
+    if !allow_network || !vpn_connected {
+        return FaviconFetchRoute::SkipOffline;
+    }
+    if let Some(proxy) = active_proxy
+        .or(requested_proxy)
+        .filter(|addr| addr.ip().is_loopback())
+    {
+        return FaviconFetchRoute::ViaProxy(proxy);
+    }
+    if vpn_full_tun {
+        FaviconFetchRoute::DirectFullTun
+    } else {
+        // Connected in System Proxy mode without a loopback proxy endpoint: fail closed
+        // instead of leaking custom domains directly to the ISP.
+        FaviconFetchRoute::SkipOffline
+    }
+}
+
+async fn fetch_favicon_candidate(
+    raw_url: &str,
+    proxy_addr: Option<std::net::SocketAddr>,
+) -> Option<Vec<u8>> {
+    const MAX_FAVICON_BYTES: usize = 128 * 1024;
+    let mut current = vpn_host::http::parse_url(raw_url).ok()?;
+    for _ in 0..=3 {
+        if !is_safe_public_https_favicon_url(&current) {
+            return None;
+        }
+        if let Some(proxy) = proxy_addr {
+            let target = current.clone();
+            let fetched = tokio::time::timeout(
+                Duration::from_millis(3500),
+                tokio::task::spawn_blocking(move || {
+                    setup::fetch_https_via_proxy_blocking(&target, proxy, MAX_FAVICON_BYTES)
+                }),
+            )
+            .await
+            .ok()?
+            .ok()??;
+            if (300..400).contains(&fetched.status_code) {
+                let loc = fetched.location?;
+                current = current.join(loc.trim()).ok()?;
+                continue;
+            }
+            if (200..300).contains(&fetched.status_code)
+                && crate::site_icons::looks_like_supported_image(&fetched.body)
+            {
+                return Some(fetched.body);
+            }
+            return None;
+        }
+
+        let resp = tokio::time::timeout(
+            Duration::from_millis(3200),
+            vpn_host::http::fetch(&current, None, None, None, None, None, MAX_FAVICON_BYTES),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        if resp.status.is_redirection() {
+            let loc = resp.location?;
+            current = current.join(loc.trim()).ok()?;
+            continue;
+        }
+        if resp.status.is_success() && crate::site_icons::looks_like_supported_image(&resp.body) {
+            return Some(resp.body.to_vec());
+        }
+        return None;
+    }
+    None
+}
+
+async fn fetch_favicon_bytes(
+    domain: &str,
+    proxy_addr: Option<std::net::SocketAddr>,
+) -> Option<Vec<u8>> {
+    let clean = crate::services::sanitize_domain_suffix(domain)?;
+    let candidates = [
+        format!(
+            "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://{clean}&size=64"
+        ),
+        format!("https://icons.duckduckgo.com/ip3/{clean}.ico"),
+        format!("https://www.google.com/s2/favicons?domain={clean}&sz=64"),
+        format!("https://{clean}/favicon.ico"),
+    ];
+    for url in &candidates {
+        if let Some(bytes) = fetch_favicon_candidate(url, proxy_addr).await {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+pub fn start(
+    pipe: String,
+    observe: Option<u32>,
+    readonly: bool,
+) -> (
+    UnboundedSender<Job>,
+    UnboundedReceiver<Event>,
+    Option<crate::updates::UpdateSender>,
+) {
+    let (send, mut jobs) = unbounded_channel();
+    let (tx, rx) = unbounded_channel();
+    let updates = if readonly {
+        None
+    } else {
+        crate::updates::start_worker(tx.clone())
+    };
+    std::thread::Builder::new()
+        .stack_size(12 << 20)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut page = 1;
+                let favicon_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                loop {
+                    let pid = if pipe == DEFAULT_PIPE {
+                        setup::pid()
+                    } else {
+                        observe
+                    };
+                    let s = if let Some(pid) = pid {
+                        sample(&pipe, pid, page).await.ok()
+                    } else {
+                        None
+                    };
+                    let vpn_connected = s
+                        .as_ref()
+                        .is_some_and(|v| v.network == NetworkState::Connected);
+                    let vpn_full_tun = s
+                        .as_ref()
+                        .and_then(|v| v.details.as_deref())
+                        .is_some_and(|d| d.full_tun);
+                    let active_proxy = s
+                        .as_ref()
+                        .filter(|v| v.network == NetworkState::Connected)
+                        .and_then(|v| v.proxy_address)
+                        .filter(|addr| addr.ip().is_loopback());
+                    let proxy = s
+                        .as_ref()
+                        .and_then(|v| v.proxy_address)
+                        .is_some_and(|endpoint| {
+                            system_proxy::matches_endpoint(endpoint).unwrap_or(false)
+                        });
+                    let visible = s.is_some()
+                        || async {
+                            let mut c = Client::connect(&pipe).await?;
+                            c.request(vpn_ipc::Command::GetStatus).await
+                        }
+                        .await
+                        .is_ok();
+                    if tx
+                        .send(Event::Sample(
+                            s,
+                            visible,
+                            proxy,
+                            if pipe == DEFAULT_PIPE {
+                                setup::service_info()
+                            } else {
+                                None
+                            },
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(if visible { 1 } else { 3 }),
+                        jobs.recv(),
+                    )
+                    .await
+                    {
+                        Ok(None) => break,
+                        Ok(Some(Job::Page(p))) => page = p,
+                        Ok(Some(Job::FetchFavicon {
+                            domain,
+                            persist,
+                            proxy_addr,
+                            allow_network,
+                        })) => {
+                            let sem = favicon_sem.clone();
+                            let tx_fav = tx.clone();
+                            let allow_persist = persist && pipe == DEFAULT_PIPE;
+                            let route = resolve_favicon_fetch_route(
+                                allow_network,
+                                vpn_connected,
+                                vpn_full_tun,
+                                active_proxy,
+                                proxy_addr,
+                            );
+                            tokio::spawn(async move {
+                                let _permit = sem.acquire_owned().await.ok();
+                                let dom_disk = domain.clone();
+                                if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
+                                    crate::site_icons::load_disk_cached_favicon(&dom_disk)
+                                })
+                                .await
+                                {
+                                    let _ = tx_fav.send(Event::FaviconLoaded {
+                                        domain,
+                                        decoded: Some(cached),
+                                        attempted_network: false,
+                                    });
+                                    return;
+                                }
+                                let fetch_proxy = match route {
+                                    FaviconFetchRoute::SkipOffline => {
+                                        let _ = tx_fav.send(Event::FaviconLoaded {
+                                            domain,
+                                            decoded: None,
+                                            attempted_network: false,
+                                        });
+                                        return;
+                                    }
+                                    FaviconFetchRoute::ViaProxy(addr) => Some(addr),
+                                    FaviconFetchRoute::DirectFullTun => None,
+                                };
+                                let raw_bytes = fetch_favicon_bytes(&domain, fetch_proxy).await;
+                                let decoded = if let Some(raw) = raw_bytes {
+                                    let dom_persist = domain.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let decoded =
+                                            crate::site_icons::decode_favicon_background(&raw);
+                                        if allow_persist && decoded.is_some() {
+                                            crate::site_icons::persist_favicon_bytes(
+                                                &dom_persist,
+                                                &raw,
+                                            );
+                                        }
+                                        decoded
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                };
+                                let _ = tx_fav.send(Event::FaviconLoaded {
+                                    domain,
+                                    decoded,
+                                    attempted_network: true,
+                                });
+                            });
+                        }
+                        Ok(Some(Job::Explain {
+                            host,
+                            process,
+                            port,
+                            tcp,
+                        })) => {
+                            let target_pid = if pipe == DEFAULT_PIPE {
+                                setup::pid()
+                            } else {
+                                observe
+                            };
+                            if let Some(pid) = target_pid
+                                && let Ok(resp) = call(
+                                    &pipe,
+                                    pid,
+                                    Control::ExplainRoute {
+                                        host,
+                                        process,
+                                        port,
+                                        tcp,
+                                    },
+                                )
+                                .await
+                                && let Some(decision) =
+                                    resp.details.and_then(|d| d.route_explanation)
+                            {
+                                let _ = tx.send(Event::Explained(decision));
+                            }
+                        }
+                        Ok(Some(job)) => {
+                            let (job, background) = match job {
+                                Job::Sync(command) => (Job::Control(command), true),
+                                other => (other, false),
+                            };
+                            let importing = matches!(&job, Job::Import(_));
+                            let success = completion(&job);
+                            let reason = explain(&job);
+                            let result = if pipe == DEFAULT_PIPE || job.allowed_in_observer() {
+                                run(job, &tx, active_proxy, pipe == DEFAULT_PIPE)
+                                    .await
+                                    .map_err(|e| match e {
+                                        WorkerError::Notice(notice) => notice,
+                                        WorkerError::Other(err) => {
+                                            if importing {
+                                                import_notice(&err.to_string())
+                                            } else {
+                                                reason
+                                            }
+                                        }
+                                    })
+                            } else {
+                                Err(reason)
+                            };
+                            let _ = tx.send(Event::Done(result.map(|_| success), background));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            })
+        })
+        .expect("IPC worker");
+    (send, rx, updates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_errors_keep_secrets_private() {
+        assert!(import_notice("subscription HTTP 502").0.contains("502"));
+        assert!(
+            !import_notice("https://example.test/secret")
+                .0
+                .contains("secret")
+        );
+    }
+    #[test]
+    fn observer_cannot_mutate_the_system_or_export_from_the_default_pipe() {
+        for job in [
+            Job::Admin("stop"),
+            Job::Admin("install"),
+            Job::Lease,
+            Job::Recover,
+            Job::Export(PathBuf::new()),
+            Job::Control(Control::Connect { outbound: None }),
+            Job::Control(Control::Disconnect),
+            Job::Sync(Control::Disconnect),
+            Job::Control(Control::Preferences {
+                gaming: true,
+                auto_connect: true,
+            }),
+        ] {
+            assert!(!job.allowed_in_observer());
+        }
+        assert!(
+            !Job::FetchFavicon {
+                domain: "kinopoisk.ru".into(),
+                persist: true,
+                proxy_addr: None,
+                allow_network: false,
+            }
+            .allowed_in_observer()
+        );
+        assert!(
+            Job::FetchFavicon {
+                domain: "kinopoisk.ru".into(),
+                persist: false,
+                proxy_addr: None,
+                allow_network: false,
+            }
+            .allowed_in_observer()
+        );
+        assert!(Job::Page(2).allowed_in_observer());
+    }
+
+    #[test]
+    fn favicon_fetch_route_blocks_offline_leaks_and_enforces_local_proxy_in_split_mode() {
+        let local_proxy: std::net::SocketAddr = "127.0.0.1:17871".parse().unwrap();
+        let remote_proxy: std::net::SocketAddr = "198.51.100.10:8080".parse().unwrap();
+
+        // Disconnected: never leak custom domains directly to ISP.
+        assert_eq!(
+            resolve_favicon_fetch_route(true, false, false, Some(local_proxy), Some(local_proxy)),
+            FaviconFetchRoute::SkipOffline
+        );
+        assert_eq!(
+            resolve_favicon_fetch_route(true, false, true, None, None),
+            FaviconFetchRoute::SkipOffline
+        );
+
+        // Connected in System Proxy / Split mode: must route via loopback HTTP CONNECT proxy.
+        assert_eq!(
+            resolve_favicon_fetch_route(true, true, false, Some(local_proxy), None),
+            FaviconFetchRoute::ViaProxy(local_proxy)
+        );
+        assert_eq!(
+            resolve_favicon_fetch_route(true, true, false, None, Some(local_proxy)),
+            FaviconFetchRoute::ViaProxy(local_proxy)
+        );
+
+        // System Proxy mode without a loopback proxy fails closed instead of going direct.
+        assert_eq!(
+            resolve_favicon_fetch_route(true, true, false, None, None),
+            FaviconFetchRoute::SkipOffline
+        );
+        assert_eq!(
+            resolve_favicon_fetch_route(true, true, false, Some(remote_proxy), Some(remote_proxy)),
+            FaviconFetchRoute::SkipOffline
+        );
+
+        // Full TUN mode routes automatically via Wintun when no explicit proxy is active.
+        assert_eq!(
+            resolve_favicon_fetch_route(true, true, true, None, None),
+            FaviconFetchRoute::DirectFullTun
+        );
+
+        // Explicit offline/no-network request skips network even when connected.
+        assert_eq!(
+            resolve_favicon_fetch_route(false, true, true, None, None),
+            FaviconFetchRoute::SkipOffline
+        );
+    }
+
+    #[test]
+    fn favicon_url_guard_blocks_http_loopback_and_ip_literals() {
+        for ok_url in [
+            "https://t2.gstatic.com/faviconV2?url=https://kinopoisk.ru&size=64",
+            "https://icons.duckduckgo.com/ip3/habr.com.ico",
+            "https://kinopoisk.ru/favicon.ico",
+        ] {
+            let parsed = url::Url::parse(ok_url).unwrap();
+            assert!(is_safe_public_https_favicon_url(&parsed), "{ok_url}");
+        }
+        for blocked in [
+            "http://kinopoisk.ru/favicon.ico",
+            "https://127.0.0.1/favicon.ico",
+            "https://192.168.1.1/favicon.ico",
+            "https://[::1]/favicon.ico",
+            "https://localhost/favicon.ico",
+            "https://router.local/favicon.ico",
+            "https://kinopoisk.ru:8443/favicon.ico",
+        ] {
+            let parsed = url::Url::parse(blocked).unwrap();
+            assert!(!is_safe_public_https_favicon_url(&parsed), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn explain_reason_covers_redacted_codes_without_secrets() {
+        for code in [
+            "adapter_conflict",
+            "uplink_unavailable",
+            "route_conflict",
+            "wintun_error",
+            "awg_handshake_timeout",
+            "policy_error",
+            "core_start_failed",
+            "unknown_code",
+        ] {
+            let (ru, en) = explain_reason(code);
+            assert!(!ru.is_empty());
+            assert!(!en.is_empty());
+            assert!(!ru.contains("C:\\"));
+            assert!(!en.contains("C:\\"));
+        }
+        assert!(explain_reason("adapter_conflict").1.contains("Wintun"));
+        assert!(
+            explain_reason("awg_handshake_timeout")
+                .1
+                .contains("AmneziaWG")
+        );
+    }
+}

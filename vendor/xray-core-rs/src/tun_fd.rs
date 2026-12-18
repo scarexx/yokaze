@@ -1,5 +1,6 @@
 use libc::c_int;
 
+#[cfg(unix)]
 const MAX_IP_PACKET_SIZE: usize = 65_535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +48,14 @@ impl TunFdConfig {
     }
 
     pub fn close_if_owned(&self) {
+        #[cfg(unix)]
         if self.close_policy == TunFdClosePolicy::Owned && self.fd >= 0 {
             unsafe {
                 libc::close(self.fd);
             }
         }
+        #[cfg(not(unix))]
+        let _ = self;
     }
 }
 
@@ -123,35 +127,34 @@ mod platform {
 
     struct TunFd {
         fd: OwnedFd,
-        config: TunFdConfig,
     }
 
     impl TunFd {
         fn new(config: TunFdConfig) -> io::Result<Self> {
             // A raw descriptor supplied by a host cannot guarantee AsyncFd's
             // lifetime. Duplicate it atomically with CLOEXEC so the registration
-            // has its own owner even when the original is borrowed.
+            // has its own owner even when the original is borrowed, and close
+            // an owned original immediately so it cannot stay open without
+            // FD_CLOEXEC across child execs.
             let fd = unsafe { libc::fcntl(config.fd, libc::F_DUPFD_CLOEXEC, 0) };
-            if fd < 0 {
-                let error = io::Error::last_os_error();
-                config.close_if_owned();
+            let error = if fd < 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            config.close_if_owned();
+            if let Some(error) = error {
                 return Err(error);
             }
             // SAFETY: fcntl returned a new open descriptor that we alone own.
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            Ok(Self { fd, config })
+            Ok(Self { fd })
         }
     }
 
     impl AsRawFd for TunFd {
         fn as_raw_fd(&self) -> RawFd {
             self.fd.as_raw_fd()
-        }
-    }
-
-    impl Drop for TunFd {
-        fn drop(&mut self) {
-            self.config.close_if_owned();
         }
     }
 

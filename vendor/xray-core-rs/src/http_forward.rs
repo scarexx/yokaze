@@ -61,7 +61,7 @@ pub(crate) async fn forward_plain_request(
     // its own, without the inbound's sniffing settings, so nothing sniffs
     // it, and routing sees the protocol as `http/1.1`.
     let route_target = restored.target;
-    let dial_target = route_target.clone();
+    let mut dial_target = route_target.clone();
     let protocol = "http/1.1";
 
     let mut attributes = ContentAttributes::default();
@@ -76,16 +76,22 @@ pub(crate) async fn forward_plain_request(
         protocol: Some(protocol),
         attributes: Some(&attributes),
     };
-    let selected = context
-        .router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            context.dns.destination.as_ref(),
-        )
-        .await;
+    let real_ip = (restored.provenance
+        == crate::dns_outbound_runtime::FakeIpTargetProvenance::Outside)
+        .then(|| match &request.destination.addr {
+            xray_routing::TargetAddr::Ip(ip) => Some(*ip),
+            xray_routing::TargetAddr::Domain(_) => None,
+        })
+        .flatten();
+    let selected = crate::tun_route::select_listener(
+        context.router,
+        &route,
+        &route_target,
+        &mut dial_target,
+        real_ip,
+        context.dns,
+    )
+    .await;
     let source = context.logger.is_enabled().then(|| {
         inbound
             .peer_addr()

@@ -1,0 +1,45 @@
+[package]
+name = "xray-proxy"
+version = "0.11.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MPL-2.0"
+repository = "https://github.com/aimalygin/xray-rust"
+publish = false
+description = "Bounded client protocol primitives for xray-rust"
+
+[features]
+fuzzing = []
+
+[dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["alloc", "non-fips", "prebuilt-nasm"] }
+blake3 = { version = "1.8.5", features = ["zeroize", "pure"] }
+chacha20 = { version = "0.10.2", default-features = false, features = ["xchacha"] }
+chacha20poly1305 = "0.11.0"
+crc32fast = "1.5"
+md-5 = { version = "0.11", features = ["zeroize"] }
+sha3 = { version = "0.11", features = ["zeroize"] }
+base64 = "0.23.1"
+bytes = "1"
+idna = "1"
+prost = "0.14"
+rand = "0.8"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+xray-routing = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+zeroize = "1"
+
+[dev-dependencies]
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+serde_json = "1"
+
+[[bench]]
+name = "aead_backends"
+harness = false
+
+[[bench]]
+name = "record_erasure"
+harness = false

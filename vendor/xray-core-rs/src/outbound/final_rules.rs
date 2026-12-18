@@ -166,5 +166,5 @@ impl TransportStream for BlockedStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;

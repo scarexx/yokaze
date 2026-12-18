@@ -63,56 +63,74 @@ def wait_for_window(process):
         if process.poll() is not None:
             raise RuntimeError(process.communicate())
         time.sleep(0.1)
-    raise RuntimeError("Nexus window did not appear")
+    raise RuntimeError("yokaze window did not appear")
 
 
 def screenshot(gui, args, image_path, keyboard=False):
-    from PIL import ImageGrab
+    from PIL import Image
 
     user32 = ctypes.windll.user32
     user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    # Capture only the test window. No foreground stealing or unrelated desktop pixels.
+    def capture(hwnd):
+        gdi = ctypes.windll.gdi32
+        rect = wintypes.RECT()
+        assert user32.GetClientRect(hwnd, ctypes.byref(rect))
+        w, h = rect.right, rect.bottom
+        dc = user32.GetDC(hwnd)
+        mem = gdi.CreateCompatibleDC(dc)
+        bitmap = gdi.CreateCompatibleBitmap(dc, w, h)
+        previous = gdi.SelectObject(mem, bitmap)
+        try:
+            if not user32.PrintWindow(hwnd, mem, 3):  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+                raise RuntimeError("Cannot capture GPUI client area")
+            buf = ctypes.create_string_buffer(w * h * 4)
+            assert gdi.GetBitmapBits(bitmap, len(buf), buf) == len(buf)
+            image = Image.frombytes("RGB", (w, h), buf.raw, "raw", "BGRX")
+            assert image.getbbox(), "GPUI returned an empty frame"
+            return image
+        finally:
+            gdi.SelectObject(mem, previous)
+            gdi.DeleteObject(bitmap)
+            gdi.DeleteDC(mem)
+            user32.ReleaseDC(hwnd, dc)
 
     def key(handle, value):
         state = (user32.MapVirtualKeyW(value, 0) << 16) | 1
         if not user32.PostMessageW(handle, 0x0100, value, state):
-            raise RuntimeError("Nexus keyboard input could not be posted")
+            raise RuntimeError("yokaze keyboard input could not be posted")
         user32.PostMessageW(handle, 0x0101, value, state | (3 << 30))
 
     with subprocess.Popen([gui, *args], **PROCESS_OPTIONS) as process:
         try:
             handle = wait_for_window(process)
-            user32.SetForegroundWindow(handle)
-            time.sleep(0.65)
-            if user32.GetForegroundWindow() != handle:
-                raise RuntimeError("Nexus lost foreground before capture")
-            rect = wintypes.RECT()
-            result = ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(handle), 9, ctypes.byref(rect), ctypes.sizeof(rect))
-            if result != 0 and not user32.GetWindowRect(handle, ctypes.byref(rect)):
-                raise RuntimeError("Nexus bounds unavailable")
-            bounds = (rect.left, rect.top, rect.right, rect.bottom)
+            time.sleep(1.15)
+            if process.poll() is not None:
+                raise RuntimeError(process.communicate())
             if keyboard:
                 from PIL import ImageChops
 
-                initial = ImageGrab.grab(bbox=bounds, all_screens=True)
+                initial = capture(handle)
                 key(handle, 0x09)
                 key(handle, 0x09)
                 time.sleep(0.25)
-                focused = ImageGrab.grab(bbox=bounds, all_screens=True)
-                change = ImageChops.difference(initial, focused).getbbox()
-                assert change and change[1] > 28 and change[3] < 105, change
+                focused = capture(handle)
+                # Only compare the left sidebar below the 36px custom titlebar. The ribbon in the main view animates.
+                w, h = initial.size
+                sidebar = (0, 36, int(w * 0.25), h)
+                change = ImageChops.difference(initial, focused).crop(sidebar).getbbox()
+                assert change and change[2] <= int(w * 0.25), change
                 focused.save(image_path.with_name("keyboard-focus-en.png"))
                 key(handle, 0x0D)
-                time.sleep(0.25)
-                activated = ImageGrab.grab(bbox=bounds, all_screens=True)
+                time.sleep(0.55)
+                activated = capture(handle)
                 change = ImageChops.difference(focused, activated).getbbox()
                 assert change and change[3] > 150, change
-            image = ImageGrab.grab(bbox=bounds, all_screens=True)
+            image = capture(handle)
             image.save(image_path)
-            print(f"Captured {image_path} at {image.width} x {image.height}")
+            print(f"Captured {image_path} at {image.width} x {image.height}, {user32.GetDpiForWindow(handle)} DPI")
             user32.PostMessageW(handle, 0x10, 0, 0)
             assert process.wait(timeout=10) == 0
         finally:
@@ -136,7 +154,7 @@ def check_ipc(bin_dir, output):
             if output:
                 screenshot(gui, ["--pipe", name], output / "overview-ru.png")
                 assert service.poll() is None and run_status(cli, name) == snapshot
-                screenshot(gui, ["--pipe", name, "--lang", "en"], output / "diagnostics-en.png", keyboard=True)
+                screenshot(gui, ["--pipe", name, "--lang", "en"], output / "proxies-en.png", keyboard=True)
             print("Local IPC status and subscription verified")
         finally:
             stop(service)

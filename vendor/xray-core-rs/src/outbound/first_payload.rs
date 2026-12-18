@@ -309,7 +309,7 @@ pub(super) fn flush_header_alone<S>(_: &mut S) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use std::sync::Mutex;

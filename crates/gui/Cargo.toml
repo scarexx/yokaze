@@ -14,3 +14,17 @@ gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false }
 tokio.workspace = true
 vpn-ipc = { path = "../ipc" }
+vpn-updater = { path = "../updater" }
+
+serde.workspace = true
+serde_json.workspace = true
+vpn-host = {path="../host"}
+vpn-subscription = {path="../subscription"}
+sha2 = "0.10"
+url = "2"
+windows-service = "=0.8.1"
+windows-sys = {version="=0.61.2", features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_System_Registry","Win32_System_Threading","Win32_System_Services","Win32_Security_Authorization","Win32_Storage_FileSystem"]}
+image = { version="0.25",default-features=false }
+tray-icon = {version="0.21",default-features=false}
+[build-dependencies]
+embed-resource = "3"

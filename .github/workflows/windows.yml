@@ -1,0 +1,105 @@
+name: Windows RC (verify only)
+
+on:
+  pull_request:
+    branches: [main, 'codex/integration']
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_TEST_THREADS: 1
+  CARGO_PROFILE_TEST_DEBUG: 0
+  PYTHONUTF8: '1'
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check workspace, lockfile and tag
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Incorrect checkout' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python packaging/release.py --check-project --tag "$env:GITHUB_REF_NAME"
+          } else {
+            python packaging/release.py --check-project
+          }
+      - name: Select pinned Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - run: cargo fmt --all -- --check
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p vpn-host --features experimental-awg-tx,experimental-awg-fair
+      - name: Require actual runtime and updater cases, not empty filters
+        run: |
+          function Check-Tests([string]$crate, [string]$filter) {
+            $cmd = @('test', '--locked', '-p', $crate)
+            if ($filter) { $cmd += $filter }
+            cargo @cmd | Tee-Object -Variable report
+            if ($LASTEXITCODE -ne 0 -or -not ($report -match 'test result: ok\. [1-9][0-9]* passed;')) {
+              throw "No passing test suite for $crate $filter"
+            }
+          }
+          Check-Tests 'vpn-ipc' 'awg_experiments_'
+          Check-Tests 'vpn-host' 'awg_runtime_'
+          Check-Tests 'vpn-host' 'inline_awg_netstack_outbound_relays_udp_over_loopback'
+          Check-Tests 'vpn-updater' ''
+      - run: python -m unittest discover -s tests -p "test_net01*.py"
+      - run: python -m unittest discover -s packaging
+      - run: git diff --exit-code -- Cargo.lock
+
+  package:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup show active-toolchain
+      - run: dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/wix"
+      - name: Build checked portable ZIP and MSI (no install)
+        run: python packaging/release.py --tag "$env:GITHUB_REF_NAME" --wix "$env:RUNNER_TEMP/wix/wix.exe"
+      - run: python packaging/release.py --check-project --tag "$env:GITHUB_REF_NAME" --changelog target/CHANGELOG-RC.md
+      - name: Require valid Authenticode on pinned Wintun
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath 'target/release/wintun.dll'
+          if ($signature.Status -ne 'Valid') { throw 'Untrusted Wintun signature' }
+      - name: Recheck asset hashes
+        run: |
+          $lines = @(Get-Content -LiteralPath target/dist/SHA256SUMS.txt)
+          if ($lines.Count -ne 2) { throw 'Expected MSI and portable ZIP only' }
+          foreach ($line in $lines) {
+            if ($line -cnotmatch '^([a-f0-9]{64})  (yokaze-[a-z0-9.-]+-windows-x64(?:-portable\.zip|\.msi))$') { throw 'Invalid checksum entry' }
+            if ((Get-FileHash -LiteralPath (Join-Path target/dist $Matches[2]) -Algorithm SHA256).Hash -ne $Matches[1]) { throw 'Checksum mismatch' }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-unsigned-${{ github.run_attempt }}
+          path: |
+            target/dist/*.msi
+            target/dist/*-portable.zip
+            target/dist/SHA256SUMS.txt
+            target/CHANGELOG-RC.md
+          if-no-files-found: error
+          retention-days: 7

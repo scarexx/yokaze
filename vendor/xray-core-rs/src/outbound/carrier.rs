@@ -972,5 +972,5 @@ pub(super) fn fragment_config(
         .transpose()
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;

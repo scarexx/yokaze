@@ -1,77 +1,12 @@
 use std::{io, path::Path};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{Proxy, invalid, parse, read_file};
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct Node {
-    server: String,
-    port: u16,
-    uuid: String,
-    network: Option<String>,
-    flow: Option<String>,
-    encryption: Option<String>,
-    tls: Option<bool>,
-    servername: Option<String>,
-    alpn: Option<Vec<String>>,
-    client_fingerprint: Option<String>,
-    reality_opts: Option<Reality>,
-    xhttp_opts: Option<Xhttp>,
-    skip_cert_verify: Option<bool>,
-    #[serde(rename = "udp")]
-    _udp: Option<bool>,
-    #[serde(rename = "packet-encoding")]
-    _packet_encoding: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct Reality {
-    public_key: String,
-    short_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct Xhttp {
-    path: String,
-    host: Option<String>,
-    mode: Option<String>,
-    headers: Option<std::collections::BTreeMap<String, String>>,
-    no_grpc_header: Option<bool>,
-    x_padding_bytes: Option<IntegerRange>,
-    reuse_settings: Option<XhttpReuse>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum IntegerRange {
-    Number(i32),
-    Text(String),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(
-    deny_unknown_fields,
-    rename_all(serialize = "camelCase", deserialize = "kebab-case")
-)]
-struct XhttpReuse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_concurrency: Option<IntegerRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_connections: Option<IntegerRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    c_max_reuse_times: Option<IntegerRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    h_max_request_times: Option<IntegerRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    h_max_reusable_secs: Option<IntegerRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    h_keep_alive_period: Option<i64>,
-}
+use crate::{
+    Proxy, invalid,
+    outbound::{ProxyTarget, compile_proxy},
+    parse, read_file,
+};
 
 /// Transport candidates in subscription order, independent of tunnel policy.
 pub fn browser_vless_candidates(path: &Path) -> io::Result<(Vec<Value>, usize)> {
@@ -79,18 +14,18 @@ pub fn browser_vless_candidates(path: &Path) -> io::Result<(Vec<Value>, usize)> 
     let mut candidates = Vec::new();
     let mut skipped = 0;
     for proxy in profile.proxies.into_iter().flatten() {
-        match (proxy.kind == "vless" && candidates.len() < 12)
-            .then(|| outbound_from_proxy(proxy).ok())
-            .flatten()
+        if candidates.len() < 32
+            && let Ok(ProxyTarget::Xray(outbound)) = compile_proxy(proxy)
         {
-            Some(outbound) => candidates.push(outbound),
-            None => skipped += 1,
+            candidates.push(outbound);
+        } else {
+            skipped += 1;
         }
     }
     Ok((candidates, skipped))
 }
 
-/// Translates one inline Mihomo VLESS node for an explicit TCP diagnostic.
+/// Translates one inline Mihomo proxy node for an explicit TCP diagnostic.
 /// The returned JSON contains credentials and is for the in-process transport.
 pub fn vless_tcp_outbound_file(path: &Path, name: &str) -> io::Result<Value> {
     vless_tcp_outbound(&read_file(path)?, name)
@@ -104,7 +39,6 @@ fn vless_tcp_outbound(bytes: &[u8], name: &str) -> io::Result<Value> {
         .filter(|proxy| proxy.name == name);
     let proxy = matching
         .next()
-        .filter(|proxy| proxy.kind == "vless")
         .ok_or_else(|| invalid("selected inline VLESS node was not found"))?;
     if matching.next().is_some() {
         return Err(invalid("selected node name is ambiguous"));
@@ -113,95 +47,10 @@ fn vless_tcp_outbound(bytes: &[u8], name: &str) -> io::Result<Value> {
 }
 
 pub(super) fn outbound_from_proxy(proxy: Proxy) -> io::Result<Value> {
-    let node: Node = serde_json::from_value(Value::Object(proxy.config))
-        .map_err(|_| invalid("selected VLESS node has invalid or unsupported fields"))?;
-    if node.server.is_empty() || node.port == 0 || node.uuid.is_empty() {
-        return Err(invalid("selected VLESS node has incomplete settings"));
+    match compile_proxy(proxy)? {
+        ProxyTarget::Xray(outbound) => Ok(outbound),
+        _ => Err(invalid("selected inline VLESS node was not found")),
     }
-    if node.skip_cert_verify == Some(true) {
-        return Err(invalid(
-            "selected VLESS node disables certificate verification",
-        ));
-    }
-
-    let mut stream = match (node.network.as_deref().unwrap_or("tcp"), node.xhttp_opts) {
-        ("tcp", None) => json!({"network": "raw"}),
-        ("xhttp", Some(xhttp)) if xhttp.path.starts_with('/') => {
-            let mut options = json!({"path": xhttp.path});
-            if let Some(mode) = xhttp.mode {
-                options["mode"] = json!(mode);
-            }
-            if let Some(host) = xhttp.host {
-                options["host"] = json!(host);
-            }
-            if let Some(headers) = xhttp.headers {
-                options["headers"] = json!(headers);
-            }
-            if let Some(no_grpc_header) = xhttp.no_grpc_header {
-                options["noGRPCHeader"] = json!(no_grpc_header);
-            }
-            if let Some(padding) = xhttp.x_padding_bytes {
-                options["xPaddingBytes"] = json!(padding);
-            }
-            if let Some(reuse) = xhttp.reuse_settings {
-                options["xmux"] = json!(reuse);
-            }
-            json!({"network": "xhttp", "xhttpSettings": options})
-        }
-        _ => {
-            return Err(invalid(
-                "unsupported VLESS carrier or missing XHTTP settings",
-            ));
-        }
-    };
-    if let Some(reality) = node.reality_opts {
-        // Xray's client REALITY settings have no ALPN override.
-        if node.alpn.is_some() {
-            return Err(invalid("REALITY with an explicit ALPN is unsupported"));
-        }
-        let server_name = node
-            .servername
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid("REALITY requires a server name"))?;
-        let fingerprint = node
-            .client_fingerprint
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid("REALITY requires a client fingerprint"))?;
-        stream["security"] = json!("reality");
-        stream["realitySettings"] = json!({
-            "publicKey": reality.public_key,
-            "shortId": reality.short_id.unwrap_or_default(),
-            "serverName": server_name,
-            "fingerprint": fingerprint,
-        });
-    } else if node.tls.unwrap_or_default() {
-        let mut tls = json!({"serverName": node.servername.unwrap_or_else(|| node.server.clone())});
-        if let Some(alpn) = node.alpn {
-            tls["alpn"] = json!(alpn);
-        }
-        if let Some(fingerprint) = node.client_fingerprint {
-            tls["fingerprint"] = json!(fingerprint);
-        }
-        stream["security"] = json!("tls");
-        stream["tlsSettings"] = tls;
-    } else {
-        if node.client_fingerprint.is_some() || node.servername.is_some() || node.alpn.is_some() {
-            return Err(invalid("VLESS node specifies TLS options without TLS"));
-        }
-        stream["security"] = json!("none");
-    }
-
-    Ok(json!({
-        "protocol": "vless",
-        "settings": {
-            "address": node.server,
-            "port": node.port,
-            "id": node.uuid,
-            "flow": node.flow.unwrap_or_default(),
-            "encryption": node.encryption.filter(|value| !value.is_empty()).unwrap_or_else(|| "none".into()),
-        },
-        "streamSettings": stream
-    }))
 }
 
 #[cfg(test)]
@@ -244,15 +93,193 @@ proxies:
         assert_eq!(stream["xhttpSettings"]["xPaddingBytes"], "100-1000");
         assert_eq!(stream["xhttpSettings"]["xmux"]["maxConcurrency"], "8-16");
         assert_eq!(stream["xhttpSettings"]["xmux"]["hMaxRequestTimes"], 512);
+        assert_eq!(stream["xhttpSettings"]["xmux"]["hKeepAlivePeriod"], 25);
     }
 
     #[test]
     fn refuses_unsupported_options_without_echoing_credentials() {
-        let source = [PROFILE, b"    dialer-proxy: private-value\n"].concat();
+        let source = [PROFILE, b"    unknown-secret-opt: private-value\n"].concat();
         let error = vless_tcp_outbound(&source, "node").unwrap_err().to_string();
         assert_eq!(
             error,
             "selected VLESS node has invalid or unsupported fields"
+        );
+        assert!(!error.contains("private-value"));
+        assert!(!error.contains("fixture-user"));
+    }
+
+    #[test]
+    fn compiles_dialer_proxy_to_stream_sockopt_and_rejects_cycles() {
+        // REALITY outbounds cannot chain through dialer-proxy in Xray and must fail closed.
+        let chained_reality = [PROFILE, b"    dialer-proxy: entry-hop\n"].concat();
+        let reality_err = vless_tcp_outbound(&chained_reality, "node")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reality_err.contains("REALITY"),
+            "unexpected error: {reality_err}"
+        );
+        assert!(!reality_err.contains("fixture-user"));
+        assert!(!reality_err.contains("fixture-key"));
+
+        let self_ref = [PROFILE, b"    dialer-proxy: node\n"].concat();
+        assert_eq!(
+            vless_tcp_outbound(&self_ref, "node")
+                .unwrap_err()
+                .to_string(),
+            "dialer-proxy cannot reference itself"
+        );
+
+        let valid_chain = br#"
+proxies:
+  - name: entry
+    type: socks5
+    server: entry.example
+    port: 1080
+  - name: exit
+    type: vless
+    server: exit.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: exit.example
+    dialer-proxy: entry
+proxy-groups:
+  - name: Auto
+    type: select
+    proxies: [exit, entry]
+rules:
+  - MATCH,Auto
+"#;
+        let compiled = crate::groups::RoutingSource::from_bytes(valid_chain)
+            .unwrap()
+            .compiled_outbounds()
+            .unwrap();
+        assert_eq!(
+            compiled.dialer_proxies.get("exit").map(String::as_str),
+            Some("entry")
+        );
+        assert_eq!(
+            compiled.xray_nodes["exit"]["streamSettings"]["sockopt"]["dialerProxy"],
+            "entry"
+        );
+
+        let cyclic_chain = br#"
+proxies:
+  - name: hop-a
+    type: socks5
+    server: a.example
+    port: 1080
+    dialer-proxy: hop-b
+  - name: hop-b
+    type: vless
+    server: b.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: b.example
+    dialer-proxy: hop-a
+rules:
+  - MATCH,hop-b
+"#;
+        let err = crate::groups::RoutingSource::from_bytes(cyclic_chain)
+            .unwrap()
+            .compiled_outbounds()
+            .err()
+            .expect("expected cycle error")
+            .to_string();
+        assert!(err.contains("cycle"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn compiles_trojan_ws_hoisting_host_header_and_xhttp_get_header_mode() {
+        let yaml = br#"
+proxies:
+  - name: backup
+    type: trojan
+    server: node.example
+    port: 8443
+    password: fixture-password
+    network: ws
+    tls: true
+    sni: node.example
+    alpn: [http/1.1]
+    client-fingerprint: firefox
+    ws-opts:
+      path: /api/live
+      headers:
+        Host: node.example
+        X-Custom: val
+  - name: cdn
+    type: vless
+    server: cdn.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    encryption: mlkem768x25519plus.random.0rtt.fixture
+    network: xhttp
+    tls: true
+    servername: cover.example
+    alpn: [h2]
+    client-fingerprint: chrome
+    xhttp-opts:
+      path: /chunk
+      host: cdn.example
+      mode: packet-up
+      no-grpc-header: true
+      x-padding-bytes: '100-300'
+      uplink-http-method: GET
+      uplink-data-placement: header
+      uplink-chunk-size: 8000
+      sc-max-each-post-bytes: 8000
+      sc-min-posts-interval-ms: 20
+"#;
+        let trojan = vless_tcp_outbound(yaml, "backup").unwrap();
+        assert_eq!(trojan["protocol"], "trojan");
+        assert_eq!(trojan["streamSettings"]["network"], "ws");
+        assert_eq!(
+            trojan["streamSettings"]["wsSettings"]["host"],
+            "node.example"
+        );
+        assert_eq!(trojan["streamSettings"]["wsSettings"]["path"], "/api/live");
+        assert!(
+            trojan["streamSettings"]["wsSettings"]["headers"]
+                .get("Host")
+                .is_none()
+        );
+        assert_eq!(
+            trojan["streamSettings"]["wsSettings"]["headers"]["X-Custom"],
+            "val"
+        );
+        assert_eq!(
+            trojan["streamSettings"]["tlsSettings"]["serverName"],
+            "node.example"
+        );
+
+        let cdn = vless_tcp_outbound(yaml, "cdn").unwrap();
+        assert_eq!(cdn["protocol"], "vless");
+        assert_eq!(
+            cdn["settings"]["encryption"],
+            "mlkem768x25519plus.random.0rtt.fixture"
+        );
+        assert_eq!(
+            cdn["streamSettings"]["xhttpSettings"]["uplinkHTTPMethod"],
+            "GET"
+        );
+        assert_eq!(
+            cdn["streamSettings"]["xhttpSettings"]["uplinkDataPlacement"],
+            "header"
+        );
+        assert_eq!(
+            cdn["streamSettings"]["xhttpSettings"]["uplinkChunkSize"],
+            8000
+        );
+        assert_eq!(
+            cdn["streamSettings"]["xhttpSettings"]["scMaxEachPostBytes"],
+            8000
+        );
+        assert_eq!(
+            cdn["streamSettings"]["xhttpSettings"]["scMinPostsIntervalMs"],
+            20
         );
     }
 }

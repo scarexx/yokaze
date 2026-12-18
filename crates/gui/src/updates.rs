@@ -1,0 +1,1079 @@
+//! Capability-gated updates. The production port stays offline until configured.
+//! Never infer trust, GitHub authorization or progress from UI state.
+use super::*;
+use vpn_updater::{
+    Channel, DeviceAuthorization, UpdateCommand, UpdatePort, UpdateRequest, UpdateSettings,
+    UpdateSnapshot, UpdateState, release_update_port,
+};
+
+pub(crate) type UpdateSender = std::sync::mpsc::SyncSender<UpdateRequest>;
+
+pub(crate) enum UpdateEvent {
+    Snapshot(UpdateSnapshot),
+    Reply(u64, UpdateSnapshot),
+}
+
+const DEVICE_URI: &str = "https://github.com/login/device";
+
+fn valid_device_code(code: &str) -> bool {
+    code.len() == 9
+        && code.as_bytes()[4] == b'-'
+        && code
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn still_allowed(s: &UpdateSnapshot, request: &UpdateRequest) -> bool {
+    s.operation_id.checked_add(1) == Some(request.operation_id)
+        && s.allows(&request.command)
+        && (!matches!(request.command, UpdateCommand::Install) || installable(s))
+}
+
+fn installable(s: &UpdateSnapshot) -> bool {
+    matches!(s.state, UpdateState::Ready | UpdateState::DeferredVpn)
+        && s.target_version.as_ref().is_some_and(|v| !v.is_empty())
+}
+
+fn poll(s: &UpdateSnapshot) -> bool {
+    matches!(
+        s.state,
+        UpdateState::Checking
+            | UpdateState::Authorizing
+            | UpdateState::Downloading
+            | UpdateState::Verifying
+            | UpdateState::Installing
+    )
+}
+
+// No ordinary IPC commands are accepted here. The concrete production port is
+// offline/fail-closed. A backend must make dispatch nonblocking w.r.t. long jobs
+// so cancellation and authoritative state sampling can continue on this worker.
+fn run_worker(
+    port: &mut dyn UpdatePort,
+    requests: std::sync::mpsc::Receiver<UpdateRequest>,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+) {
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
+    let mut previous = port.snapshot();
+    if events
+        .send(Event::Update(UpdateEvent::Snapshot(previous.clone())))
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let request = if poll(&previous) {
+            requests.recv_timeout(Duration::from_millis(500))
+        } else {
+            requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match request {
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                let snapshot = port.snapshot();
+                if snapshot != previous {
+                    if events
+                        .send(Event::Update(UpdateEvent::Snapshot(snapshot.clone())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    previous = snapshot;
+                }
+            }
+            Ok(request) => {
+                let id = request.operation_id;
+                let current = port.snapshot();
+                let snapshot = if still_allowed(&current, &request) {
+                    port.dispatch(request)
+                } else {
+                    current
+                };
+                previous = snapshot.clone();
+                if events
+                    .send(Event::Update(UpdateEvent::Reply(id, snapshot)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn start_worker(
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> Option<UpdateSender> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("yokaze-updater".into())
+        .spawn(move || {
+            let mut port = release_update_port();
+            run_worker(port.as_mut(), receiver, events);
+        })
+        .ok()?;
+    Some(sender)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingInstall {
+    operation_id: u64,
+    version: String,
+}
+
+impl PendingInstall {
+    fn new(snapshot: &UpdateSnapshot) -> Option<Self> {
+        if installable(snapshot) && snapshot.allows(&UpdateCommand::Install) {
+            Some(Self {
+                operation_id: snapshot.operation_id,
+                version: snapshot.target_version.clone()?,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn matches(&self, snapshot: &UpdateSnapshot) -> bool {
+        Self::new(snapshot).as_ref() == Some(self)
+    }
+}
+
+pub(super) struct UpdateView {
+    snapshot: UpdateSnapshot,
+    preview: bool,
+    notes_open: bool,
+    waiting: Option<u64>,
+    confirmation: Option<PendingInstall>,
+    action_rejected: bool,
+    device_expires_at: Option<Instant>,
+    pub(super) enter: Slide,
+}
+
+fn version_label(version: &str) -> String {
+    if let Some((base, rc)) = version.split_once("-rc.")
+        && !rc.is_empty()
+        && rc.bytes().all(|n| n.is_ascii_digit())
+    {
+        return format!("{base} RC{rc}");
+    }
+    version.to_owned()
+}
+
+fn progress(snapshot: &UpdateSnapshot) -> Option<u8> {
+    let n = snapshot.total?;
+    if snapshot.state != UpdateState::Downloading || n == 0 || snapshot.downloaded > n {
+        return None;
+    }
+    Some(((u128::from(snapshot.downloaded) * 100) / u128::from(n)) as u8)
+}
+
+fn copy(state: UpdateState, en: bool) -> (&'static str, u32) {
+    use UpdateState::*;
+    let (ru, eng, color) = match state {
+        Unavailable => (
+            "В этой сборке проверка обновлений недоступна",
+            "Update checks are unavailable in this build",
+            MUTED,
+        ),
+        NeverChecked => ("Проверок ещё не было", "Not checked yet", MUTED),
+        Checking => ("Проверяем обновления…", "Checking for updates…", LAVENDER),
+        UpToDate => ("Установлена последняя версия", "You're up to date", GREEN),
+        Available => ("Доступна новая версия", "An update is available", LAVENDER),
+        Downloading => ("Скачиваем обновление…", "Downloading update…", LAVENDER),
+        Verifying => ("Проверяем подлинность…", "Verifying signature…", LAVENDER),
+        Ready => ("Готово к установке", "Ready to install", GREEN),
+        DeferredVpn => (
+            "Установка отложена до отключения VPN",
+            "Installation postponed until VPN disconnects",
+            WARM,
+        ),
+        AuthRequired => (
+            "Для проверки нужен доступ к GitHub",
+            "GitHub authorization required",
+            WARM,
+        ),
+        NetworkError => (
+            "Нет связи с GitHub. Повторите попытку позже.",
+            "GitHub is unreachable. Try again later.",
+            WARM,
+        ),
+        SignatureError => (
+            "Подпись не подтверждена. Установка заблокирована.",
+            "Signature verification failed. Installation blocked.",
+            CORAL,
+        ),
+        NoSpace => (
+            "Недостаточно места. Освободите место на диске.",
+            "Not enough storage. Free up disk space.",
+            WARM,
+        ),
+        RolledBack => (
+            "Восстановлена предыдущая версия",
+            "Previous version restored",
+            WARM,
+        ),
+        Installed => ("Обновление установлено", "Update installed", GREEN),
+        Cancelled => ("Обновление отменено", "Update cancelled", MUTED),
+        Authorizing => (
+            "Ожидаем подтверждения в GitHub",
+            "Waiting for GitHub authorization",
+            LAVENDER,
+        ),
+        Installing => ("Устанавливаем обновление…", "Installing update…", LAVENDER),
+    };
+    (if en { eng } else { ru }, color)
+}
+
+fn preview_state(scene: &str) -> Option<UpdateState> {
+    use UpdateState::*;
+    Some(match scene.strip_prefix("update_")? {
+        "never" => NeverChecked,
+        "checking" => Checking,
+        "latest" => UpToDate,
+        "available" => Available,
+        "download" => Downloading,
+        "verify" => Verifying,
+        "ready" => Ready,
+        "deferred" => DeferredVpn,
+        "auth" => AuthRequired,
+        "device" => Authorizing,
+        "installing" => Installing,
+        "network" => NetworkError,
+        "signature" => SignatureError,
+        "space" => NoSpace,
+        "rollback" => RolledBack,
+        "installed" => Installed,
+        "cancelled" => Cancelled,
+        _ => return None,
+    })
+}
+
+impl UpdateView {
+    pub(super) fn new(scene: Option<&str>) -> Self {
+        let mut snapshot = UpdateSnapshot::default();
+        let state = scene.and_then(preview_state);
+        if let Some(state) = state {
+            snapshot.state = state;
+            if state == UpdateState::Authorizing {
+                snapshot.device_authorization = Some(DeviceAuthorization {
+                    verification_uri: DEVICE_URI,
+                    user_code: "MOCK-CODE".into(),
+                    expires_in_s: 120,
+                });
+            }
+            if state == UpdateState::Downloading {
+                snapshot.downloaded = 9_000_000;
+                snapshot.total = Some(15_000_000);
+            }
+            if matches!(
+                state,
+                UpdateState::Available | UpdateState::Downloading | UpdateState::Ready
+            ) {
+                snapshot.target_version = Some("0.2.0-rc.3".into());
+                snapshot.notes = Some("yokaze · RC3 · Preview / Пример".into());
+            }
+        }
+        let device_expires_at = Self::device_deadline(&snapshot);
+        Self {
+            snapshot,
+            preview: state.is_some(),
+            notes_open: false,
+            waiting: None,
+            confirmation: None,
+            action_rejected: false,
+            device_expires_at,
+            enter: Slide::new(1.),
+        }
+    }
+}
+
+impl UpdateView {
+    fn device_deadline(snapshot: &UpdateSnapshot) -> Option<Instant> {
+        let auth = snapshot.device_authorization.as_ref()?;
+        if snapshot.state != UpdateState::Authorizing
+            || auth.verification_uri != DEVICE_URI
+            || !valid_device_code(&auth.user_code)
+            || auth.expires_in_s == 0
+        {
+            return None;
+        }
+        Instant::now().checked_add(std::time::Duration::from_secs(auth.expires_in_s.min(900)))
+    }
+
+    fn device(&self, now: Instant) -> Option<&DeviceAuthorization> {
+        self.device_expires_at.filter(|at| *at > now)?;
+        self.snapshot.device_authorization.as_ref()
+    }
+
+    pub(super) fn receive(&mut self, event: UpdateEvent) {
+        if self.preview {
+            return;
+        }
+        let snapshot = match event {
+            UpdateEvent::Snapshot(snapshot)
+                if self.waiting.is_none()
+                    && snapshot.operation_id >= self.snapshot.operation_id =>
+            {
+                snapshot
+            }
+            UpdateEvent::Reply(id, snapshot) if self.waiting == Some(id) => {
+                self.waiting = None;
+                self.action_rejected = snapshot.operation_id != id;
+                if snapshot.operation_id < self.snapshot.operation_id {
+                    return;
+                }
+                snapshot
+            }
+            _ => return,
+        };
+        let deadline = Self::device_deadline(&snapshot);
+        let same_episode = self.snapshot.operation_id == snapshot.operation_id
+            && self
+                .snapshot
+                .device_authorization
+                .as_ref()
+                .map(|d| d.user_code.as_str())
+                == snapshot
+                    .device_authorization
+                    .as_ref()
+                    .map(|d| d.user_code.as_str());
+        self.device_expires_at = match (deadline, self.device_expires_at) {
+            (Some(current), Some(previous)) if same_episode => Some(current.min(previous)),
+            (d, _) => d,
+        };
+        if !self
+            .confirmation
+            .as_ref()
+            .is_some_and(|c| c.matches(&snapshot))
+        {
+            self.confirmation = None;
+        }
+        self.snapshot = snapshot;
+    }
+
+    fn request(&mut self, sender: &UpdateSender, command: UpdateCommand) {
+        let Some(operation_id) = self.snapshot.operation_id.checked_add(1) else {
+            return;
+        };
+        let request = UpdateRequest {
+            operation_id,
+            command,
+        };
+        if self.waiting.is_some() || !still_allowed(&self.snapshot, &request) {
+            return;
+        }
+        self.action_rejected = sender.try_send(request).is_err();
+        if !self.action_rejected {
+            self.waiting = Some(operation_id);
+        }
+    }
+}
+
+impl Ui {
+    fn updater_action(&self, command: &UpdateCommand) -> bool {
+        !self.readonly
+            && self.update_requests.is_some()
+            && self.update_view.waiting.is_none()
+            && self.update_view.snapshot.allows(command)
+    }
+
+    fn updater_request(&mut self, command: UpdateCommand) {
+        if !self.updater_action(&command) {
+            return;
+        }
+        // Install never runs from ordinary button dispatch or settings changes.
+        if matches!(command, UpdateCommand::Install) {
+            return;
+        }
+        if let Some(sender) = &self.update_requests {
+            self.update_view.request(sender, command);
+        }
+    }
+
+    fn updater_confirm(&mut self) {
+        if self.updater_action(&UpdateCommand::Install) {
+            self.update_view.confirmation = PendingInstall::new(&self.update_view.snapshot);
+        }
+    }
+
+    fn updater_install(&mut self) {
+        let wanted = self.update_view.confirmation.take();
+        if !self.updater_action(&UpdateCommand::Install)
+            || !wanted.is_some_and(|c| c.matches(&self.update_view.snapshot))
+        {
+            return;
+        }
+        if let Some(sender) = &self.update_requests {
+            // The updater independently rechecks trusted package and VPN state.
+            // There is no request here to the VPN worker or Windows service.
+            self.update_view.request(sender, UpdateCommand::Install);
+        }
+    }
+
+    fn updater_card_actions(&self, cx: &Context<Self>) -> Option<Div> {
+        let s = &self.update_view.snapshot;
+        let mut actions = row().gap_2().flex_wrap();
+        let mut present = false;
+        for (command, id, label, primary) in [
+            (
+                UpdateCommand::Check,
+                "update-check",
+                if matches!(
+                    s.state,
+                    UpdateState::NetworkError | UpdateState::Cancelled | UpdateState::NoSpace
+                ) {
+                    self.t("Повторить проверку", "Retry check")
+                } else {
+                    self.t("Проверить обновления", "Check for updates")
+                },
+                false,
+            ),
+            (
+                UpdateCommand::Download,
+                "update-download",
+                self.t("Скачать", "Download"),
+                true,
+            ),
+            (
+                UpdateCommand::Cancel,
+                "update-cancel",
+                self.t("Отменить", "Cancel"),
+                false,
+            ),
+        ] {
+            if self.updater_action(&command) {
+                present = true;
+                actions = actions.child(button(cx, id, label, primary, move |ui, _| {
+                    ui.updater_request(command.clone())
+                }));
+            }
+        }
+        if self.updater_action(&UpdateCommand::Install)
+            && installable(s)
+            && self.update_view.confirmation.is_none()
+        {
+            present = true;
+            actions = actions.child(button(
+                cx,
+                "update-install",
+                self.t("Установить…", "Install…"),
+                true,
+                |ui, _| ui.updater_confirm(),
+            ));
+        }
+        present.then_some(actions.py_2())
+    }
+
+    fn update_install_card(&self, cx: &Context<Self>) -> Option<Div> {
+        let confirmed = self.update_view.confirmation.as_ref()?;
+        if !confirmed.matches(&self.update_view.snapshot)
+            || !self.updater_action(&UpdateCommand::Install)
+        {
+            return None;
+        }
+        Some(col().gap_2().py_2().child(text(
+            format!("{} · {}",self.t("Установить версию","Install version"),version_label(&confirmed.version)),
+            14.,FG).font_weight(FontWeight::MEDIUM))
+            .child(caption(self.t(
+                "Установка может перезапустить приложение. Пока VPN подключён или его состояние неизвестно, она будет отложена.",
+                "Installation may restart the app. It is deferred while the VPN is connected or its status is unknown.")))
+            .child(row().gap_2().flex_wrap()
+                .child(button(cx,"update-install-confirm",self.t("Установить","Install"),true,|ui,_|ui.updater_install()))
+                .child(button(cx,"update-install-later",self.t("Позже","Later"),false,|ui,_|ui.update_view.confirmation=None))))
+    }
+
+    fn device_panel(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.update_view.snapshot.state != UpdateState::Authorizing {
+            return None;
+        }
+        let Some(auth) = self.update_view.device(self.now) else {
+            return Some(
+                caption(self.t(
+                    "Код недоступен или срок истёк. Запросите новый.",
+                    "Code unavailable or expired. Request a new one.",
+                ))
+                .py_2(),
+            );
+        };
+        let mut panel=col().gap_2().py_2().child(caption(self.t(
+            "Откройте адрес в браузере и введите код. Приложение не запрашивает пароль.",
+            "Open the address in a browser and enter the code. The app does not ask for your password.")))
+            .child(text(auth.verification_uri,13.,LAVENDER))
+            .child(text(auth.user_code.clone(),16.,FG).font_family("Consolas"));
+        if !self.readonly {
+            let id = self.update_view.snapshot.operation_id;
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(button(
+                        cx,
+                        "update-device-copy",
+                        self.t("Копировать код", "Copy code"),
+                        false,
+                        move |ui, cx| {
+                            if !ui.readonly
+                                && ui.update_view.snapshot.operation_id == id
+                                && let Some(auth) = ui.update_view.device(Instant::now())
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    auth.user_code.clone(),
+                                ));
+                            }
+                        },
+                    ))
+                    .child(button(
+                        cx,
+                        "update-uri-copy",
+                        self.t("Копировать адрес", "Copy address"),
+                        false,
+                        move |ui, cx| {
+                            if !ui.readonly
+                                && ui.update_view.snapshot.operation_id == id
+                                && let Some(auth) = ui.update_view.device(Instant::now())
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    auth.verification_uri.to_owned(),
+                                ));
+                            }
+                        },
+                    )),
+            );
+        }
+        Some(panel)
+    }
+}
+
+impl Ui {
+    pub(super) fn updates_entry(&self, cx: &Context<Self>) -> Div {
+        surface().child(
+            item()
+                .border_b_0()
+                .gap_3()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            text(self.t("Обновления", "Updates"), 14., FG)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(caption(format!(
+                            "yokaze · {}",
+                            version_label(env!("CARGO_PKG_VERSION"))
+                        ))),
+                )
+                .child(button(
+                    cx,
+                    "open-updates",
+                    self.t("Открыть", "Open"),
+                    false,
+                    |ui, _| ui.go_settings(6, 4),
+                )),
+        )
+    }
+
+    pub(super) fn updates_panel(&self, cx: &Context<Self>) -> Div {
+        use UpdateState::*;
+        let view = &self.update_view;
+        let s = &view.snapshot;
+        let (message, tone) = copy(s.state, self.en);
+        let mut title = col()
+            .min_w_0()
+            .flex_1()
+            .gap_1()
+            .child(
+                text(
+                    format!("yokaze   {}", version_label(env!("CARGO_PKG_VERSION"))),
+                    15.,
+                    FG,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(text(message, 13., tone));
+        if let Some(target) = &s.target_version {
+            title = title.child(caption(version_label(target)));
+        }
+        let mut header = item().gap_3().min_h(px(76.)).child(title);
+        // The progress affordance uses bytes confirmed by the updater.
+        if s.state == Downloading {
+            let percent = progress(s);
+            let detail = percent.map_or_else(|| format!("{} B", s.downloaded), |p| format!("{p}%"));
+            header = header.child(
+                col()
+                    .w(px(144.))
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(text(detail, 13., LAVENDER))
+                    .when_some(percent, |c, p| {
+                        c.child(
+                            div().h(px(4.)).rounded_full().bg(rgb(LINE)).child(
+                                div()
+                                    .h(px(4.))
+                                    .w(px(144. * f32::from(p) / 100.))
+                                    .rounded_full()
+                                    .bg(rgb(LAVENDER)),
+                            ),
+                        )
+                    }),
+            );
+        }
+        let last = s
+            .last_checked_unix
+            .filter(|v| *v <= 253_402_300_799)
+            .map(|t| {
+                format!(
+                    "{} · {:02}:{:02} UTC",
+                    setup::format_utc_date(t),
+                    t / 3600 % 24,
+                    t / 60 % 60
+                )
+            })
+            .unwrap_or_else(|| self.t("Нет данных", "No data").to_owned());
+        let mut card =
+            surface()
+                .when(view.preview, |c| {
+                    c.child(
+                        text(
+                            self.t("Демонстрация · Тестовые данные", "Preview · Test data"),
+                            12.,
+                            WARM,
+                        )
+                        .py_2(),
+                    )
+                })
+                .child(header)
+                .when(s.state == Unavailable, |c| {
+                    c.child(caption(self.t(
+                "Источник обновлений не настроен. Установка и вход выключены.",
+                "No update source is configured. Installation and sign-in are disabled.")).pb_2())
+                })
+                .when(view.action_rejected, |c| {
+                    c.child(
+                        text(
+                            self.t(
+                                "Действие больше недоступно. Проверьте текущий статус.",
+                                "Action no longer available. Check the current status.",
+                            ),
+                            12.,
+                            WARM,
+                        )
+                        .py_2(),
+                    )
+                })
+                .when(view.waiting.is_some(), |c| {
+                    c.child(caption(self.t("Ожидаем ответа…", "Waiting for a response…")).py_2())
+                })
+                .when_some(self.device_panel(cx), |c, p| c.child(p))
+                .when_some(self.updater_card_actions(cx), |c, p| c.child(p))
+                .when_some(self.update_install_card(cx), |c, p| c.child(p))
+                .child(
+                    item()
+                        .gap_2()
+                        .border_b_0()
+                        .child(caption(self.t("Последняя проверка", "Last checked")))
+                        .child(text(last, 13., PEARL)),
+                );
+        if let Some(notes) = s.notes.as_ref().filter(|n| !n.trim().is_empty()) {
+            card = card.child(row().pb_2().child(button(
+                cx,
+                "show-update-notes",
+                if view.notes_open {
+                    self.t("Скрыть изменения", "Hide changes")
+                } else {
+                    self.t("Показать изменения", "Show changes")
+                },
+                false,
+                |ui, _| {
+                    let view = &mut ui.update_view;
+                    view.notes_open = !view.notes_open;
+                    let now = Instant::now();
+                    view.enter
+                        .target(if view.notes_open { 0. } else { 1. }, 0.16, now);
+                },
+            )));
+            let visible = 1. - view.enter.value(self.now);
+            if visible > 0. {
+                card = card.child(
+                    caption(notes.chars().take(4096).collect::<String>())
+                        .pb_2()
+                        .opacity(visible),
+                );
+            }
+        }
+        let mut prefs = surface();
+        for (i, (name, on)) in [
+            (
+                self.t("Автоматически проверять обновления", "Check automatically"),
+                s.settings.auto_check,
+            ),
+            (
+                self.t("Скачивать в фоне", "Download in background"),
+                s.settings.background_download,
+            ),
+            (
+                self.t(
+                    "Устанавливать при следующем запуске",
+                    "Install on next launch",
+                ),
+                s.settings.install_on_startup,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut desired: UpdateSettings = s.settings.clone();
+            match i {
+                0 => desired.auto_check = !on,
+                1 => desired.background_download = !on,
+                _ => desired.install_on_startup = !on,
+            }
+            let command = UpdateCommand::Configure(desired);
+            let mut line = item()
+                .gap_3()
+                .child(text(name, 13., PEARL).flex_1().min_w_0());
+            if self.updater_action(&command) {
+                line = line.child(
+                    interactive(
+                        row()
+                            .h(px(32.))
+                            .w(px(46.))
+                            .rounded_full()
+                            .justify_center()
+                            .flex_shrink_0(),
+                        ("update-setting", i),
+                        name,
+                        Role::Switch,
+                        false,
+                    )
+                    .aria_toggled(Toggled::from(on))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(40.))
+                            .h(px(22.))
+                            .rounded_full()
+                            .bg(rgb(if on { LAVENDER } else { 0x383842 }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.))
+                                    .left(px(if on { 21. } else { 3. }))
+                                    .size(px(16.))
+                                    .rounded_full()
+                                    .bg(rgb(if on { BG } else { FG })),
+                            ),
+                    )
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        ui.updater_request(command.clone());
+                        cx.notify();
+                    })),
+                );
+            } else {
+                line = line.child(caption(if s.state == Unavailable {
+                    self.t("Недоступно", "Unavailable")
+                } else if on {
+                    self.t("Вкл.", "On")
+                } else {
+                    self.t("Выкл.", "Off")
+                }));
+            }
+            prefs = prefs.child(line);
+        }
+        let stable = self.t("Стабильный", "Stable");
+        let preview = self.t("Предварительный", "Prerelease");
+        let mut desired = s.settings.clone();
+        let other_channel = match s.settings.channel {
+            Channel::Stable => {
+                desired.channel = Channel::Prerelease;
+                preview
+            }
+            Channel::Prerelease => {
+                desired.channel = Channel::Stable;
+                stable
+            }
+        };
+        let channel = match s.settings.channel {
+            Channel::Stable => stable,
+            Channel::Prerelease => preview,
+        };
+        let command = UpdateCommand::Configure(desired);
+        let mut channel_line = item().gap_2().child(
+            col()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(text(self.t("Канал обновлений", "Channel"), 13., PEARL))
+                .child(caption(if s.state == Unavailable {
+                    self.t("Не настроен", "Not configured")
+                } else {
+                    channel
+                })),
+        );
+        if self.updater_action(&command) {
+            channel_line = channel_line.child(button(
+                cx,
+                "update-channel",
+                other_channel,
+                false,
+                move |ui, _| ui.updater_request(command.clone()),
+            ));
+        }
+        let mut account_line = item().gap_2().border_b_0().child(
+            col()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(text("GitHub", 13., PEARL))
+                .child(tip_text(
+                    "update-account",
+                    s.username
+                        .as_deref()
+                        .unwrap_or_else(|| self.t("Нет авторизации", "Not signed in")),
+                    13.,
+                    MUTED,
+                )),
+        );
+        let (command, label) = if s.username.is_some() {
+            (UpdateCommand::Disconnect, self.t("Отключить", "Disconnect"))
+        } else {
+            (UpdateCommand::Connect, self.t("Подключить…", "Connect…"))
+        };
+        if self.updater_action(&command) {
+            account_line = account_line.child(button(
+                cx,
+                "update-account-action",
+                label,
+                false,
+                move |ui, _| ui.updater_request(command.clone()),
+            ));
+        }
+        prefs = prefs.child(channel_line).child(account_line);
+        col()
+            .gap_3()
+            .child(
+                split()
+                    .child(section_title(self.t("Обновления", "Updates")))
+                    .child(button(
+                        cx,
+                        "updates-general",
+                        self.t("К общим настройкам", "Back to General"),
+                        false,
+                        |ui, _| ui.go_settings(6, 0),
+                    )),
+            )
+            .child(card)
+            .child(prefs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, copy, progress, run_worker,
+        still_allowed, valid_device_code, version_label,
+    };
+    use crate::worker::Event;
+    use std::time::Instant;
+    use vpn_updater::{
+        DeviceAuthorization, UpdateActions, UpdateCommand, UpdatePort, UpdateRequest,
+        UpdateSnapshot, UpdateState,
+    };
+
+    #[test]
+    fn version_label_uses_the_compiled_version() {
+        assert_eq!(version_label("0.2.0-rc.2"), "0.2.0 RC2");
+        assert_eq!(version_label("0.2.0"), "0.2.0");
+        assert_eq!(version_label("1.0.0-rc.x"), "1.0.0-rc.x");
+    }
+    #[test]
+    fn offline_is_not_up_to_date() {
+        let v = UpdateView::new(None);
+        assert!(!v.preview);
+        assert_eq!(v.snapshot.state, UpdateState::Unavailable);
+        assert!(!v.snapshot.actions.install && !v.snapshot.actions.check);
+        assert_eq!(
+            UpdateView::new(Some("other")).snapshot.state,
+            UpdateState::Unavailable
+        );
+    }
+    #[test]
+    fn no_invented_progress() {
+        let mut s = UpdateSnapshot::default();
+        s.state = UpdateState::Downloading;
+        assert_eq!(progress(&s), None);
+        s.total = Some(0);
+        assert_eq!(progress(&s), None);
+        s.total = Some(4);
+        s.downloaded = 5;
+        assert_eq!(progress(&s), None);
+        s.total = Some(u64::MAX);
+        s.downloaded = u64::MAX;
+        assert_eq!(progress(&s), Some(100));
+        s.state = UpdateState::Verifying;
+        assert_eq!(progress(&s), None);
+    }
+    #[test]
+    #[test]
+    fn disabled_and_stale_requests_never_pass_worker_gate() {
+        let mut snapshot = UpdateSnapshot::default();
+        let request = UpdateRequest {
+            operation_id: 1,
+            command: UpdateCommand::Install,
+        };
+        assert!(!still_allowed(&snapshot, &request));
+        snapshot.state = UpdateState::Ready;
+        snapshot.actions.install = true;
+        assert!(!still_allowed(&snapshot, &request));
+        snapshot.target_version = Some("0.2.0-rc.3".into());
+        assert!(still_allowed(&snapshot, &request));
+        snapshot.operation_id = 1;
+        assert!(!still_allowed(&snapshot, &request));
+        snapshot.operation_id = u64::MAX;
+        assert!(!still_allowed(&snapshot, &request));
+    }
+
+    #[test]
+    fn confirmation_and_old_replies_cannot_target_another_release() {
+        let s = UpdateSnapshot {
+            operation_id: 5,
+            state: UpdateState::Ready,
+            target_version: Some("0.2.0-rc.3".into()),
+            actions: UpdateActions {
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut view = UpdateView::new(None);
+        view.receive(UpdateEvent::Snapshot(s.clone()));
+        view.confirmation = PendingInstall::new(&view.snapshot);
+        assert!(view.confirmation.is_some());
+        view.waiting = Some(6);
+        view.receive(UpdateEvent::Reply(4, UpdateSnapshot::default()));
+        assert_eq!(view.waiting, Some(6));
+        let next = UpdateSnapshot {
+            operation_id: 6,
+            target_version: Some("0.2.0-rc.4".into()),
+            state: UpdateState::DeferredVpn,
+            ..s.clone()
+        };
+        view.receive(UpdateEvent::Reply(6, next));
+        assert!(view.waiting.is_none());
+        assert!(view.confirmation.is_none());
+        view.receive(UpdateEvent::Snapshot(s));
+        assert_eq!(view.snapshot.operation_id, 6);
+        assert_eq!(view.snapshot.state, UpdateState::DeferredVpn);
+    }
+
+    #[test]
+    fn only_a_current_finite_github_device_code_is_presented() {
+        assert!(valid_device_code("ABCD-1234"));
+        assert!(!valid_device_code("abc!-1234"));
+        let mut s = UpdateSnapshot {
+            operation_id: 4,
+            state: UpdateState::Authorizing,
+            device_authorization: Some(DeviceAuthorization {
+                verification_uri: DEVICE_URI,
+                user_code: "ABCD-1234".into(),
+                expires_in_s: 120,
+            }),
+            ..Default::default()
+        };
+        let mut view = UpdateView::new(None);
+        view.receive(UpdateEvent::Snapshot(s.clone()));
+        let initial_deadline = view.device_expires_at.unwrap();
+        assert!(view.device(Instant::now()).is_some());
+        assert!(view.device(initial_deadline).is_none());
+        view.receive(UpdateEvent::Snapshot(s.clone()));
+        assert_eq!(view.device_expires_at, Some(initial_deadline));
+        s.device_authorization.as_mut().unwrap().verification_uri = "https://invalid.example";
+        view.receive(UpdateEvent::Snapshot(s));
+        assert!(view.device(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn mock_port_dispatches_only_authorized_commands_and_defers_install() {
+        #[derive(Default)]
+        struct Mock {
+            snapshot: UpdateSnapshot,
+        }
+        impl UpdatePort for Mock {
+            fn snapshot(&self) -> UpdateSnapshot {
+                self.snapshot.clone()
+            }
+            fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot {
+                assert!(matches!(request.command, UpdateCommand::Install));
+                self.snapshot.operation_id = request.operation_id;
+                self.snapshot.state = UpdateState::DeferredVpn;
+                self.snapshot.clone()
+            }
+        }
+        let mut mock = Mock::default();
+        mock.snapshot.state = UpdateState::Ready;
+        mock.snapshot.target_version = Some("0.2.0-rc.3".into());
+        mock.snapshot.actions.install = true;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sender
+            .send(UpdateRequest {
+                operation_id: 1,
+                command: UpdateCommand::Download,
+            })
+            .unwrap();
+        sender
+            .send(UpdateRequest {
+                operation_id: 1,
+                command: UpdateCommand::Install,
+            })
+            .unwrap();
+        drop(sender);
+        run_worker(&mut mock, receiver, events);
+        assert!(
+            matches!(rx.try_recv().unwrap(),Event::Update(UpdateEvent::Snapshot(ref s))
+            if s.state==UpdateState::Ready && s.operation_id==0)
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(),Event::Update(UpdateEvent::Reply(1,ref s))
+            if s.state==UpdateState::Ready && s.operation_id==0)
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(),Event::Update(UpdateEvent::Reply(1,ref s))
+            if s.state==UpdateState::DeferredVpn && s.operation_id==1)
+        );
+    }
+
+    #[test]
+    fn observer_states_are_distinct_in_both_languages() {
+        let mut ru = std::collections::BTreeSet::new();
+        let mut en = std::collections::BTreeSet::new();
+        for suffix in [
+            "never",
+            "checking",
+            "latest",
+            "available",
+            "download",
+            "verify",
+            "ready",
+            "deferred",
+            "auth",
+            "device",
+            "installing",
+            "network",
+            "signature",
+            "space",
+            "rollback",
+            "installed",
+            "cancelled",
+        ] {
+            let scene = format!("update_{suffix}");
+            let v = UpdateView::new(Some(&scene));
+            assert!(v.preview);
+            let state = v.snapshot.state;
+            assert!(ru.insert(copy(state, false).0));
+            assert!(en.insert(copy(state, true).0));
+        }
+    }
+}

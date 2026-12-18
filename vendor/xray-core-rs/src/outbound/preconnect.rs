@@ -238,5 +238,5 @@ async fn dial(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests;

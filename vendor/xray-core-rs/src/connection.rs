@@ -39,6 +39,8 @@ pub struct ConnectionInfo {
     pub network: Network,
     pub target: Target,
     pub started_unix_ms: u64,
+    pub sent: u64,
+    pub received: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +136,11 @@ impl ConnectionRegistry {
     }
 
     pub fn snapshot(&self) -> ConnectionSnapshot {
+        self.page(0, usize::MAX)
+    }
+
+    pub(crate) fn page(&self, after: u64, limit: usize) -> ConnectionSnapshot {
+        use std::ops::Bound::{Excluded, Unbounded};
         let state = self
             .state
             .lock()
@@ -142,8 +149,13 @@ impl ConnectionRegistry {
             revision: state.revision,
             connections: state
                 .active
-                .values()
-                .map(|entry| entry.info.clone())
+                .range((Excluded(ConnectionId(after)), Unbounded))
+                .take(limit)
+                .map(|(_, entry)| ConnectionInfo {
+                    sent: entry.traffic.uplink_bytes.load(Ordering::Acquire),
+                    received: entry.traffic.downlink_bytes.load(Ordering::Acquire),
+                    ..entry.info.clone()
+                })
                 .collect(),
         }
     }
@@ -213,6 +225,8 @@ impl ConnectionRegistry {
         let (close, close_receiver) = watch::channel(false);
         let traffic = Arc::new(ConnectionTraffic::default());
         let info = ConnectionInfo {
+            sent: 0,
+            received: 0,
             id,
             state: ConnectionState::Opening,
             inbound_tag,

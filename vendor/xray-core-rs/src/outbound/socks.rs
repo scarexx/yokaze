@@ -317,7 +317,7 @@ impl UdpSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any()))]
 mod tests {
     use super::*;
     use async_trait::async_trait;

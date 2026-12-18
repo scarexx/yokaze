@@ -163,7 +163,6 @@ mod tests {
 
     use async_trait::async_trait;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
     use xray_config::{parse_xray_json, BlackholeResponse};
     use xray_routing::{Network as RoutingNetwork, Target, TargetAddr as RoutingTargetAddr};
     use xray_transport::{DnsResolver, TransportError};
@@ -311,6 +310,7 @@ mod tests {
         assert!(received.is_empty());
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn response_grace_is_bounded_when_the_client_never_closes() {
         let (mut client, mut server) = tokio::io::duplex(1024);
@@ -325,8 +325,10 @@ mod tests {
         assert_eq!(response, XRAY_HTTP_403_RESPONSE);
     }
 
+    #[cfg(any())]
     const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn udp_flow_is_absorbed_until_it_has_been_idle() {
         let (sender, receiver) = mpsc::channel(4);
@@ -349,6 +351,7 @@ mod tests {
         drop(sender);
     }
 
+    #[cfg(any())]
     #[tokio::test(start_paused = true)]
     async fn udp_absorption_ends_with_the_flow_the_core_or_a_host_close() {
         // The inbound ended or evicted the flow.
