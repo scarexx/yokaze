@@ -63,7 +63,7 @@ pub use dns_outbound::{
     build_refused_response, build_return_response, parse_dns_query, CompiledDnsOutboundPolicy,
     DnsHijackUnsafe, DnsOutboundDecision, DnsOutboundQuery, DnsQueryParseError,
 };
-pub use fake_dns::FakeIpStore;
+pub use fake_dns::{FakeIpSnapshotEntry, FakeIpStore};
 pub use xray_wireguard;
 
 pub use outbound::{
@@ -559,10 +559,12 @@ pub struct Core {
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<TunAdmissionPolicy>,
     tun_router: Option<Arc<dyn TunFlowRouter>>,
+    tun_mss_clamp: Arc<tun::TunMssClamp>,
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
     fake_ip_store: FakeIpStore,
     pending_fake_ip_import: Mutex<Vec<(String, std::net::IpAddr)>>,
+    pending_fake_ip_snapshot_import: Mutex<Vec<FakeIpSnapshotEntry>>,
 }
 
 struct CoreDnsDependencies {
@@ -1017,10 +1019,12 @@ impl Core {
             tun_runtime_options,
             tun_admission: None,
             tun_router: None,
+            tun_mss_clamp: Arc::new(tun::TunMssClamp::default()),
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
             fake_ip_store: FakeIpStore::process(),
             pending_fake_ip_import: Mutex::new(Vec::new()),
+            pending_fake_ip_snapshot_import: Mutex::new(Vec::new()),
         })
     }
 
@@ -1104,6 +1108,100 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remaining = cap.saturating_sub(pending.len());
         pending.extend(entries.iter().take(remaining).cloned());
+    }
+
+    /// Exports active unexpired Fake-IP mappings with remaining TTL seconds,
+    /// bounded strictly to the configured `poolSize`.
+    pub fn export_fake_ip_snapshot(&self) -> Vec<FakeIpSnapshotEntry> {
+        let now = std::time::Instant::now();
+        if let Some(carry_over) = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.fake_ip_carry_over.as_ref())
+        {
+            return carry_over
+                .mapper()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .export_snapshot(now);
+        }
+        if self.state == CoreState::Stopped {
+            return self.fake_ip_store.export_snapshot(now);
+        }
+        let pending = self
+            .pending_fake_ip_snapshot_import
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !pending.is_empty() {
+            return pending;
+        }
+        self.fake_ip_store.export_snapshot(now)
+    }
+
+    /// Imports persisted Fake-IP snapshot entries with remaining TTL seconds,
+    /// returning how many entries were accepted. Safe to call before `start()`
+    /// or while running; returns `0` when Fake-IP is disabled or the core is
+    /// already stopped.
+    pub fn import_fake_ip_snapshot(&self, entries: &[FakeIpSnapshotEntry]) -> usize {
+        let now = std::time::Instant::now();
+        if let Some(carry_over) = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.fake_ip_carry_over.as_ref())
+        {
+            return carry_over
+                .mapper()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .import_snapshot(entries, now);
+        }
+        if self.state == CoreState::Stopped {
+            return 0;
+        }
+        let Some(mut mapper) = self.build_fake_ip_mapper(&self.config) else {
+            return 0;
+        };
+        let mut pending = self
+            .pending_fake_ip_snapshot_import
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.is_empty() {
+            mapper.import_snapshot(&pending, now);
+        }
+        let imported = mapper.import_snapshot(entries, now);
+        if imported > 0 {
+            *pending = mapper.export_snapshot(now);
+        }
+        imported
+    }
+
+    /// Sets an explicit runtime TCP MSS clamp in bytes (`0` clears the override
+    /// back to the TUN link MTU default). Applied to inbound TCP SYN and
+    /// outbound TCP SYN-ACK segments on the TUN device.
+    pub fn set_effective_tcp_mss(&self, mss: u16) {
+        self.tun_mss_clamp.set_effective_tcp_mss(mss);
+    }
+
+    /// Returns the active runtime TCP MSS clamp in bytes (`0` when unset).
+    /// When configured via [`Self::set_effective_pmtu`], returns the IPv4 MSS
+    /// cap (`pmtu.saturating_sub(40)`).
+    pub fn effective_tcp_mss(&self) -> u16 {
+        self.tun_mss_clamp.effective_tcp_mss()
+    }
+
+    /// Sets the effective path MTU in bytes (`0` clears the override back to
+    /// the TUN link MTU default), clamping IPv4 TCP SYN / SYN-ACK MSS to
+    /// `pmtu.saturating_sub(40)` and IPv6 TCP SYN / SYN-ACK MSS to
+    /// `pmtu.saturating_sub(60)`.
+    pub fn set_effective_pmtu(&self, pmtu: u16) {
+        self.tun_mss_clamp.set_effective_pmtu(pmtu);
+    }
+
+    /// Returns the active effective path MTU in bytes (`0` when unset or
+    /// overridden via [`Self::set_effective_tcp_mss`]).
+    pub fn effective_pmtu(&self) -> u16 {
+        self.tun_mss_clamp.effective_pmtu()
     }
 
     /// Configure admission before start; existing flows cannot be reclassified.
@@ -1722,6 +1820,20 @@ impl Core {
                     .import_entries(&pending_fake_ip, std::time::Instant::now());
             }
         }
+        let pending_fake_ip_snapshot = std::mem::take(
+            &mut *self
+                .pending_fake_ip_snapshot_import
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !pending_fake_ip_snapshot.is_empty() {
+            if let Some(mapper) = runtime_dns_resolvers.outbound.fake_ip_mapper() {
+                mapper
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .import_snapshot(&pending_fake_ip_snapshot, std::time::Instant::now());
+            }
+        }
         // The fresh fake-IP mapper takes over the mappings the core stopped
         // last left, before any inbound can ask it for an address; a core
         // without fake IP or with another pool drops them.
@@ -1847,6 +1959,7 @@ impl Core {
                 tun_runtime_options,
                 self.tun_admission.clone(),
                 self.tun_router.clone(),
+                Arc::clone(&self.tun_mss_clamp),
                 self.runtime_logger.clone(),
                 self.shutdown.subscribe(),
             )));
@@ -3552,6 +3665,74 @@ mod tests {
         assert!(!reexported.iter().any(|(d, _)| d == "out-v4.example"));
         assert!(!reexported.iter().any(|(d, _)| d == "anchor.example"));
 
+        core2.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_fake_ip_snapshot_and_effective_pmtu_round_trip() {
+        let config_json = r#"{
+            "dns": {
+                "fakeIp": {
+                    "enabled": true,
+                    "ipv4Pool": "198.18.0.0/16",
+                    "poolSize": 4,
+                    "ttl": 120
+                }
+            },
+            "inbounds": [{ "tag": "tun-in", "protocol": "tun" }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+        }"#;
+        let parsed = xray_config::parse_xray_json(config_json).unwrap();
+        let mut core1 = Core::new(parsed.config.clone())
+            .unwrap()
+            .with_fake_ip_store(crate::FakeIpStore::new());
+
+        assert_eq!(core1.effective_pmtu(), 0);
+        assert_eq!(core1.effective_tcp_mss(), 0);
+        core1.set_effective_pmtu(1380);
+        assert_eq!(core1.effective_pmtu(), 1380);
+        assert_eq!(core1.effective_tcp_mss(), 1340);
+        core1.set_effective_tcp_mss(1220);
+        assert_eq!(core1.effective_tcp_mss(), 1220);
+        assert_eq!(core1.effective_pmtu(), 0);
+        core1.set_effective_tcp_mss(0);
+        assert_eq!(core1.effective_tcp_mss(), 0);
+
+        core1.start().await.unwrap();
+        {
+            let carry = core1
+                .runtime
+                .as_ref()
+                .and_then(|rt| rt.fake_ip_carry_over.as_ref())
+                .expect("fake IP active");
+            let mut mapper = carry.mapper().lock().unwrap();
+            mapper.allocate_ipv4("alpha.example").unwrap();
+            mapper.allocate_ipv4("beta.example").unwrap();
+        }
+
+        let running_snapshot = core1.export_fake_ip_snapshot();
+        assert_eq!(running_snapshot.len(), 2);
+        assert!(running_snapshot
+            .iter()
+            .all(|e| e.remaining_ttl_secs >= 1 && e.remaining_ttl_secs <= 120));
+
+        core1.stop().await.unwrap();
+        let stopped_snapshot = core1.export_fake_ip_snapshot();
+        assert_eq!(stopped_snapshot.len(), 2);
+        assert_eq!(core1.import_fake_ip_snapshot(&stopped_snapshot), 0);
+
+        let mut core2 = Core::new(parsed.config)
+            .unwrap()
+            .with_fake_ip_store(crate::FakeIpStore::new());
+        assert_eq!(core2.import_fake_ip_snapshot(&stopped_snapshot), 2);
+        core2.start().await.unwrap();
+        let restored = core2.export_fake_ip_snapshot();
+        assert_eq!(restored.len(), 2);
+        for expected in &stopped_snapshot {
+            assert!(restored
+                .iter()
+                .any(|e| e.domain == expected.domain && e.ip == expected.ip));
+        }
         core2.stop().await.unwrap();
     }
 }

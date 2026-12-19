@@ -5,7 +5,7 @@ mod datagram;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
@@ -206,7 +206,32 @@ const TCP_FLOW_SUMMARY_MIN_BYTES: u64 = 512 * 1024;
 const TCP_FLOW_SUMMARY_MILESTONE_BYTES: u64 = 1024 * 1024;
 const UDP_SLOW_FLOW_THRESHOLD_MS: u64 = 500;
 const UDP_RESPONSE_GAP_THRESHOLD_MS: u64 = 500;
+const UDP_SHORT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Selects a per-flow UDP idle timeout based on observed bidirectional packet
+/// activity:
+/// - sustained bidirectional sessions (`tx >= 16 && rx >= 16`, e.g. voice/game)
+///   keep their mapping for 180s;
+/// - one-shot or unanswered probes (`tx + rx < 4` or `rx == 0 && tx < 8`) reap
+///   in 30s to avoid pinning NAT/FD slots;
+/// - all other UDP flows use the standard 60s timeout.
+/// Any explicit `cap` (such as DNS outbound `conn_idle_timeout`) clamps the
+/// result from above.
+fn adaptive_udp_idle_timeout(tx_packets: u64, rx_packets: u64, cap: Option<Duration>) -> Duration {
+    let base = if tx_packets >= 16 && rx_packets >= 16 {
+        UDP_ACTIVE_IDLE_TIMEOUT
+    } else if tx_packets.saturating_add(rx_packets) < 4 || (rx_packets == 0 && tx_packets < 8) {
+        UDP_SHORT_IDLE_TIMEOUT
+    } else {
+        UDP_IDLE_TIMEOUT
+    };
+    match cap {
+        Some(max) => base.min(max),
+        None => base,
+    }
+}
 
 #[cfg(test)]
 #[path = "tun_backpressure_tests.rs"]
@@ -1546,10 +1571,11 @@ pub(crate) async fn serve_tun_endpoint(
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<TunAdmissionPolicy>,
     tun_router: Option<Arc<dyn crate::TunFlowRouter>>,
+    tun_mss_clamp: Arc<TunMssClamp>,
     runtime_logger: RuntimeLogger,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut device = PacketDevice::new(tun.mtu());
+    let mut device = PacketDevice::new_with_mss_clamp(tun.mtu(), tun_mss_clamp);
     let mut iface_config = InterfaceConfig::new(HardwareAddress::Ip);
     iface_config.random_seed = DEFAULT_RANDOM_SEED;
     let mut iface = Interface::new(iface_config, &mut device, Instant::now());
@@ -6214,7 +6240,9 @@ async fn bridge_udp_dns_outbound_flow(
     let client = key.client.into_endpoint();
     let response_source = key.target.into_endpoint();
     let path_payload_cap = dns_proxy::dns_udp_path_payload_cap(context.tun.mtu(), response_source);
-    let idle_timeout = UDP_IDLE_TIMEOUT.min(outbound.conn_idle_timeout());
+    let idle_cap = outbound.conn_idle_timeout();
+    let mut tx_packets: u64 = 0;
+    let mut rx_packets: u64 = 0;
     let mut pending_payload = Some(first_payload);
     let traffic = connection.traffic();
     connection.mark_active();
@@ -6223,6 +6251,8 @@ async fn bridge_udp_dns_outbound_flow(
         let payload = match pending_payload.take() {
             Some(payload) => payload,
             None => {
+                let idle_timeout =
+                    adaptive_udp_idle_timeout(tx_packets, rx_packets, Some(idle_cap));
                 tokio::select! {
                     biased;
                     () = wait_for_connection_close(&mut connection_close) => break,
@@ -6260,10 +6290,12 @@ async fn bridge_udp_dns_outbound_flow(
                 crate::dns_outbound_runtime::DnsClientTransport::Udp { path_payload_cap },
             ) => outcome,
         };
+        tx_packets = tx_packets.saturating_add(1);
         traffic.record_uplink(payload_len as u64);
         let crate::dns_outbound_runtime::DnsMessageOutcome::Reply(response) = outcome else {
             continue;
         };
+        rx_packets = rx_packets.saturating_add(1);
         traffic.record_downlink(response.len() as u64);
         let sent = tokio::select! {
             biased;
@@ -6633,8 +6665,11 @@ async fn bridge_udp_freedom_flow_loop<T>(
     context.tun.record_udp_remote_written(first_payload_len);
     traffic.record_uplink(first_payload_len as u64);
     timing.record_written(first_payload_len);
+    let mut tx_packets: u64 = 1;
+    let mut rx_packets: u64 = 0;
 
     loop {
+        let idle_timeout = adaptive_udp_idle_timeout(tx_packets, rx_packets, None);
         tokio::select! {
             biased;
             () = wait_for_connection_close(&mut connection_close) => break,
@@ -6643,7 +6678,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                     break;
                 }
             }
-            () = sleep(UDP_IDLE_TIMEOUT) => {
+            () = sleep(idle_timeout) => {
                 break;
             }
             payload = from_stack.recv() => {
@@ -6655,6 +6690,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                     context.tun.record_udp_remote_write_error();
                     break;
                 }
+                tx_packets = tx_packets.saturating_add(1);
                 context.tun.record_udp_remote_written(payload_len);
                 traffic.record_uplink(payload_len as u64);
                 timing.record_written(payload_len);
@@ -6672,6 +6708,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 if final_rules::blocks(rules, xray_config::Network::Udp, source) {
                     continue;
                 }
+                rx_packets = rx_packets.saturating_add(1);
                 timing.record_first_response(context.tun.as_ref(), &target, len);
                 context.tun.record_udp_remote_read(len);
                 traffic.record_downlink(len as u64);
@@ -6924,6 +6961,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         };
         Some(frame)
     };
+    let mut initial_tx_packets: u64 = 0;
     if let Some(frame) = frame {
         let first_write = tokio::select! {
             biased;
@@ -6951,6 +6989,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 .await;
             return;
         }
+        initial_tx_packets = 1;
         context.tun.record_udp_remote_written(first_payload_len);
         traffic.record_uplink(first_payload_len as u64);
         timing.record_written(first_payload_len);
@@ -6960,6 +6999,8 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     // flush never blocks incoming real-time UDP responses (voice/video/games).
     let loop_start = TokioInstant::now();
     let last_activity_ms = AtomicU64::new(0);
+    let tx_packets = AtomicU64::new(initial_tx_packets);
+    let rx_packets = AtomicU64::new(0);
     let touch_activity = || {
         let elapsed = loop_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         last_activity_ms.store(elapsed, Ordering::Relaxed);
@@ -7015,6 +7056,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 context.tun.record_udp_remote_write_error();
                 return;
             }
+            tx_packets.fetch_add(batch_count as u64, Ordering::Relaxed);
             touch_activity();
             context.tun.record_udp_remote_written(batch_payload_bytes);
             traffic.record_uplink(batch_payload_bytes as u64);
@@ -7049,6 +7091,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                     return;
                 }
             };
+            rx_packets.fetch_add(1, Ordering::Relaxed);
             touch_activity();
             timing
                 .lock()
@@ -7072,11 +7115,21 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     };
 
     let idle_watch = async {
-        let mut deadline = loop_start + UDP_IDLE_TIMEOUT;
+        let mut deadline = loop_start
+            + adaptive_udp_idle_timeout(
+                tx_packets.load(Ordering::Relaxed),
+                rx_packets.load(Ordering::Relaxed),
+                None,
+            );
         loop {
             tokio::time::sleep_until(deadline).await;
             let last = loop_start + Duration::from_millis(last_activity_ms.load(Ordering::Relaxed));
-            let next = last + UDP_IDLE_TIMEOUT;
+            let timeout = adaptive_udp_idle_timeout(
+                tx_packets.load(Ordering::Relaxed),
+                rx_packets.load(Ordering::Relaxed),
+                None,
+            );
+            let next = last + timeout;
             if next > TokioInstant::now() {
                 deadline = next;
                 continue;
@@ -8055,63 +8108,198 @@ fn ipv6_transport_checksum(
     ])
 }
 
+/// Lock-free runtime TCP MSS clamping state shared between [`crate::Core`] and
+/// the TUN [`PacketDevice`].
+///
+/// Packed into one `AtomicU32`:
+/// - `0`: unset (fall back to TUN link MTU default)
+/// - `(1 << 16) | pmtu`: effective PMTU in bytes (IPv4 MSS = `pmtu - 40`, IPv6 MSS = `pmtu - 60`)
+/// - `(2 << 16) | mss`: explicit TCP MSS cap in bytes
+#[derive(Debug, Default)]
+pub(crate) struct TunMssClamp {
+    state: AtomicU32,
+}
+
+impl TunMssClamp {
+    const MODE_NONE: u32 = 0;
+    const MODE_PMTU: u32 = 1;
+    const MODE_MSS: u32 = 2;
+    const MIN_EFFECTIVE_TCP_MSS: u16 = 536;
+
+    pub(crate) fn set_effective_tcp_mss(&self, mss: u16) {
+        let packed = if mss == 0 {
+            Self::MODE_NONE
+        } else {
+            (Self::MODE_MSS << 16) | u32::from(mss)
+        };
+        self.state.store(packed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn effective_tcp_mss(&self) -> u16 {
+        let packed = self.state.load(Ordering::Relaxed);
+        let mode = packed >> 16;
+        let val = (packed & 0xffff) as u16;
+        match mode {
+            Self::MODE_MSS => val,
+            Self::MODE_PMTU => val.saturating_sub(40),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn set_effective_pmtu(&self, pmtu: u16) {
+        let packed = if pmtu == 0 {
+            Self::MODE_NONE
+        } else {
+            (Self::MODE_PMTU << 16) | u32::from(pmtu)
+        };
+        self.state.store(packed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn effective_pmtu(&self) -> u16 {
+        let packed = self.state.load(Ordering::Relaxed);
+        if (packed >> 16) == Self::MODE_PMTU {
+            (packed & 0xffff) as u16
+        } else {
+            0
+        }
+    }
+
+    fn runtime_max_mss_for_family(&self, is_ipv6: bool) -> Option<u16> {
+        let packed = self.state.load(Ordering::Relaxed);
+        let mode = packed >> 16;
+        let val = (packed & 0xffff) as u16;
+        let mss = match mode {
+            Self::MODE_MSS => val,
+            Self::MODE_PMTU => val.saturating_sub(if is_ipv6 { 60 } else { 40 }),
+            _ => return None,
+        };
+        (mss >= Self::MIN_EFFECTIVE_TCP_MSS).then_some(mss)
+    }
+
+    fn link_max_mss_for_family(link_mtu: usize, is_ipv6: bool) -> Option<u16> {
+        let hdr = if is_ipv6 { 60 } else { 40 };
+        link_mtu
+            .checked_sub(hdr)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&v| v >= Self::MIN_EFFECTIVE_TCP_MSS)
+    }
+
+    fn inbound_max_mss(&self, packet: &[u8], link_mtu: usize) -> Option<u16> {
+        let is_ipv6 = match packet.first().map(|b| b >> 4) {
+            Some(4) => false,
+            Some(6) => true,
+            _ => return None,
+        };
+        let link = Self::link_max_mss_for_family(link_mtu, is_ipv6);
+        let runtime = self.runtime_max_mss_for_family(is_ipv6);
+        match (link, runtime) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn outbound_max_mss(&self, packet: &[u8], link_mtu: usize) -> Option<u16> {
+        let is_ipv6 = match packet.first().map(|b| b >> 4) {
+            Some(4) => false,
+            Some(6) => true,
+            _ => return None,
+        };
+        let runtime = self.runtime_max_mss_for_family(is_ipv6)?;
+        Some(Self::link_max_mss_for_family(link_mtu, is_ipv6).map_or(runtime, |l| l.min(runtime)))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PacketDevice {
     mtu: usize,
+    mss_clamp: Arc<TunMssClamp>,
     inbound: VecDeque<Bytes>,
     outbound: VecDeque<Bytes>,
     tx_arena: BytesMut,
 }
 
-fn clamp_tcp_syn_mss(packet: Bytes, mtu: usize) -> Bytes {
+fn is_tcp_syn_packet(packet: &[u8]) -> bool {
     let Some(&first) = packet.first() else {
-        return packet;
+        return false;
     };
-    let (tcp_offset, max_mss) = match first >> 4 {
+    let tcp_offset = match first >> 4 {
         4 => {
             if packet.len() < 40 || packet[9] != TCP_PROTOCOL {
-                return packet;
+                return false;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 20 {
+                return false;
+            }
+            ihl
+        }
+        6 => {
+            if packet.len() < 60 || packet[6] != TCP_PROTOCOL {
+                return false;
+            }
+            40usize
+        }
+        _ => return false,
+    };
+    (packet[tcp_offset + 13] & 0x02) != 0
+}
+
+/// Clamps the TCP MSS option (Kind=2, Len=4) in-place on IPv4 or IPv6 TCP
+/// `SYN` / `SYN-ACK` packets when the advertised MSS exceeds `max_mss`,
+/// updating the 16-bit TCP checksum incrementally per RFC 1624 in O(1).
+///
+/// Returns `true` if the packet was modified, or `false` on non-SYN packets,
+/// fragmented IPv4, missing/smaller MSS options, `max_mss == 0`, or malformed /
+/// truncated headers and option lists.
+pub(crate) fn clamp_tcp_syn_mss(packet: &mut [u8], max_mss: u16) -> bool {
+    if max_mss == 0 {
+        return false;
+    }
+    let Some(&first) = packet.first() else {
+        return false;
+    };
+    let (tcp_offset, ip_end) = match first >> 4 {
+        4 => {
+            if packet.len() < 40 || packet[9] != TCP_PROTOCOL {
+                return false;
             }
             // Skip fragmented IPv4 packets (`MF` or non-zero fragment offset).
             let frag = u16::from_be_bytes([packet[6], packet[7]]);
             if (frag & 0x3fff) != 0 {
-                return packet;
+                return false;
             }
             let ihl = usize::from(first & 0x0f) * 4;
-            if ihl < 20 || packet.len() < ihl + 20 {
-                return packet;
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if ihl < 20 || total_len < ihl + 20 || packet.len() < total_len {
+                return false;
             }
-            let Some(mss) = mtu.checked_sub(40).and_then(|v| u16::try_from(v).ok()) else {
-                return packet;
-            };
-            (ihl, mss)
+            (ihl, total_len)
         }
         6 => {
             if packet.len() < 60 || packet[6] != TCP_PROTOCOL {
-                return packet;
+                return false;
             }
-            let Some(mss) = mtu.checked_sub(60).and_then(|v| u16::try_from(v).ok()) else {
-                return packet;
-            };
-            (40usize, mss)
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            let ip_end = 40usize.saturating_add(payload_len);
+            if payload_len < 20 || packet.len() < ip_end {
+                return false;
+            }
+            (40usize, ip_end)
         }
-        _ => return packet,
+        _ => return false,
     };
-    if max_mss < 536 {
-        return packet;
-    }
     let flags = packet[tcp_offset + 13];
     if (flags & 0x02) == 0 {
-        return packet;
+        return false;
     }
     let data_offset = usize::from(packet[tcp_offset + 12] >> 4) * 4;
     let opts_end = tcp_offset.saturating_add(data_offset);
-    if data_offset <= 20 || opts_end > packet.len() {
-        return packet;
+    if data_offset <= 20 || opts_end > ip_end {
+        return false;
     }
     let mut idx = tcp_offset + 20;
-    let mut mss_val_offset = None;
-    let mut cur_mss = 0u16;
     while idx < opts_end {
         match packet[idx] {
             0 => break,
@@ -8125,43 +8313,58 @@ fn clamp_tcp_syn_mss(packet: Bytes, mtu: usize) -> Bytes {
                     break;
                 }
                 if kind == 2 && opt_len == 4 {
-                    let val = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]);
-                    if val > max_mss {
-                        mss_val_offset = Some(idx + 2);
-                        cur_mss = val;
+                    let val_off = idx + 2;
+                    let cur_mss = u16::from_be_bytes([packet[val_off], packet[val_off + 1]]);
+                    if cur_mss <= max_mss {
+                        return false;
                     }
-                    break;
+                    packet[val_off..val_off + 2].copy_from_slice(&max_mss.to_be_bytes());
+                    // RFC 1624 Eq. 3 incremental 16-bit one's complement checksum update.
+                    // Handle odd-aligned MSS option (e.g. preceded by a single NOP) cleanly.
+                    let (old_word, new_word) = if (val_off - tcp_offset) % 2 == 0 {
+                        (cur_mss, max_mss)
+                    } else {
+                        (cur_mss.swap_bytes(), max_mss.swap_bytes())
+                    };
+                    let csum_off = tcp_offset + 16;
+                    let old_csum = u16::from_be_bytes([packet[csum_off], packet[csum_off + 1]]);
+                    let mut sum = u32::from(!old_csum) + u32::from(!old_word) + u32::from(new_word);
+                    while (sum >> 16) != 0 {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    let new_csum = !(sum as u16);
+                    packet[csum_off..csum_off + 2].copy_from_slice(&new_csum.to_be_bytes());
+                    return true;
                 }
                 idx += opt_len;
             }
         }
     }
-    let Some(val_off) = mss_val_offset else {
+    false
+}
+
+fn clamp_tcp_syn_mss_bytes(packet: Bytes, max_mss: u16) -> Bytes {
+    if !is_tcp_syn_packet(&packet) {
         return packet;
-    };
-    let mut buf = packet.to_vec();
-    buf[val_off..val_off + 2].copy_from_slice(&max_mss.to_be_bytes());
-    // RFC 1624 incremental TCP checksum update.
-    let csum_off = tcp_offset + 16;
-    let old_csum = u16::from_be_bytes([buf[csum_off], buf[csum_off + 1]]);
-    if old_csum != 0 {
-        let mut sum = u32::from(!old_csum) + u32::from(!cur_mss) + u32::from(max_mss);
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        let mut new_csum = !(sum as u16);
-        if new_csum == 0 {
-            new_csum = 0xffff;
-        }
-        buf[csum_off..csum_off + 2].copy_from_slice(&new_csum.to_be_bytes());
     }
-    Bytes::from(buf)
+    let mut buf = packet.to_vec();
+    if clamp_tcp_syn_mss(&mut buf, max_mss) {
+        Bytes::from(buf)
+    } else {
+        packet
+    }
 }
 
 impl PacketDevice {
+    #[cfg(test)]
     pub(crate) fn new(mtu: usize) -> Self {
+        Self::new_with_mss_clamp(mtu, Arc::new(TunMssClamp::default()))
+    }
+
+    pub(crate) fn new_with_mss_clamp(mtu: usize, mss_clamp: Arc<TunMssClamp>) -> Self {
         Self {
             mtu,
+            mss_clamp,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
             tx_arena: BytesMut::new(),
@@ -8169,7 +8372,11 @@ impl PacketDevice {
     }
 
     pub(crate) fn push_inbound(&mut self, packet: Bytes) {
-        self.inbound.push_back(clamp_tcp_syn_mss(packet, self.mtu));
+        let packet = match self.mss_clamp.inbound_max_mss(&packet, self.mtu) {
+            Some(max_mss) => clamp_tcp_syn_mss_bytes(packet, max_mss),
+            None => packet,
+        };
+        self.inbound.push_back(packet);
     }
 
     pub(crate) fn push_outbound(&mut self, packet: Bytes) {
@@ -8205,6 +8412,7 @@ impl Device for PacketDevice {
             PacketRxToken { packet },
             PacketTxToken {
                 mtu: self.mtu,
+                mss_clamp: &self.mss_clamp,
                 outbound: &mut self.outbound,
                 tx_arena: &mut self.tx_arena,
             },
@@ -8214,6 +8422,7 @@ impl Device for PacketDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         Some(PacketTxToken {
             mtu: self.mtu,
+            mss_clamp: &self.mss_clamp,
             outbound: &mut self.outbound,
             tx_arena: &mut self.tx_arena,
         })
@@ -8233,7 +8442,8 @@ impl Device for PacketDevice {
 /// again for what it receives. Packets come from the host's own network
 /// stack, which computed them, through memory; `valid_tun_ip_packet` has
 /// checked the IPv4 header checksum before a packet reaches the stack, and
-/// verifying TCP's again would cost a pass over every uploaded byte.
+/// verifying TCP or UDP checksums again would cost a pass over every uploaded
+/// byte while TX checksum generation for Windows stays enabled.
 /// Xray-core's TUN inbound verifies neither; a host that writes packets
 /// other devices sent it must rely on their links to have checked them
 /// (docs/ffi.md, "Packet APIs").
@@ -8241,6 +8451,7 @@ fn packet_device_checksums() -> ChecksumCapabilities {
     let mut checksums = ChecksumCapabilities::default();
     checksums.ipv4 = Checksum::Tx;
     checksums.tcp = Checksum::Tx;
+    checksums.udp = Checksum::Tx;
     checksums
 }
 
@@ -8261,6 +8472,7 @@ impl RxToken for PacketRxToken {
 #[derive(Debug)]
 pub(crate) struct PacketTxToken<'a> {
     mtu: usize,
+    mss_clamp: &'a TunMssClamp,
     outbound: &'a mut VecDeque<Bytes>,
     tx_arena: &'a mut BytesMut,
 }
@@ -8277,6 +8489,12 @@ impl TxToken for PacketTxToken<'_> {
         }
         self.tx_arena.resize(packet_len, 0);
         let result = f(&mut self.tx_arena[..packet_len]);
+        if let Some(max_mss) = self
+            .mss_clamp
+            .outbound_max_mss(&self.tx_arena[..packet_len], self.mtu)
+        {
+            clamp_tcp_syn_mss(&mut self.tx_arena[..packet_len], max_mss);
+        }
         let packet = self.tx_arena.split_to(packet_len).freeze();
         self.outbound.push_back(packet);
         result
@@ -12958,5 +13176,280 @@ mod tests {
         unicast6[24..40]
             .copy_from_slice(&"2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap().octets());
         assert!(!is_non_routable_tun_packet(&unicast6));
+    }
+
+    #[test]
+    fn packet_device_checksums_enable_tx_only_for_ipv4_tcp_and_udp() {
+        let checksums = packet_device_checksums();
+        assert!(matches!(checksums.ipv4, Checksum::Tx));
+        assert!(matches!(checksums.tcp, Checksum::Tx));
+        assert!(matches!(checksums.udp, Checksum::Tx));
+    }
+
+    fn build_ipv4_tcp_with_options(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        flags: u8,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(options.len() % 4, 0);
+        let tcp_header_len = 20 + options.len();
+        let total_len = 20 + tcp_header_len + payload.len();
+        let mut packet = vec![0u8; total_len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = TCP_PROTOCOL;
+        packet[12..16].copy_from_slice(&src.octets());
+        packet[16..20].copy_from_slice(&dst.octets());
+        let ip_csum = internet_checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        let tcp = &mut packet[20..];
+        tcp[0..2].copy_from_slice(&51_234u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        tcp[12] = ((tcp_header_len / 4) as u8) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65_535u16.to_be_bytes());
+        tcp[20..20 + options.len()].copy_from_slice(options);
+        tcp[tcp_header_len..].copy_from_slice(payload);
+        let tcp_csum = ipv4_tcp_checksum(src, dst, tcp);
+        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+        packet
+    }
+
+    fn build_ipv6_tcp_with_options(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        flags: u8,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(options.len() % 4, 0);
+        let tcp_header_len = 20 + options.len();
+        let tcp_len = tcp_header_len + payload.len();
+        let mut packet = vec![0u8; 40 + tcp_len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+        packet[6] = TCP_PROTOCOL;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+
+        let tcp = &mut packet[40..];
+        tcp[0..2].copy_from_slice(&443u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&51_234u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        tcp[8..12].copy_from_slice(&0x1234_5679u32.to_be_bytes());
+        tcp[12] = ((tcp_header_len / 4) as u8) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65_535u16.to_be_bytes());
+        tcp[20..20 + options.len()].copy_from_slice(options);
+        tcp[tcp_header_len..].copy_from_slice(payload);
+        let tcp_csum = ipv6_transport_checksum(src.octets(), dst.octets(), TCP_PROTOCOL, tcp);
+        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn clamp_tcp_syn_mss_ipv4_syn_and_ipv6_syn_ack_preserve_valid_checksums() {
+        let src4 = Ipv4Addr::new(198, 18, 0, 2);
+        let dst4 = Ipv4Addr::new(93, 184, 216, 34);
+        let opts_v4 = [2, 4, 0x05, 0xb4, 1, 3, 3, 7]; // MSS=1460, NOP, WS=7
+        let mut syn4 = build_ipv4_tcp_with_options(src4, dst4, 0x02, &opts_v4, b"hello");
+        assert_eq!(ipv4_tcp_checksum(src4, dst4, &syn4[20..]), 0);
+
+        assert!(clamp_tcp_syn_mss(&mut syn4, 1340));
+        assert_eq!(u16::from_be_bytes([syn4[42], syn4[43]]), 1340);
+        assert_eq!(
+            ipv4_tcp_checksum(src4, dst4, &syn4[20..]),
+            0,
+            "RFC 1624 incremental update must leave full IPv4 TCP checksum valid"
+        );
+
+        // Odd-aligned MSS option (preceded by a single NOP) must also update cleanly.
+        let opts_odd = [1, 2, 4, 0x05, 0xb4, 1, 1, 0];
+        let mut syn4_odd = build_ipv4_tcp_with_options(src4, dst4, 0x02, &opts_odd, &[]);
+        assert_eq!(ipv4_tcp_checksum(src4, dst4, &syn4_odd[20..]), 0);
+        assert!(clamp_tcp_syn_mss(&mut syn4_odd, 1280));
+        assert_eq!(u16::from_be_bytes([syn4_odd[43], syn4_odd[44]]), 1280);
+        assert_eq!(ipv4_tcp_checksum(src4, dst4, &syn4_odd[20..]), 0);
+
+        // IPv6 SYN-ACK clamping.
+        let src6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst6: Ipv6Addr = "fc00::2".parse().unwrap();
+        let opts_v6 = [2, 4, 0x05, 0xa0]; // MSS=1440
+        let mut synack6 = build_ipv6_tcp_with_options(src6, dst6, 0x12, &opts_v6, &[]);
+        assert_eq!(
+            ipv6_transport_checksum(src6.octets(), dst6.octets(), TCP_PROTOCOL, &synack6[40..]),
+            0
+        );
+        assert!(clamp_tcp_syn_mss(&mut synack6, 1320));
+        assert_eq!(u16::from_be_bytes([synack6[62], synack6[63]]), 1320);
+        assert_eq!(
+            ipv6_transport_checksum(src6.octets(), dst6.octets(), TCP_PROTOCOL, &synack6[40..]),
+            0,
+            "RFC 1624 incremental update must leave full IPv6 TCP checksum valid"
+        );
+    }
+
+    #[test]
+    fn clamp_tcp_syn_mss_ignores_smaller_non_syn_fragmented_and_malformed_packets() {
+        let src4 = Ipv4Addr::new(198, 18, 0, 2);
+        let dst4 = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Smaller MSS left untouched.
+        let mut smaller = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[2, 4, 0x04, 0xb0], &[]);
+        let before = smaller.clone();
+        assert!(!clamp_tcp_syn_mss(&mut smaller, 1340));
+        assert_eq!(smaller, before);
+
+        // Equal MSS left untouched.
+        let mut equal = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[2, 4, 0x05, 0x3c], &[]);
+        let before = equal.clone();
+        assert!(!clamp_tcp_syn_mss(&mut equal, 1340));
+        assert_eq!(equal, before);
+
+        // Non-SYN (ACK only) left untouched.
+        let mut ack = build_ipv4_tcp_with_options(src4, dst4, 0x10, &[2, 4, 0x05, 0xb4], &[]);
+        let before = ack.clone();
+        assert!(!clamp_tcp_syn_mss(&mut ack, 1200));
+        assert_eq!(ack, before);
+
+        // Missing MSS option left untouched.
+        let mut no_mss = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[1, 3, 3, 7], &[]);
+        let before = no_mss.clone();
+        assert!(!clamp_tcp_syn_mss(&mut no_mss, 1200));
+        assert_eq!(no_mss, before);
+
+        // Fragmented IPv4 left untouched.
+        let mut frag = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[2, 4, 0x05, 0xb4], &[]);
+        frag[6] = 0x20; // MF bit set
+        let before = frag.clone();
+        assert!(!clamp_tcp_syn_mss(&mut frag, 1200));
+        assert_eq!(frag, before);
+
+        // Zero-length option (bad option) safely stops without infinite loop.
+        let mut bad_opt = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[8, 0, 2, 4], &[]);
+        assert!(!clamp_tcp_syn_mss(&mut bad_opt, 1200));
+
+        // Truncated packet safely ignored.
+        let mut truncated = vec![0x45, 0, 0, 44, 0, 0, 0, 0, 64, TCP_PROTOCOL];
+        assert!(!clamp_tcp_syn_mss(&mut truncated, 1200));
+
+        // max_mss == 0 safely ignored.
+        let mut syn = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[2, 4, 0x05, 0xb4], &[]);
+        assert!(!clamp_tcp_syn_mss(&mut syn, 0));
+    }
+
+    #[test]
+    fn packet_device_clamps_inbound_syn_and_outbound_syn_ack_from_effective_pmtu() {
+        let clamp = Arc::new(TunMssClamp::default());
+        assert_eq!(clamp.effective_pmtu(), 0);
+        assert_eq!(clamp.effective_tcp_mss(), 0);
+        clamp.set_effective_pmtu(1380);
+        assert_eq!(clamp.effective_pmtu(), 1380);
+        assert_eq!(clamp.effective_tcp_mss(), 1340);
+
+        let mut device = PacketDevice::new_with_mss_clamp(1500, Arc::clone(&clamp));
+
+        // Inbound IPv4 SYN (MSS 1460) -> clamped to 1380 - 40 = 1340.
+        let src4 = Ipv4Addr::new(198, 18, 0, 2);
+        let dst4 = Ipv4Addr::new(93, 184, 216, 34);
+        let syn4 = build_ipv4_tcp_with_options(src4, dst4, 0x02, &[2, 4, 0x05, 0xb4], &[]);
+        device.push_inbound(Bytes::from(syn4));
+        let (rx, tx) = device.receive(Instant::from_millis(0)).unwrap();
+        rx.consume(|bytes| {
+            assert_eq!(u16::from_be_bytes([bytes[42], bytes[43]]), 1340);
+            assert_eq!(ipv4_tcp_checksum(src4, dst4, &bytes[20..]), 0);
+        });
+
+        // Outbound IPv6 SYN-ACK (MSS 1440) -> clamped to 1380 - 60 = 1320.
+        let src6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst6: Ipv6Addr = "fc00::2".parse().unwrap();
+        let synack6 = build_ipv6_tcp_with_options(src6, dst6, 0x12, &[2, 4, 0x05, 0xa0], &[]);
+        tx.consume(synack6.len(), |buf| {
+            buf.copy_from_slice(&synack6);
+        });
+        let emitted = device.pop_outbound().unwrap();
+        assert_eq!(u16::from_be_bytes([emitted[62], emitted[63]]), 1320);
+        assert_eq!(
+            ipv6_transport_checksum(src6.octets(), dst6.octets(), TCP_PROTOCOL, &emitted[40..]),
+            0
+        );
+
+        // Explicit MSS override clamps both families directly.
+        clamp.set_effective_tcp_mss(1220);
+        assert_eq!(clamp.effective_tcp_mss(), 1220);
+        assert_eq!(clamp.effective_pmtu(), 0);
+        let tx2 = device.transmit(Instant::from_millis(1)).unwrap();
+        let synack4 = build_ipv4_tcp_with_options(dst4, src4, 0x12, &[2, 4, 0x05, 0xb4], &[]);
+        tx2.consume(synack4.len(), |buf| {
+            buf.copy_from_slice(&synack4);
+        });
+        let emitted4 = device.pop_outbound().unwrap();
+        assert_eq!(u16::from_be_bytes([emitted4[42], emitted4[43]]), 1220);
+        assert_eq!(ipv4_tcp_checksum(dst4, src4, &emitted4[20..]), 0);
+    }
+
+    #[test]
+    fn adaptive_udp_idle_timeout_covers_all_tiers_and_cap() {
+        // Short tier: one-shot / low-count or unanswered probes (< 8 tx with 0 rx).
+        assert_eq!(
+            adaptive_udp_idle_timeout(0, 0, None),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(1, 0, None),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(1, 1, None),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(2, 1, None),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(7, 0, None),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
+
+        // Default tier: moderate activity or one-sided streams >= 8 tx.
+        assert_eq!(adaptive_udp_idle_timeout(2, 2, None), UDP_IDLE_TIMEOUT);
+        assert_eq!(adaptive_udp_idle_timeout(8, 0, None), UDP_IDLE_TIMEOUT);
+        assert_eq!(adaptive_udp_idle_timeout(16, 15, None), UDP_IDLE_TIMEOUT);
+        assert_eq!(adaptive_udp_idle_timeout(15, 16, None), UDP_IDLE_TIMEOUT);
+
+        // Active bidirectional tier: sustained voice/game session.
+        assert_eq!(
+            adaptive_udp_idle_timeout(16, 16, None),
+            UDP_ACTIVE_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(200, 180, None),
+            UDP_ACTIVE_IDLE_TIMEOUT
+        );
+
+        // Explicit cap clamps every tier from above.
+        assert_eq!(
+            adaptive_udp_idle_timeout(1, 0, Some(Duration::from_secs(10))),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(4, 4, Some(Duration::from_secs(45))),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(32, 32, Some(Duration::from_secs(90))),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            adaptive_udp_idle_timeout(1, 0, Some(Duration::from_secs(120))),
+            UDP_SHORT_IDLE_TIMEOUT
+        );
     }
 }
