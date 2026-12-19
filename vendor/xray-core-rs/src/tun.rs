@@ -2,7 +2,7 @@ mod admission;
 mod blackhole;
 mod datagram;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -85,6 +85,10 @@ const DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE: usize = 32 * 1024;
 /// IPv4 and TCP headers without options: the largest MSS a link MTU admits.
 const TCP_IPV4_HEADERS_LEN: usize = 40;
 const STACK_EVENT_CHANNEL_DEPTH: usize = 64;
+const DESKTOP_STACK_CONTROL_CHANNEL_DEPTH: usize = 128;
+const DESKTOP_STACK_BULK_DATA_CHANNEL_DEPTH: usize = 256;
+const STACK_CONTROL_DRAIN_PER_TICK: usize = 64;
+const STACK_BULK_DATA_DRAIN_PER_TICK: usize = 64;
 const TCP_BRIDGE_CHANNEL_DEPTH: usize = 256;
 const MOBILE_TCP_BRIDGE_CHANNEL_DEPTH: usize = 128;
 const LOW_MEMORY_TCP_BRIDGE_CHANNEL_DEPTH: usize = 64;
@@ -127,6 +131,36 @@ const MOBILE_TCP_BRIDGE_FLOW_MAX_BYTES: usize = 256 * 1024;
 const LOW_MEMORY_TCP_BRIDGE_FLOW_MAX_BYTES: usize = 128 * 1024;
 // Upload chunks are coalesced into writes of at most this many bytes.
 const TCP_BRIDGE_COALESCE_BYTES: usize = 64 * 1024;
+/// Small TCP segments at or below this payload size (pure ACKs/SYNs/FINs,
+/// interactive SSH/RPC/gaming TCP frames) are classified as latency-sensitive
+/// during inbound TUN batch dispatch while strictly preserving per-flow order.
+const INTERACTIVE_TCP_PAYLOAD_MAX_BYTES: usize = 128;
+/// Flows whose queued upload backlog stays at or below this threshold are
+/// treated as interactive and keep full immediate headroom under contention.
+const UPLOAD_PACER_INTERACTIVE_FLOW_BYTES: usize = 8 * 1024;
+/// Global upload utilization threshold (50%) above which bulk flows are paced.
+const UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_NUM: usize = 1;
+const UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_DEN: usize = 2;
+/// Per-flow upload backlog ratio (50%) used with CoDel sojourn checks to detect
+/// a standing queue on a single bulk flow.
+const UPLOAD_PACER_BULK_FLOW_WATERMARK_NUM: usize = 1;
+const UPLOAD_PACER_BULK_FLOW_WATERMARK_DEN: usize = 2;
+/// CoDel-style target queue sojourn delay for bulk TCP upload chunks.
+const UPLOAD_PACER_CODEL_TARGET: Duration = Duration::from_millis(20);
+/// Severe CoDel-style queue sojourn delay that tightens bulk bursts further.
+const UPLOAD_PACER_CODEL_SEVERE: Duration = Duration::from_millis(80);
+/// Graceful coalescing ceiling under moderate upload contention.
+const UPLOAD_PACER_MODERATE_COALESCE_BYTES: usize = 32 * 1024;
+/// Minimum coalescing ceiling under severe upload contention.
+const UPLOAD_PACER_MIN_COALESCE_BYTES: usize = 16 * 1024;
+/// Maximum batch size for a paced bulk flow under moderate contention.
+const UPLOAD_PACER_MODERATE_BATCH_BYTES: usize = 256 * 1024;
+/// Maximum batch size for a paced bulk flow under severe contention.
+const UPLOAD_PACER_MIN_BATCH_BYTES: usize = 64 * 1024;
+/// Token-bucket refill rate used to smooth consecutive paced bulk writes.
+const UPLOAD_PACER_REFILL_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
+/// Per-tick stack read cap for a bulk flow while global upload is contended.
+const UPLOAD_PACER_CONTENDED_STACK_READ_BYTES: usize = 32 * 1024;
 /// How long a TCP flow's upload may be quiet before its bridge gives back
 /// the buffer it coalesces chunks in.
 const TCP_BRIDGE_COALESCE_BUFFER_IDLE: Duration = Duration::from_secs(1);
@@ -267,6 +301,8 @@ struct TunRuntimePolicy {
     flows: FlowBudgetPolicy,
     tcp_upload: TcpUploadBridgePolicy,
     bridge_read_buffer_size: usize,
+    stack_control_channel_depth: usize,
+    stack_bulk_data_channel_depth: usize,
 }
 
 const MOBILE_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -386,30 +422,40 @@ const MOBILE_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: MOBILE_FLOW_BUDGET_POLICY,
     tcp_upload: MOBILE_TCP_UPLOAD_BRIDGE_POLICY,
     bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
+    stack_control_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
+    stack_bulk_data_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
 };
 
 const MOBILE_PLUS_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: MOBILE_PLUS_FLOW_BUDGET_POLICY,
     tcp_upload: MOBILE_TCP_UPLOAD_BRIDGE_POLICY,
     bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
+    stack_control_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
+    stack_bulk_data_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
 };
 
 const DESKTOP_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: DESKTOP_FLOW_BUDGET_POLICY,
     tcp_upload: DEFAULT_TCP_UPLOAD_BRIDGE_POLICY,
     bridge_read_buffer_size: DESKTOP_BRIDGE_READ_BUFFER_SIZE,
+    stack_control_channel_depth: DESKTOP_STACK_CONTROL_CHANNEL_DEPTH,
+    stack_bulk_data_channel_depth: DESKTOP_STACK_BULK_DATA_CHANNEL_DEPTH,
 };
 
 const LOW_MEMORY_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: LOW_MEMORY_FLOW_BUDGET_POLICY,
     tcp_upload: LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY,
     bridge_read_buffer_size: BRIDGE_READ_BUFFER_SIZE,
+    stack_control_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
+    stack_bulk_data_channel_depth: STACK_EVENT_CHANNEL_DEPTH,
 };
 
 const THROUGHPUT_TUN_RUNTIME_POLICY: TunRuntimePolicy = TunRuntimePolicy {
     flows: THROUGHPUT_FLOW_BUDGET_POLICY,
     tcp_upload: DEFAULT_TCP_UPLOAD_BRIDGE_POLICY,
     bridge_read_buffer_size: DESKTOP_BRIDGE_READ_BUFFER_SIZE,
+    stack_control_channel_depth: DESKTOP_STACK_CONTROL_CHANNEL_DEPTH,
+    stack_bulk_data_channel_depth: DESKTOP_STACK_BULK_DATA_CHANNEL_DEPTH,
 };
 
 #[cfg(any(
@@ -550,11 +596,23 @@ impl TcpRemoteBufferState {
 struct TcpUploadBufferState {
     pending_bytes: AtomicUsize,
     pending_max_bytes: AtomicUsize,
+    hard_total_bytes: usize,
     capacity_waiting: AtomicBool,
     capacity_available: tokio::sync::Notify,
 }
 
 impl TcpUploadBufferState {
+    fn with_hard_limit(hard_total_bytes: usize) -> Self {
+        Self {
+            hard_total_bytes,
+            ..Self::default()
+        }
+    }
+
+    fn hard_total_bytes(&self) -> usize {
+        self.hard_total_bytes
+    }
+
     fn reserve(&self, bytes: usize) {
         if bytes == 0 {
             return;
@@ -634,6 +692,7 @@ impl Drop for TcpUploadReservation {
 struct StackToRemoteData {
     data: Bytes,
     reservation: Option<TcpUploadReservation>,
+    enqueued_at: StdInstant,
 }
 
 impl StackToRemoteData {
@@ -641,6 +700,16 @@ impl StackToRemoteData {
         Self {
             data,
             reservation: Some(reservation),
+            enqueued_at: StdInstant::now(),
+        }
+    }
+
+    #[cfg(test)]
+    fn tracked_at(data: Bytes, reservation: TcpUploadReservation, enqueued_at: StdInstant) -> Self {
+        Self {
+            data,
+            reservation: Some(reservation),
+            enqueued_at,
         }
     }
 
@@ -649,11 +718,317 @@ impl StackToRemoteData {
         Self {
             data,
             reservation: None,
+            enqueued_at: StdInstant::now(),
         }
     }
 
     fn len(&self) -> usize {
         self.data.len()
+    }
+}
+
+/// Output of [`UploadPacer::evaluate`]: effective upload write coalescing and
+/// batch limits for the next bridge write turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadPacerDecision {
+    coalesce_bytes: usize,
+    max_batch_bytes: usize,
+    paced: bool,
+}
+
+/// Anti-bufferbloat upload pacer combining a token bucket with a CoDel-style
+/// queue sojourn check.
+///
+/// Uncontended flows and small interactive flows (`<= 8 KiB` pending) always
+/// retain full `TCP_BRIDGE_COALESCE_BYTES` and `policy.max_batch_bytes` so
+/// peak single-flow throughput is never artificially capped. When global upload
+/// pressure rises past 50%, a single flow dominates the global budget (> 25%),
+/// or standing-queue sojourn exceeds the CoDel target (`20 ms` / `80 ms`), bulk
+/// write bursts step down gracefully (`64 -> 32 -> 16 KiB` coalesce and
+/// `2 MiB -> 256 -> 64 KiB` batch, smoothed by the token bucket) so interactive
+/// TCP flows and UDP datagrams keep immediate low-latency headroom.
+#[derive(Debug, Clone, Copy)]
+struct UploadPacer {
+    last_refill: StdInstant,
+    tokens_bytes: usize,
+    burst_cap_bytes: usize,
+    refill_bytes_per_sec: usize,
+    sojourn_streak: u32,
+}
+
+impl UploadPacer {
+    fn new(now: StdInstant) -> Self {
+        Self {
+            last_refill: now,
+            tokens_bytes: UPLOAD_PACER_MODERATE_BATCH_BYTES,
+            burst_cap_bytes: UPLOAD_PACER_MODERATE_BATCH_BYTES,
+            refill_bytes_per_sec: UPLOAD_PACER_REFILL_BYTES_PER_SEC,
+            sojourn_streak: 0,
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        now: StdInstant,
+        policy: TcpUploadBridgePolicy,
+        global_pending_bytes: usize,
+        global_hard_limit_bytes: usize,
+        flow_pending_bytes: usize,
+        chunk_sojourn: Duration,
+    ) -> UploadPacerDecision {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            let added = ((elapsed.as_nanos() * (self.refill_bytes_per_sec as u128))
+                / 1_000_000_000u128)
+                .min(self.burst_cap_bytes as u128) as usize;
+            self.tokens_bytes = self
+                .tokens_bytes
+                .saturating_add(added)
+                .min(self.burst_cap_bytes);
+            self.last_refill = now;
+        }
+
+        // Small interactive TCP flows always retain full immediate headroom.
+        if flow_pending_bytes <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES {
+            self.sojourn_streak = 0;
+            return UploadPacerDecision {
+                coalesce_bytes: TCP_BRIDGE_COALESCE_BYTES,
+                max_batch_bytes: policy.max_batch_bytes,
+                paced: false,
+            };
+        }
+
+        let global_high = global_hard_limit_bytes > 0
+            && global_pending_bytes.saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_DEN)
+                > global_hard_limit_bytes.saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_NUM);
+        let global_severe = global_hard_limit_bytes > 0
+            && global_pending_bytes.saturating_mul(4) > global_hard_limit_bytes.saturating_mul(3);
+        let dominant_flow = global_hard_limit_bytes > 0
+            && flow_pending_bytes.saturating_mul(4) > global_hard_limit_bytes;
+        let flow_backlog_high = flow_pending_bytes
+            .saturating_mul(UPLOAD_PACER_BULK_FLOW_WATERMARK_DEN)
+            > policy
+                .max_flow_bytes
+                .saturating_mul(UPLOAD_PACER_BULK_FLOW_WATERMARK_NUM);
+
+        let sojourn_elevated = flow_backlog_high && chunk_sojourn >= UPLOAD_PACER_CODEL_TARGET;
+        let sojourn_severe = flow_backlog_high && chunk_sojourn >= UPLOAD_PACER_CODEL_SEVERE;
+
+        if sojourn_elevated {
+            self.sojourn_streak = self.sojourn_streak.saturating_add(1);
+        } else if chunk_sojourn < UPLOAD_PACER_CODEL_TARGET / 2 && !global_high && !dominant_flow {
+            self.sojourn_streak = 0;
+        }
+
+        if !global_high && !dominant_flow && !sojourn_elevated {
+            // Uncontended link: preserve full single-flow peak coalescing and batch size.
+            self.tokens_bytes = self.burst_cap_bytes;
+            return UploadPacerDecision {
+                coalesce_bytes: TCP_BRIDGE_COALESCE_BYTES,
+                max_batch_bytes: policy.max_batch_bytes,
+                paced: false,
+            };
+        }
+
+        let severe = global_severe || sojourn_severe || self.sojourn_streak >= 3;
+        let coalesce_bytes = if severe {
+            UPLOAD_PACER_MIN_COALESCE_BYTES
+        } else {
+            UPLOAD_PACER_MODERATE_COALESCE_BYTES
+        };
+        let tier_batch_cap = if severe {
+            UPLOAD_PACER_MIN_BATCH_BYTES
+        } else {
+            UPLOAD_PACER_MODERATE_BATCH_BYTES
+        };
+        let token_bounded = self.tokens_bytes.max(coalesce_bytes);
+        let max_batch_bytes = policy
+            .max_batch_bytes
+            .min(tier_batch_cap)
+            .min(token_bounded)
+            .max(coalesce_bytes.min(policy.max_batch_bytes));
+
+        UploadPacerDecision {
+            coalesce_bytes,
+            max_batch_bytes,
+            paced: true,
+        }
+    }
+
+    fn record_written(&mut self, bytes: usize, paced: bool) {
+        if paced {
+            self.tokens_bytes = self.tokens_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+/// Canonical TCP 4-tuple used by [`InboundPacketBatch`] to ensure packets
+/// belonging to the same TCP flow are never reordered during interactive-first
+/// classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TcpFlowTuple {
+    V4 {
+        src: [u8; 4],
+        src_port: u16,
+        dst: [u8; 4],
+        dst_port: u16,
+    },
+    V6 {
+        src: [u8; 16],
+        src_port: u16,
+        dst: [u8; 16],
+        dst_port: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundPacketKind {
+    /// Latency-sensitive non-TCP traffic (UDP, DNS/53, ICMP/ICMPv6).
+    Interactive,
+    /// Small/control/DNS TCP segment eligible for interactive dispatch unless
+    /// an earlier bulk segment for the same 4-tuple is already queued in this
+    /// tick's bulk list.
+    TcpInteractive(TcpFlowTuple),
+    /// Bulk TCP payload segment (> `INTERACTIVE_TCP_PAYLOAD_MAX_BYTES`).
+    TcpBulk(TcpFlowTuple),
+    /// Fragmented, malformed, or other non-interactive traffic.
+    BulkOther,
+}
+
+fn classify_inbound_packet(packet: &[u8]) -> InboundPacketKind {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => {
+            if packet.len() < 20 {
+                return InboundPacketKind::BulkOther;
+            }
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff;
+            if header_len < 20
+                || total_len < header_len
+                || packet.len() < total_len
+                || fragment != 0
+            {
+                return InboundPacketKind::BulkOther;
+            }
+            match packet[9] {
+                UDP_PROTOCOL | ICMPV4_PROTOCOL => InboundPacketKind::Interactive,
+                TCP_PROTOCOL if total_len >= header_len + 20 => {
+                    let tcp = &packet[header_len..total_len];
+                    let data_offset = usize::from(tcp[12] >> 4) * 4;
+                    if data_offset < 20 || tcp.len() < data_offset {
+                        return InboundPacketKind::BulkOther;
+                    }
+                    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+                    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+                    let tuple = TcpFlowTuple::V4 {
+                        src: [packet[12], packet[13], packet[14], packet[15]],
+                        src_port,
+                        dst: [packet[16], packet[17], packet[18], packet[19]],
+                        dst_port,
+                    };
+                    let tcp_payload_len = tcp.len() - data_offset;
+                    if dst_port == DNS_PORT
+                        || src_port == DNS_PORT
+                        || tcp_payload_len <= INTERACTIVE_TCP_PAYLOAD_MAX_BYTES
+                    {
+                        InboundPacketKind::TcpInteractive(tuple)
+                    } else {
+                        InboundPacketKind::TcpBulk(tuple)
+                    }
+                }
+                _ => InboundPacketKind::BulkOther,
+            }
+        }
+        Some(6) => {
+            if packet.len() < 40 {
+                return InboundPacketKind::BulkOther;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            if packet.len() < 40 + payload_len {
+                return InboundPacketKind::BulkOther;
+            }
+            match packet[6] {
+                UDP_PROTOCOL | ICMPV6_PROTOCOL => InboundPacketKind::Interactive,
+                TCP_PROTOCOL if payload_len >= 20 => {
+                    let tcp = &packet[40..40 + payload_len];
+                    let data_offset = usize::from(tcp[12] >> 4) * 4;
+                    if data_offset < 20 || tcp.len() < data_offset {
+                        return InboundPacketKind::BulkOther;
+                    }
+                    let Ok(src): Result<[u8; 16], _> = packet[8..24].try_into() else {
+                        return InboundPacketKind::BulkOther;
+                    };
+                    let Ok(dst): Result<[u8; 16], _> = packet[24..40].try_into() else {
+                        return InboundPacketKind::BulkOther;
+                    };
+                    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+                    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+                    let tuple = TcpFlowTuple::V6 {
+                        src,
+                        src_port,
+                        dst,
+                        dst_port,
+                    };
+                    let tcp_payload_len = tcp.len() - data_offset;
+                    if dst_port == DNS_PORT
+                        || src_port == DNS_PORT
+                        || tcp_payload_len <= INTERACTIVE_TCP_PAYLOAD_MAX_BYTES
+                    {
+                        InboundPacketKind::TcpInteractive(tuple)
+                    } else {
+                        InboundPacketKind::TcpBulk(tuple)
+                    }
+                }
+                _ => InboundPacketKind::BulkOther,
+            }
+        }
+        _ => InboundPacketKind::BulkOther,
+    }
+}
+
+/// Reusable per-tick inbound TUN packet classifier that dispatches UDP, DNS,
+/// ICMP, and small interactive TCP flows ahead of bulk TCP upload segments
+/// while strictly preserving segment order within every TCP 4-tuple.
+#[derive(Default)]
+struct InboundPacketBatch {
+    interactive: Vec<Bytes>,
+    bulk: Vec<Bytes>,
+    bulk_tcp_flows: HashSet<TcpFlowTuple>,
+}
+
+impl InboundPacketBatch {
+    fn push(&mut self, packet: Bytes) {
+        match classify_inbound_packet(&packet) {
+            InboundPacketKind::Interactive => self.interactive.push(packet),
+            InboundPacketKind::TcpInteractive(tuple) => {
+                if self.bulk_tcp_flows.contains(&tuple) {
+                    self.bulk.push(packet);
+                } else {
+                    self.interactive.push(packet);
+                }
+            }
+            InboundPacketKind::TcpBulk(tuple) => {
+                self.bulk_tcp_flows.insert(tuple);
+                self.bulk.push(packet);
+            }
+            InboundPacketKind::BulkOther => self.bulk.push(packet),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.interactive.is_empty() && self.bulk.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.interactive.clear();
+        self.bulk.clear();
+        self.bulk_tcp_flows.clear();
+    }
+
+    fn drain_prioritized(&mut self) -> impl Iterator<Item = Bytes> + '_ {
+        self.bulk_tcp_flows.clear();
+        self.interactive.drain(..).chain(self.bulk.drain(..))
     }
 }
 
@@ -901,7 +1276,9 @@ impl FlowBudgetState {
         Self {
             policy,
             tcp_remote: TcpRemoteBufferState::new(policy.tcp_remote),
-            tcp_upload: Arc::new(TcpUploadBufferState::default()),
+            tcp_upload: Arc::new(TcpUploadBufferState::with_hard_limit(
+                policy.tcp_remote.hard_total_bytes,
+            )),
             udp_sequence: 0,
             udp_budget_drops: 0,
             udp_evicted_flows: 0,
@@ -1024,6 +1401,19 @@ impl FlowBudgetState {
             .tcp_remote
             .hard_total_bytes
             .saturating_sub(self.pending_tcp_buffer_bytes())
+    }
+
+    fn is_upload_contended(&self) -> bool {
+        let hard = self.policy.tcp_remote.hard_total_bytes;
+        hard > 0
+            && (self
+                .pending_upload_bytes()
+                .saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_DEN)
+                > hard.saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_NUM)
+                || self
+                    .pending_tcp_buffer_bytes()
+                    .saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_DEN)
+                    > hard.saturating_mul(UPLOAD_PACER_GLOBAL_HIGH_WATERMARK_NUM))
     }
 
     fn refresh_tcp_pressure_state(&mut self) {
@@ -1190,7 +1580,9 @@ pub(crate) async fn serve_tun_endpoint(
         .map(|policy| admission::UdpAdmission::new(policy, udp_task_limit));
     let mut delayed_stack_events = VecDeque::new();
     let mut tcp_close_waits = HashMap::new();
-    let (stack_tx, mut stack_rx) = mpsc::channel(STACK_EVENT_CHANNEL_DEPTH);
+    let (stack_tx, mut stack_rx) = mpsc::channel(runtime_policy.stack_control_channel_depth);
+    let (bulk_data_tx, mut bulk_data_rx) =
+        mpsc::channel(runtime_policy.stack_bulk_data_channel_depth);
     let fake_ip_mapper = dns_outbound_runtime.fake_ip_mapper();
     let dns_mode = TunDnsMode::from_config(config.as_ref(), fake_ip_mapper);
     let dns_tls_connector = TlsConnector::system()
@@ -1210,6 +1602,7 @@ pub(crate) async fn serve_tun_endpoint(
         transport_dialer,
         connection_registry,
         stack_tx,
+        bulk_data_tx,
         tcp_download_serial: Arc::new(tokio::sync::Mutex::new(())),
         tun: Arc::clone(&tun),
         tun_runtime_options,
@@ -1228,6 +1621,7 @@ pub(crate) async fn serve_tun_endpoint(
     let mut housekeeping = TunHousekeeping::new(TokioInstant::now());
     let mut next_smoltcp_deadline = None;
     let mut tcp_stack_dirty = false;
+    let mut inbound_batch = InboundPacketBatch::default();
     // Statistics start out right, the UDP flow limit among them, without a
     // first turn.
     record_flow_budget_stats(tun.as_ref(), &mut flow_budget_state, &tcp_flows, 0);
@@ -1246,44 +1640,38 @@ pub(crate) async fn serve_tun_endpoint(
         );
         let mut timer_expired = false;
         let mut tcp_stack_driven = false;
+        inbound_batch.clear();
 
         tokio::select! {
+            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
+            event = stack_rx.recv() => {
+                if let Some(event) = event {
+                    tcp_stack_dirty |= apply_or_delay_stack_event(
+                        event,
+                        &mut delayed_stack_events,
+                        &mut tcp_flows,
+                        &mut flow_budget_state,
+                        &mut udp_flows,
+                        &mut device,
+                        Some(tun.as_ref()),
+                    );
+                }
+            }
             packet = tun.poll_inbound() => {
                 match packet {
                     Ok(packet) => {
-                        match process_tun_packet(
-                            packet,
-                            &tun,
-                            &mut iface,
-                            &mut sockets,
-                            &mut tcp_listeners,
-                            &mut tcp_flows,
-                            &mut udp_flows,
-                            &mut udp_admission,
-                            &mut flow_budget_state,
-                            &runtime_context,
-                            shutdown.clone(),
-                            &mut bridge_tasks,
-                            &mut udp_tasks,
-                            &mut device,
-                        )
-                        .await
-                        .tcp_stack_dirty()
-                        {
-                            Some(dirty) => tcp_stack_dirty |= dirty,
-                            None => break,
-                        }
+                        inbound_batch.push(packet);
                     }
                     Err(TunError::QueueClosed) => break,
                     Err(_) => {}
                 }
             }
-            event = stack_rx.recv() => {
+            event = bulk_data_rx.recv() => {
                 if let Some(event) = event {
                     tcp_stack_dirty |= apply_or_delay_stack_event(
                         event,
@@ -1347,29 +1735,7 @@ pub(crate) async fn serve_tun_endpoint(
             };
             match packet {
                 Ok(Some(packet)) => {
-                    activity = true;
-                    match process_tun_packet(
-                        packet,
-                        &tun,
-                        &mut iface,
-                        &mut sockets,
-                        &mut tcp_listeners,
-                        &mut tcp_flows,
-                        &mut udp_flows,
-                        &mut udp_admission,
-                        &mut flow_budget_state,
-                        &runtime_context,
-                        shutdown.clone(),
-                        &mut bridge_tasks,
-                        &mut udp_tasks,
-                        &mut device,
-                    )
-                    .await
-                    .tcp_stack_dirty()
-                    {
-                        Some(dirty) => tcp_stack_dirty |= dirty,
-                        None => break 'runtime,
-                    }
+                    inbound_batch.push(packet);
                 }
                 Ok(None) => break,
                 Err(TunError::QueueClosed) => break 'runtime,
@@ -1377,8 +1743,37 @@ pub(crate) async fn serve_tun_endpoint(
             }
         }
 
-        tcp_stack_dirty |= drain_stack_events(
+        if !inbound_batch.is_empty() {
+            activity = true;
+            for packet in inbound_batch.drain_prioritized() {
+                match process_tun_packet(
+                    packet,
+                    &tun,
+                    &mut iface,
+                    &mut sockets,
+                    &mut tcp_listeners,
+                    &mut tcp_flows,
+                    &mut udp_flows,
+                    &mut udp_admission,
+                    &mut flow_budget_state,
+                    &runtime_context,
+                    shutdown.clone(),
+                    &mut bridge_tasks,
+                    &mut udp_tasks,
+                    &mut device,
+                )
+                .await
+                .tcp_stack_dirty()
+                {
+                    Some(dirty) => tcp_stack_dirty |= dirty,
+                    None => break 'runtime,
+                }
+            }
+        }
+
+        tcp_stack_dirty |= drain_split_stack_events(
             &mut stack_rx,
+            &mut bulk_data_rx,
             &mut delayed_stack_events,
             &mut tcp_flows,
             &mut flow_budget_state,
@@ -1421,8 +1816,9 @@ pub(crate) async fn serve_tun_endpoint(
             tcp_stack_driven = true;
             tcp_stack_dirty = false;
 
-            if drain_stack_events(
+            if drain_split_stack_events(
                 &mut stack_rx,
+                &mut bulk_data_rx,
                 &mut delayed_stack_events,
                 &mut tcp_flows,
                 &mut flow_budget_state,
@@ -1884,6 +2280,7 @@ struct TunRuntimeContext {
     transport_dialer: Arc<TransportDialer>,
     connection_registry: Arc<ConnectionRegistry>,
     stack_tx: mpsc::Sender<StackEvent>,
+    bulk_data_tx: mpsc::Sender<StackEvent>,
     tcp_download_serial: Arc<tokio::sync::Mutex<()>>,
     tun: Arc<TunEndpoint>,
     tun_runtime_options: TunRuntimeOptions,
@@ -1935,6 +2332,8 @@ fn dns_tcp_flow_limit(global_tcp_flow_limit: usize) -> usize {
 }
 
 impl TunRuntimeContext {
+    /// Sends priority DNS-over-TCP response frames on the control/UDP/DNS
+    /// channel so DNS replies are never stalled behind bulk TCP downloads.
     async fn send_remote_data(
         &self,
         handle: SocketHandle,
@@ -1943,6 +2342,24 @@ impl TunRuntimeContext {
     ) -> Result<(), ()> {
         send_remote_data(
             &self.stack_tx,
+            &self.tcp_download_serial,
+            handle,
+            generation,
+            data,
+        )
+        .await
+    }
+
+    /// Sends bulk TCP stream download chunks on the dedicated `bulk_data_tx`
+    /// channel, keeping `stack_tx` clear for TCP lifecycle, UDP, and DNS events.
+    async fn send_bulk_remote_data(
+        &self,
+        handle: SocketHandle,
+        generation: u64,
+        data: Bytes,
+    ) -> Result<(), ()> {
+        send_remote_data(
+            &self.bulk_data_tx,
             &self.tcp_download_serial,
             handle,
             generation,
@@ -2809,6 +3226,7 @@ fn build_dns_response(
     Bytes::from(response)
 }
 
+#[cfg(test)]
 fn drain_stack_events(
     stack_rx: &mut mpsc::Receiver<StackEvent>,
     delayed_stack_events: &mut VecDeque<StackEvent>,
@@ -2818,10 +3236,54 @@ fn drain_stack_events(
     device: &mut PacketDevice,
     tun: Option<&TunEndpoint>,
 ) -> bool {
+    let (_unused_bulk_tx, mut empty_bulk_rx) = mpsc::channel(1);
+    drain_split_stack_events(
+        stack_rx,
+        &mut empty_bulk_rx,
+        delayed_stack_events,
+        tcp_flows,
+        flow_budget_state,
+        udp_flows,
+        device,
+        tun,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split event drain operates on control, bulk, and stack state together"
+)]
+fn drain_split_stack_events(
+    control_rx: &mut mpsc::Receiver<StackEvent>,
+    bulk_data_rx: &mut mpsc::Receiver<StackEvent>,
+    delayed_stack_events: &mut VecDeque<StackEvent>,
+    tcp_flows: &mut HashMap<SocketHandle, TcpFlow>,
+    flow_budget_state: &mut FlowBudgetState,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    device: &mut PacketDevice,
+    tun: Option<&TunEndpoint>,
+) -> bool {
     let mut tcp_stack_dirty = false;
 
-    // Retry each deferred flow once. A blocked flow goes to the back instead
-    // of preventing delivery to every other flow and to UDP/control events.
+    // 1. Always service priority control/UDP/DNS events first, bounded per tick
+    //    so heavy UDP/control load can never starve bulk downloads below.
+    for _ in 0..STACK_CONTROL_DRAIN_PER_TICK {
+        let Ok(event) = control_rx.try_recv() else {
+            break;
+        };
+        tcp_stack_dirty |= apply_or_delay_stack_event(
+            event,
+            delayed_stack_events,
+            tcp_flows,
+            flow_budget_state,
+            udp_flows,
+            device,
+            tun,
+        );
+    }
+
+    // 2. Retry each deferred bulk event once. A blocked flow goes to the back
+    //    instead of preventing delivery to every other flow.
     for _ in 0..delayed_stack_events.len() {
         let event = delayed_stack_events.pop_front().expect("deferred event");
         tcp_stack_dirty |= apply_or_delay_stack_event(
@@ -2835,9 +3297,10 @@ fn drain_stack_events(
         );
     }
 
-    // Bound work even when producers keep refilling the shared channel.
-    for _ in 0..STACK_EVENT_CHANNEL_DEPTH {
-        let Ok(event) = stack_rx.try_recv() else {
+    // 3. Drain a bounded burst of bulk TCP `RemoteData` chunks so bulk streams
+    //    make steady progress every tick without blocking priority events.
+    for _ in 0..STACK_BULK_DATA_DRAIN_PER_TICK {
+        let Ok(event) = bulk_data_rx.try_recv() else {
             break;
         };
         tcp_stack_dirty |= apply_or_delay_stack_event(
@@ -3151,108 +3614,189 @@ fn read_socket_data_to_remote(
         .tcp_upload
         .capacity_waiting
         .store(false, Ordering::SeqCst);
-    for (handle, flow) in flows {
-        // Until the remote stream exists, leave client data in smoltcp's fixed
-        // receive window instead of growing the bridge upload queues.
-        if !flow.remote_open {
+    let upload_contended = flow_budget_state.is_upload_contended();
+
+    if flows.len() <= 1 {
+        for (&handle, flow) in flows.iter_mut() {
+            read_single_socket_data_to_remote(
+                handle,
+                flow,
+                tun,
+                sockets,
+                flow_budget_state,
+                rx_buffer_size,
+                upload_contended,
+            );
+        }
+        return;
+    }
+
+    // Service small/interactive TCP flows before bulk uploaders so low-backlog
+    // interactive requests never lose global upload budget to bulk streams.
+    let mut interactive_handles = Vec::new();
+    let mut bulk_handles = Vec::new();
+    for (&handle, flow) in flows.iter() {
+        if !flow.remote_open || flow.to_remote.is_none() {
             continue;
         }
-        let Some(to_remote) = flow.to_remote.as_ref() else {
-            continue;
-        };
-        let socket = sockets.get_mut::<tcp::Socket>(*handle);
-        if socket.can_recv() {
-            grow_tcp_recv_buffer(socket, rx_buffer_size);
+        let socket = sockets.get::<tcp::Socket>(handle);
+        let is_interactive = flow.upload_pending.load(Ordering::Relaxed)
+            <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES
+            && socket.recv_queue() <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES;
+        if is_interactive {
+            interactive_handles.push(handle);
+        } else {
+            bulk_handles.push(handle);
         }
-        while socket.can_recv() {
+    }
+
+    for handle in interactive_handles.into_iter().chain(bulk_handles) {
+        if let Some(flow) = flows.get_mut(&handle) {
+            let contended = upload_contended || flow_budget_state.is_upload_contended();
+            read_single_socket_data_to_remote(
+                handle,
+                flow,
+                tun,
+                sockets,
+                flow_budget_state,
+                rx_buffer_size,
+                contended,
+            );
+        }
+    }
+}
+
+fn read_single_socket_data_to_remote(
+    handle: SocketHandle,
+    flow: &mut TcpFlow,
+    tun: &TunEndpoint,
+    sockets: &mut SocketSet<'static>,
+    flow_budget_state: &mut FlowBudgetState,
+    rx_buffer_size: usize,
+    upload_contended: bool,
+) {
+    // Until the remote stream exists, leave client data in smoltcp's fixed
+    // receive window instead of growing the bridge upload queues.
+    if !flow.remote_open {
+        return;
+    }
+    let Some(to_remote) = flow.to_remote.as_ref() else {
+        return;
+    };
+    let socket = sockets.get_mut::<tcp::Socket>(handle);
+    if socket.can_recv() {
+        grow_tcp_recv_buffer(socket, rx_buffer_size);
+    }
+    let is_interactive = flow.upload_pending.load(Ordering::Relaxed)
+        <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES
+        && socket.recv_queue() <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES;
+    let tick_bulk_cap =
+        (upload_contended && !is_interactive).then_some(UPLOAD_PACER_CONTENDED_STACK_READ_BYTES);
+    let mut tick_read_bytes = 0usize;
+
+    while socket.can_recv() {
+        if let Some(cap) = tick_bulk_cap {
+            if tick_read_bytes >= cap {
+                // Arm capacity wakeup so releasing the chunk we just queued
+                // immediately schedules the next stack turn without stalling.
+                flow_budget_state
+                    .tcp_upload
+                    .capacity_waiting
+                    .store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        if flow.upload_queue_full() {
+            flow_budget_state
+                .tcp_upload
+                .capacity_waiting
+                .store(true, Ordering::SeqCst);
             if flow.upload_queue_full() {
-                flow_budget_state
-                    .tcp_upload
-                    .capacity_waiting
-                    .store(true, Ordering::SeqCst);
-                if flow.upload_queue_full() {
-                    tun.record_tcp_stack_to_remote_backpressure();
-                    break;
-                }
+                tun.record_tcp_stack_to_remote_backpressure();
+                break;
             }
-            let mut max_read = flow_budget_state
+        }
+        let tick_limit = tick_bulk_cap.map_or(rx_buffer_size, |cap| {
+            cap.saturating_sub(tick_read_bytes).min(rx_buffer_size)
+        });
+        let mut max_read = flow_budget_state
+            .available_upload_bytes()
+            .min(tick_limit)
+            .min(flow.upload_room());
+        if max_read == 0 {
+            flow_budget_state
+                .tcp_upload
+                .capacity_waiting
+                .store(true, Ordering::SeqCst);
+            // Release can race with arming the wakeup. Check again after
+            // registration so already-freed capacity cannot be missed.
+            max_read = flow_budget_state
                 .available_upload_bytes()
-                .min(rx_buffer_size)
+                .min(tick_limit)
                 .min(flow.upload_room());
-            if max_read == 0 {
+        }
+        if max_read == 0 {
+            tun.record_tcp_stack_to_remote_backpressure();
+            break;
+        }
+        let permit = match to_remote.try_reserve().or_else(|error| {
+            if matches!(error, mpsc::error::TrySendError::Full(_)) {
                 flow_budget_state
                     .tcp_upload
                     .capacity_waiting
                     .store(true, Ordering::SeqCst);
-                // Release can race with arming the wakeup. Check again after
-                // registration so already-freed capacity cannot be missed.
-                max_read = flow_budget_state
-                    .available_upload_bytes()
-                    .min(rx_buffer_size)
-                    .min(flow.upload_room());
+                to_remote.try_reserve()
+            } else {
+                Err(error)
             }
-            if max_read == 0 {
+        }) {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 tun.record_tcp_stack_to_remote_backpressure();
                 break;
             }
-            let permit = match to_remote.try_reserve().or_else(|error| {
-                if matches!(error, mpsc::error::TrySendError::Full(_)) {
-                    flow_budget_state
-                        .tcp_upload
-                        .capacity_waiting
-                        .store(true, Ordering::SeqCst);
-                    to_remote.try_reserve()
-                } else {
-                    Err(error)
-                }
-            }) {
-                Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tun.record_tcp_stack_to_remote_backpressure();
-                    break;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    socket.abort();
-                    break;
-                }
-            };
-            let data = match socket.recv(|data| {
-                let len = data.len().min(max_read);
-                (len, Bytes::copy_from_slice(&data[..len]))
-            }) {
-                Ok(data) => data,
-                Err(_) => {
-                    socket.abort();
-                    break;
-                }
-            };
-            if data.is_empty() {
-                break;
-            }
-            let Some(reservation) = flow_budget_state
-                .reserve_pending_upload(data.len(), Some(Arc::clone(&flow.upload_pending)))
-            else {
-                tun.record_tcp_stack_to_remote_backpressure();
+            Err(mpsc::error::TrySendError::Closed(_)) => {
                 socket.abort();
                 break;
-            };
-            tun.record_tcp_stack_to_remote(data.len());
-            permit.send(StackToRemoteData::tracked(data, reservation));
+            }
+        };
+        let data = match socket.recv(|data| {
+            let len = data.len().min(max_read);
+            (len, Bytes::copy_from_slice(&data[..len]))
+        }) {
+            Ok(data) => data,
+            Err(_) => {
+                socket.abort();
+                break;
+            }
+        };
+        if data.is_empty() {
+            break;
         }
-        // may_recv remains true while bytes preceding FIN are buffered. Drop
-        // the sole sender only after draining them, including under pressure;
-        // the bridge then consumes the queued tail before shutting down upload.
-        if !socket.may_recv()
-            && matches!(
-                socket.state(),
-                tcp::State::CloseWait
-                    | tcp::State::Closing
-                    | tcp::State::LastAck
-                    | tcp::State::TimeWait
-            )
-        {
-            flow.to_remote = None;
-        }
+        let Some(reservation) = flow_budget_state
+            .reserve_pending_upload(data.len(), Some(Arc::clone(&flow.upload_pending)))
+        else {
+            tun.record_tcp_stack_to_remote_backpressure();
+            socket.abort();
+            break;
+        };
+        tick_read_bytes = tick_read_bytes.saturating_add(data.len());
+        tun.record_tcp_stack_to_remote(data.len());
+        permit.send(StackToRemoteData::tracked(data, reservation));
+    }
+    // may_recv remains true while bytes preceding FIN are buffered. Drop
+    // the sole sender only after draining them, including under pressure;
+    // the bridge then consumes the queued tail before shutting down upload.
+    if !socket.may_recv()
+        && matches!(
+            socket.state(),
+            tcp::State::CloseWait
+                | tcp::State::Closing
+                | tcp::State::LastAck
+                | tcp::State::TimeWait
+        )
+    {
+        flow.to_remote = None;
     }
 }
 
@@ -4468,6 +5012,7 @@ where
     let upload_policy = context.runtime_policy.tcp_upload;
     let mut upload_batch = BytesMut::new();
     let mut upload_reservations = Vec::new();
+    let mut upload_pacer = UploadPacer::new(StdInstant::now());
     // Keep the current upload batch alive across download/cancellation polls,
     // but return to select after each completed batch. An unbounded upload
     // loop consumes the task's cooperative budget before download can run.
@@ -4515,7 +5060,7 @@ where
             }
             let write = await_with_optional_timeout(
                 operation_timeout,
-                write_stack_batch_to_remote(
+                write_stack_batch_to_remote_with_pacer(
                     remote_writer,
                     target,
                     outbound_tag,
@@ -4526,6 +5071,7 @@ where
                     &mut upload_batch,
                     &mut upload_reservations,
                     Some(traffic.as_ref()),
+                    Some(&mut upload_pacer),
                 ),
             )
             .await;
@@ -4620,7 +5166,7 @@ where
                     timing.record_remote_read(context.tun.as_ref(), target, read);
                     pending_download = Some(Box::pin(await_with_optional_timeout(
                         operation_timeout,
-                        context.send_remote_data(handle, generation, data),
+                        context.send_bulk_remote_data(handle, generation, data),
                     )));
                     idle_sleep
                         .as_mut()
@@ -5027,6 +5573,7 @@ async fn recv_stack_upload(
     from_stack.recv().await
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "upload batching keeps reusable scratch state and diagnostics explicit"
@@ -5046,10 +5593,72 @@ async fn write_stack_batch_to_remote<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    write_stack_batch_to_remote_with_pacer(
+        remote_writer,
+        target,
+        outbound_tag,
+        first,
+        from_stack,
+        tun,
+        policy,
+        batch,
+        reservations,
+        traffic,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upload batching keeps reusable scratch state and diagnostics explicit"
+)]
+async fn write_stack_batch_to_remote_with_pacer<W>(
+    remote_writer: &mut W,
+    target: &Target,
+    outbound_tag: Option<&str>,
+    first: StackToRemoteData,
+    from_stack: &mut mpsc::Receiver<StackToRemoteData>,
+    tun: &TunEndpoint,
+    policy: TcpUploadBridgePolicy,
+    batch: &mut BytesMut,
+    reservations: &mut Vec<TcpUploadReservation>,
+    traffic: Option<&ConnectionTraffic>,
+    mut pacer: Option<&mut UploadPacer>,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     batch.clear();
     reservations.clear();
 
-    let can_batch_more = policy.max_batch_messages > 1 && first.len() < policy.max_batch_bytes;
+    let decision = match (&mut pacer, &first.reservation) {
+        (Some(pacer), Some(reservation)) => {
+            let now = StdInstant::now();
+            let flow_pending = reservation
+                .flow
+                .as_ref()
+                .map_or(first.len(), |pending| pending.load(Ordering::Relaxed));
+            let sojourn = now.saturating_duration_since(first.enqueued_at);
+            pacer.evaluate(
+                now,
+                policy,
+                reservation.state.pending_bytes(),
+                reservation.state.hard_total_bytes(),
+                flow_pending,
+                sojourn,
+            )
+        }
+        _ => UploadPacerDecision {
+            coalesce_bytes: TCP_BRIDGE_COALESCE_BYTES,
+            max_batch_bytes: policy.max_batch_bytes,
+            paced: false,
+        },
+    };
+    let coalesce_bytes = decision.coalesce_bytes;
+    let effective_max_batch_bytes = decision.max_batch_bytes;
+
+    let can_batch_more = policy.max_batch_messages > 1 && first.len() < effective_max_batch_bytes;
     let second = can_batch_more.then(|| from_stack.try_recv().ok()).flatten();
 
     if second.is_none() {
@@ -5076,6 +5685,9 @@ where
         tun.record_tcp_remote_flush_wait(elapsed_ms_since(&flush_start));
         flush_result?;
         tun.record_tcp_remote_write_batch(1, batch_bytes);
+        if let Some(pacer) = pacer {
+            pacer.record_written(batch_bytes, decision.paced);
+        }
         return Ok(());
     }
 
@@ -5091,17 +5703,17 @@ where
         }
         batch_messages = batch_messages.saturating_add(1);
         batch_bytes = batch_bytes.saturating_add(item.data.len());
-        // Coalesce chunks into writes of up to TCP_BRIDGE_COALESCE_BYTES. The
-        // copy buffer never grows past that, so it is reused rather than
-        // reallocated as fresh pages for every batch.
-        if batch.len() + item.data.len() > TCP_BRIDGE_COALESCE_BYTES && !batch.is_empty() {
+        // Coalesce chunks into writes of up to `coalesce_bytes` (`<=
+        // TCP_BRIDGE_COALESCE_BYTES`). The copy buffer never grows past that,
+        // so it is reused rather than reallocated as fresh pages for every batch.
+        if batch.len() + item.data.len() > coalesce_bytes && !batch.is_empty() {
             write_result = remote_writer.write_all(batch).await;
             batch.clear();
             if write_result.is_err() {
                 break;
             }
         }
-        if item.data.len() > TCP_BRIDGE_COALESCE_BYTES {
+        if item.data.len() > coalesce_bytes {
             write_result = remote_writer.write_all(&item.data).await;
             if write_result.is_err() {
                 break;
@@ -5109,7 +5721,7 @@ where
         } else {
             batch.extend_from_slice(&item.data);
         }
-        if batch_messages >= policy.max_batch_messages || batch_bytes >= policy.max_batch_bytes {
+        if batch_messages >= policy.max_batch_messages || batch_bytes >= effective_max_batch_bytes {
             break;
         }
         next = queued.take().or_else(|| from_stack.try_recv().ok());
@@ -5138,6 +5750,9 @@ where
     tun.record_tcp_remote_flush_wait(elapsed_ms_since(&flush_start));
     flush_result?;
     tun.record_tcp_remote_write_batch(batch_messages, batch_bytes);
+    if let Some(pacer) = pacer {
+        pacer.record_written(batch_bytes, decision.paced);
+    }
     // The written bytes no longer occupy the flow's upload budget. Holding the
     // reservations until the next batch would stall a stack that waits for
     // this flow's room before reading the data which starts that batch.
@@ -7383,7 +7998,9 @@ fn xudp_boot_salt() -> u64 {
             .unwrap_or(0);
         let pid = u64::from(std::process::id());
         let addr_entropy = (&SALT as *const _ as usize) as u64;
-        0xcbf2_9ce4_8422_2325u64 ^ nanos.rotate_left(17) ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        0xcbf2_9ce4_8422_2325u64
+            ^ nanos.rotate_left(17)
+            ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ addr_entropy
     })
 }
@@ -7552,8 +8169,7 @@ impl PacketDevice {
     }
 
     pub(crate) fn push_inbound(&mut self, packet: Bytes) {
-        self.inbound
-            .push_back(clamp_tcp_syn_mss(packet, self.mtu));
+        self.inbound.push_back(clamp_tcp_syn_mss(packet, self.mtu));
     }
 
     pub(crate) fn push_outbound(&mut self, packet: Bytes) {
@@ -12339,12 +12955,8 @@ mod tests {
         assert!(is_non_routable_tun_packet(&link_local6));
 
         let mut unicast6 = llmnr6.clone();
-        unicast6[24..40].copy_from_slice(
-            &"2606:4700:4700::1111"
-                .parse::<Ipv6Addr>()
-                .unwrap()
-                .octets(),
-        );
+        unicast6[24..40]
+            .copy_from_slice(&"2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap().octets());
         assert!(!is_non_routable_tun_packet(&unicast6));
     }
 }
