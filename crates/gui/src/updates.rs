@@ -36,6 +36,10 @@ fn installable(s: &UpdateSnapshot) -> bool {
         && s.target_version.as_ref().is_some_and(|v| !v.is_empty())
 }
 
+fn can_restart_after_update(state: UpdateState, readonly: bool) -> bool {
+    state == UpdateState::Installed && !readonly
+}
+
 fn poll(s: &UpdateSnapshot) -> bool {
     matches!(
         s.state,
@@ -140,6 +144,11 @@ pub(super) fn start_worker(
     std::thread::Builder::new()
         .name("yokaze-updater".into())
         .spawn(move || {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let _ = crate::update_apply::cleanup_stale_old_binaries(dir);
+            }
             let mut port = if Provisioning::release().is_some() {
                 crate::update_apply::reconcile_incomplete_transactions();
                 release_update_port_with_config(Some(
@@ -451,6 +460,30 @@ impl Ui {
         }
     }
 
+    fn relaunch_after_update(&mut self, cx: &mut Context<Self>) {
+        if !can_restart_after_update(self.update_view.snapshot.state, self.readonly) {
+            return;
+        }
+        self.release_single_instance();
+        match crate::update_apply::relaunch_current_exe() {
+            Ok(()) => {
+                self.tray = None;
+                cx.quit();
+            }
+            Err(_) => {
+                self.reacquire_single_instance();
+                self.failed = true;
+                self.feedback = Instant::now();
+                self.message = self
+                    .t(
+                        "Не удалось перезапустить yokaze автоматически. Закройте и откройте приложение вручную.",
+                        "Could not restart yokaze automatically. Close and reopen the app manually.",
+                    )
+                    .into();
+            }
+        }
+    }
+
     fn updater_card_actions(&self, cx: &Context<Self>) -> Option<Div> {
         let s = &self.update_view.snapshot;
         let mut actions = row().gap_2().flex_wrap();
@@ -500,6 +533,16 @@ impl Ui {
                 self.t("Установить…", "Install…"),
                 true,
                 |ui, _| ui.updater_confirm(),
+            ));
+        }
+        if can_restart_after_update(s.state, self.readonly) {
+            present = true;
+            actions = actions.child(button(
+                cx,
+                "update-restart",
+                self.t("Перезапустить yokaze", "Restart yokaze"),
+                true,
+                |ui, cx| ui.relaunch_after_update(cx),
             ));
         }
         present.then_some(actions.py_2())
@@ -689,6 +732,15 @@ impl Ui {
                     c.child(caption(self.t(
                 "Источник обновлений не настроен. Установка и вход выключены.",
                 "No update source is configured. Installation and sign-in are disabled.")).pb_2())
+                })
+                .when(s.state == Installed, |c| {
+                    c.child(
+                        caption(self.t(
+                            "Перезапустите приложение, чтобы применить новую версию.",
+                            "Restart the app to apply the new version.",
+                        ))
+                        .pb_2(),
+                    )
                 })
                 .when(view.action_rejected, |c| {
                     c.child(
@@ -912,8 +964,8 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, copy, progress, run_worker,
-        run_worker_with, still_allowed, valid_device_code, version_label,
+        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, can_restart_after_update, copy,
+        progress, run_worker, run_worker_with, still_allowed, valid_device_code, version_label,
     };
     use crate::worker::Event;
     use std::time::Instant;
@@ -955,7 +1007,6 @@ mod tests {
         s.state = UpdateState::Verifying;
         assert_eq!(progress(&s), None);
     }
-    #[test]
     #[test]
     fn disabled_and_stale_requests_never_pass_worker_gate() {
         let mut snapshot = UpdateSnapshot::default();
@@ -1225,5 +1276,13 @@ mod tests {
         drop(sender);
         handle.join().unwrap();
         assert_eq!(saved.lock().unwrap().as_slice(), &[desired]);
+    }
+
+    #[test]
+    fn restart_action_only_enabled_after_install_in_interactive_mode() {
+        assert!(can_restart_after_update(UpdateState::Installed, false));
+        assert!(!can_restart_after_update(UpdateState::Installed, true));
+        assert!(!can_restart_after_update(UpdateState::Ready, false));
+        assert!(!can_restart_after_update(UpdateState::UpToDate, false));
     }
 }

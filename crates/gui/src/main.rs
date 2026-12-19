@@ -30,7 +30,15 @@ use gpui::{
 use input::TextInputState;
 use motion::Slide;
 use setup::{Input, Plan};
-use std::{collections::HashMap, fs, time::Instant};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use vpn_ipc::{
     BackendMode, Control, ControlStatus, Details, NetworkState, RouteDecision, RouteMode,
     pipe::DEFAULT_PIPE,
@@ -165,6 +173,8 @@ pub(crate) struct Ui {
     menu: Vec<(String, String)>,
     quick: Vec<(String, String)>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+    window_visible: Arc<AtomicBool>,
+    single_instance: Option<SingleInstanceGuard>,
     status: Option<ControlStatus>,
     visible: bool,
     proxy: bool,
@@ -509,7 +519,12 @@ fn os_prefers_reduced_motion() -> bool {
 }
 
 impl Ui {
-    fn new(args: Args, attach_tray: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        args: Args,
+        attach_tray: bool,
+        single_instance: Option<SingleInstanceGuard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         let readonly =
             args.pipe != DEFAULT_PIPE || args.observe_pid.is_some() || args.scene.is_some();
@@ -519,8 +534,13 @@ impl Ui {
             None
         });
         let preview_scene = if readonly { args.scene.clone() } else { None };
-        let (jobs, mut events, update_requests) =
-            worker::start(args.pipe, args.observe_pid, readonly);
+        let window_visible = Arc::new(AtomicBool::new(true));
+        let (jobs, mut events, update_requests) = worker::start(
+            args.pipe,
+            args.observe_pid,
+            readonly,
+            Arc::clone(&window_visible),
+        );
         let ui_prefs_path = setup::home().join("ui");
         let prefs = fs::read(&ui_prefs_path).ok();
         let default_en = prefs
@@ -615,6 +635,8 @@ impl Ui {
             menu: vec![],
             quick: vec![],
             jobs,
+            window_visible,
+            single_instance,
             status: None,
             visible: false,
             proxy: false,
@@ -817,6 +839,16 @@ impl Ui {
         })
         .detach();
         ui
+    }
+
+    pub(crate) fn release_single_instance(&mut self) {
+        self.single_instance = None;
+    }
+
+    pub(crate) fn reacquire_single_instance(&mut self) {
+        if self.single_instance.is_none() && !self.readonly {
+            self.single_instance = try_acquire_single_instance_mutex();
+        }
     }
 
     fn t(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -2335,6 +2367,32 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn try_acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+    };
+
+    let mutex_name: Vec<u16> = std::ffi::OsStr::new("Local\\Yokaze-Gui-SingleInstance-v1")
+        .encode_wide()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if mutex.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return None;
+        }
+        Some(SingleInstanceGuard {
+            mutex_raw: mutex as usize,
+        })
+    }
+}
+
 fn acquire_single_instance() -> (
     SingleInstanceGuard,
     tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -2390,6 +2448,7 @@ fn acquire_single_instance() -> (
 }
 
 pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
+    ui.read(cx).window_visible.store(true, Ordering::Relaxed);
     if let Some(existing) = cx.windows().first().copied() {
         let _ = existing.update(cx, |_, w, cx| {
             w.activate_window();
@@ -2482,7 +2541,7 @@ fn main() {
 
     let is_primary_interactive =
         args.pipe == DEFAULT_PIPE && args.observe_pid.is_none() && args.scene.is_none();
-    let (_single_instance_guard, activate_rx) = if is_primary_interactive {
+    let (single_instance_guard, activate_rx) = if is_primary_interactive {
         let (guard, rx) = acquire_single_instance();
         (Some(guard), Some(rx))
     } else {
@@ -2491,9 +2550,11 @@ fn main() {
 
     let start_minimized = args.minimized && is_primary_interactive;
     gpui_platform::application().run(move |cx: &mut App| {
-        let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, cx));
+        let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, single_instance_guard, cx));
         if !start_minimized || ui.read(cx).tray.is_none() {
             open_or_activate_window(cx, &ui);
+        } else {
+            ui.read(cx).window_visible.store(false, Ordering::Relaxed);
         }
 
         if let Some(mut rx) = activate_rx {
@@ -2512,6 +2573,7 @@ fn main() {
         cx.on_app_quit(move |cx| {
             ui_for_quit.update(cx, |ui, _| {
                 ui.tray = None;
+                ui.release_single_instance();
             });
             std::future::ready(())
         })
@@ -2523,6 +2585,7 @@ fn main() {
             if cx.windows().is_empty() {
                 if keep_in_tray {
                     ui_for_close.update(cx, |ui, _| {
+                        ui.window_visible.store(false, Ordering::Relaxed);
                         ui.notify_minimized_to_tray_once();
                     });
                 } else {

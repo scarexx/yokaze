@@ -168,9 +168,9 @@ impl Ui {
             None => self.t("Служба не поддерживает эти настройки или не может их сохранить.", "The service cannot manage or save these preferences."),
             Some(_) if self.readonly => self.t("Режим просмотра. Изменения отключены.", "Read-only preview. Changes disabled."),
             Some(_) if self.startup_recovery_blocked() || self.status.as_ref().is_some_and(|s| s.rollback_pending) => self.t("Сначала завершите восстановление сети.", "Finish network recovery first."),
-            Some(_) if !self.online() => self.t("Выбор сохранится для следующего подключения AmneziaWG.", "Choices take effect on the next AmneziaWG connection."),
-            Some(s) if !s.applicable => self.t("Основной маршрут не использует AmneziaWG. Выбор сохраняется для AWG.", "The main route is not AmneziaWG. Choices are saved for AWG."),
-            Some(_) => self.t("Переключатели задают настройки следующего подключения. Ниже показан текущий режим.", "Switches set the next connection. The current mode is shown below."),
+            Some(_) if !self.online() => self.t("Обе оптимизации включены по умолчанию для следующего подключения AmneziaWG. Отключайте их только для диагностики или совместимости.", "Both optimizations are enabled by default for the next AmneziaWG connection. Disable them only for diagnostics or compatibility."),
+            Some(s) if !s.applicable => self.t("Основной маршрут не использует AmneziaWG. Обе оптимизации включены по умолчанию для AWG и при необходимости отключаются здесь.", "The main route is not AmneziaWG. Both optimizations are enabled by default for AWG and can be disabled here if needed."),
+            Some(_) => self.t("Обе оптимизации включены по умолчанию для следующего подключения AmneziaWG. Отключайте их только для диагностики. Ниже показан текущий режим.", "Both optimizations are enabled by default for the next AmneziaWG connection. Disable them only for diagnostics. The current mode is shown below."),
         };
         let mut card = surface().child(caption(explanation).py_2());
         for (id, change, name, hint) in [
@@ -179,8 +179,8 @@ impl Ui {
                 Change::Udp,
                 self.t("Ускорение UDP", "UDP acceleration"),
                 self.t(
-                    "Упрощает отправку пакетов AmneziaWG и может снизить нагрузку на процессор.",
-                    "Streamlines outgoing AmneziaWG packets and may reduce CPU usage.",
+                    "Упрощает отправку пакетов AmneziaWG и снижает нагрузку на процессор. Включено по умолчанию.",
+                    "Streamlines outgoing AmneziaWG packets and reduces CPU usage. Enabled by default.",
                 ),
             ),
             (
@@ -188,8 +188,8 @@ impl Ui {
                 Change::Fair,
                 self.t("Балансировка трафика", "Traffic balancing"),
                 self.t(
-                    "Чередует уже принятые пакеты разных потоков AmneziaWG.",
-                    "Schedules already queued AmneziaWG packets across flows.",
+                    "Чередует принятые пакеты разных потоков AmneziaWG для стабильной задержки. Включено по умолчанию.",
+                    "Schedules queued AmneziaWG packets across flows for steadier latency. Enabled by default.",
                 ),
             ),
         ] {
@@ -284,7 +284,7 @@ impl Ui {
                 card = card.child(row().pt_2().child(button(
                     cx,
                     "awg-defaults",
-                    self.t("Вернуть стандартные настройки", "Restore defaults"),
+                    self.t("Сбросить по умолчанию", "Reset to defaults"),
                     false,
                     move |ui, _| ui.save_experiment(session, s.desired, Change::Defaults),
                 )));
@@ -292,9 +292,10 @@ impl Ui {
         }
         col()
             .gap_3()
-            .child(section_title(
-                self.t("Экспериментальные функции", "Experimental features"),
-            ))
+            .child(section_title(self.t(
+                "Оптимизация AWG (по умолчанию включено)",
+                "AWG optimization (enabled by default)",
+            )))
             .child(card)
     }
 }
@@ -304,7 +305,15 @@ mod tests {
     use super::{Change, changed, confirmed};
     use vpn_ipc::{AwgExperimentStatus, AwgExperiments};
     #[test]
-    fn four_choices_are_independent_and_reset_does_not_connect() {
+    fn four_choices_are_independent_and_reset_restores_default_on_optimizations() {
+        let defaults = AwgExperiments::default();
+        assert_eq!(
+            defaults,
+            AwgExperiments {
+                tx: true,
+                fair: true
+            }
+        );
         for tx in [false, true] {
             for fair in [false, true] {
                 let flags = AwgExperiments { tx, fair };
@@ -316,35 +325,45 @@ mod tests {
                     changed(flags, Change::Fair),
                     AwgExperiments { tx, fair: !fair }
                 );
-                assert_eq!(
-                    changed(flags, Change::Defaults),
-                    AwgExperiments {
-                        tx: false,
-                        fair: false
-                    }
-                );
+                assert_eq!(changed(flags, Change::Defaults), defaults);
             }
         }
+        // Toggling both options off and resetting restores `{ tx: true, fair: true }`.
+        let tx_off = changed(defaults, Change::Udp);
+        assert_eq!(
+            tx_off,
+            AwgExperiments {
+                tx: false,
+                fair: true
+            }
+        );
+        let both_off = changed(tx_off, Change::Fair);
+        assert_eq!(
+            both_off,
+            AwgExperiments {
+                tx: false,
+                fair: false
+            }
+        );
+        assert_eq!(changed(both_off, Change::Defaults), defaults);
     }
     #[test]
     fn preference_never_counts_as_applied() {
-        let flags = AwgExperiments {
-            tx: true,
-            fair: true,
+        let desired = AwgExperiments::default();
+        let applied_off = AwgExperiments {
+            tx: false,
+            fair: false,
         };
         let mut sample = AwgExperimentStatus {
-            desired: flags,
+            desired,
             applied: None,
             applicable: true,
             pending_reconnect: true,
         };
         assert_eq!(confirmed(None, true), None);
         assert_eq!(confirmed(Some(sample), true), None);
-        sample.applied = Some(AwgExperiments::default());
-        assert_eq!(
-            confirmed(Some(sample), true),
-            Some(AwgExperiments::default())
-        );
+        sample.applied = Some(applied_off);
+        assert_eq!(confirmed(Some(sample), true), Some(applied_off));
         assert_eq!(confirmed(Some(sample), false), None);
         sample.applicable = false;
         assert_eq!(confirmed(Some(sample), true), None);

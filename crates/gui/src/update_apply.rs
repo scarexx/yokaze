@@ -1446,6 +1446,59 @@ fn extract_portable_test_hook(
     })
 }
 
+/// Removes stale `*.old.*` files left behind after in-place binary replacement.
+/// Scans `dir` non-recursively and strictly touches regular files only (never
+/// directories or symlinks/reparse points). Removal errors (e.g. locked files)
+/// are ignored silently.
+pub fn cleanup_stale_old_binaries(dir: &Path) -> usize {
+    if is_reparse_point(dir).unwrap_or(true) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains(".old.") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Spawns the current executable path detached so an updated binary launches
+/// cleanly before the old GUI process exits.
+pub fn relaunch_current_exe() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Command::new(&exe)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Scans `<updates_root>\tx-*` on updater startup for any transaction interrupted
 /// during `ReplacementStarted` or `AwaitingHealth` and restores verified backups.
 pub(crate) fn reconcile_incomplete_transactions() {
@@ -1770,6 +1823,43 @@ mod tests {
             test_fail_health: false,
         };
         assert_eq!(applier_vpn.link_state(), LinkState::Active);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_stale_old_binaries_removes_only_regular_old_files() {
+        let root =
+            std::env::temp_dir().join(format!("yokaze-old-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let old_gui = root.join("yokaze.exe.old.1234");
+        let old_svc = root.join("yokaze-service.exe.old.99");
+        let keep_exe = root.join("yokaze.exe");
+        let keep_cfg = root.join("settings.json");
+        let nested_dir = root.join("nested.old.dir");
+        let nested_file = nested_dir.join("inner.exe.old.1");
+
+        fs::write(&old_gui, b"old-gui").unwrap();
+        fs::write(&old_svc, b"old-svc").unwrap();
+        fs::write(&keep_exe, b"new-gui").unwrap();
+        fs::write(&keep_cfg, b"{}").unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(&nested_file, b"nested").unwrap();
+
+        let removed = cleanup_stale_old_binaries(&root);
+        assert_eq!(removed, 2);
+        assert!(!old_gui.exists());
+        assert!(!old_svc.exists());
+        assert!(keep_exe.is_file());
+        assert!(keep_cfg.is_file());
+        assert!(nested_dir.is_dir());
+        assert!(nested_file.is_file());
+
+        // Second pass is a clean no-op, and missing dirs safely return 0.
+        assert_eq!(cleanup_stale_old_binaries(&root), 0);
+        assert_eq!(cleanup_stale_old_binaries(&root.join("missing")), 0);
 
         let _ = fs::remove_dir_all(&root);
     }
