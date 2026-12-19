@@ -541,7 +541,8 @@ impl H2Keepalive {
     async fn run(self) {
         let mut previous_read = self.last_read.at();
         loop {
-            tokio::time::sleep_until(previous_read + self.read_idle).await;
+            let deadline = previous_read + self.read_idle;
+            tokio::time::sleep_until(deadline).await;
 
             let last_read = self.last_read.at();
             if last_read > previous_read {
@@ -555,7 +556,7 @@ impl H2Keepalive {
             if !matches!(pong.await, Ok(Ok(_))) {
                 return;
             }
-            previous_read = self.last_read.at();
+            previous_read = self.last_read.at().max(deadline);
         }
     }
 }
@@ -1212,5 +1213,205 @@ mod tests {
                 H2ReceiveWindow::Fixed(8 << 20)
             );
         }
+    }
+
+    struct DuplexTransport(tokio::io::DuplexStream);
+
+    impl AsyncRead for DuplexTransport {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for DuplexTransport {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::TransportStream for DuplexTransport {
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            AsyncRead::poll_read(self, cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            AsyncWrite::poll_write(self, cx, input)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_h2_stream_stays_alive_across_keepalive_pings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+
+            // Keep driving the server connection so it flushes response frames
+            // and answers client keepalive PINGs while the stream stays idle.
+            let drive = tokio::spawn(async move {
+                while let Some(next) = conn.accept().await {
+                    let _ = next;
+                }
+            });
+
+            let chunk = body.data().await.unwrap().unwrap();
+            assert_eq!(&chunk[..], b"after-idle");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            send.send_data(Bytes::from_static(b"still-alive"), true)
+                .unwrap();
+            let _ = done_rx.await;
+            drive.abort();
+        });
+
+        let client = connect_h2_with_keepalive(
+            Box::new(DuplexTransport(client_io)),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/stream")
+            .body(())
+            .unwrap();
+        let (mut upload, pending) = client.start_streaming(request).await.unwrap();
+        let mut response = pending.open().await.unwrap();
+
+        // Advance well past multiple 30-second keepalive periods with zero DATA.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(31)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                client.is_live(),
+                "H2 connection must remain live while peer answers keepalive PINGs"
+            );
+        }
+
+        upload.write_all(b"after-idle").await.unwrap();
+        upload.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        response.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"still-alive");
+        assert!(client.is_live());
+
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_keepalive_ping_retires_h2_connection_cleanly() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (freeze_tx, mut freeze_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Complete the H2 handshake and deliver response HEADERS, then stop
+        // polling `conn` while keeping the duplex open so PINGs go unanswered.
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let _send = respond.send_response(response, false).unwrap();
+
+            tokio::select! {
+                _ = async {
+                    while let Some(next) = conn.accept().await {
+                        let _ = next;
+                    }
+                } => {}
+                _ = &mut freeze_rx => {}
+            }
+            // Freeze here with `conn` and `_send` still alive so no FIN/RST is sent.
+            let _ = hold_rx.await;
+            drop(conn);
+        });
+
+        let client = connect_h2_with_keepalive(
+            Box::new(DuplexTransport(client_io)),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/stream")
+            .body(())
+            .unwrap();
+        let (_upload, pending) = client.start_streaming(request).await.unwrap();
+        let mut response = pending.open().await.unwrap();
+        let _ = freeze_tx.send(());
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(client.is_live());
+
+        // Advance past read_idle (30s): PING is sent and awaits PING_TIMEOUT (15s).
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            client.is_live(),
+            "connection should still wait for PING_TIMEOUT"
+        );
+
+        tokio::time::advance(PING_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !client.is_live(),
+            "unanswered PING must retire the H2 connection driver"
+        );
+
+        let mut buf = [0u8; 16];
+        let read_res = response.read(&mut buf).await;
+        assert!(
+            read_res.is_err() || matches!(read_res, Ok(0)),
+            "stream on retired connection must fail or terminate cleanly"
+        );
+
+        server_task.abort();
     }
 }

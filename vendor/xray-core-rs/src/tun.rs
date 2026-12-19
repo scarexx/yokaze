@@ -73,11 +73,15 @@ const DNS_RCODE_SERVFAIL: u16 = 2;
 pub(crate) const TUN_DNS_ANCHOR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub(crate) const TUN_CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TCP_BUFFER_SIZE: usize = 32 * 1024;
-const DESKTOP_TCP_BUFFER_SIZE: usize = 256 * 1024;
-/// Receive buffer a TUN TCP socket starts with, until its bridge takes the
-/// client's data: room for a TLS ClientHello or an HTTP request. The send
-/// buffer starts empty, until the remote's first data.
+const DESKTOP_TCP_BUFFER_SIZE: usize = 512 * 1024;
+/// Receive buffer a TUN TCP socket starts with on compact profiles, until its
+/// bridge takes the client's data: room for a TLS ClientHello or an HTTP
+/// request. The send buffer starts empty, until the remote's first data.
 const TCP_INITIAL_RX_BUFFER_SIZE: usize = 8 * 1024;
+/// Pre-open receive window advertised in SYN-ACK on Desktop/Throughput
+/// profiles so large ClientHello or initial HTTP/2 frames do not stall behind
+/// an 8 KiB window while the outbound is opening.
+const DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE: usize = 32 * 1024;
 /// IPv4 and TCP headers without options: the largest MSS a link MTU admits.
 const TCP_IPV4_HEADERS_LEN: usize = 40;
 const STACK_EVENT_CHANNEL_DEPTH: usize = 64;
@@ -105,6 +109,7 @@ const DESKTOP_BRIDGE_READ_BUFFER_SIZE: usize = 64 * 1024;
 // unread application to fill a multi-megabyte queue for every TCP flow.
 const TCP_DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const TCP_REMOTE_PREFETCH_LIMIT: usize = 4 * TCP_DOWNLOAD_CHUNK_SIZE;
+const DESKTOP_TCP_REMOTE_PREFETCH_LIMIT: usize = 8 * TCP_DOWNLOAD_CHUNK_SIZE;
 const TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES: usize = TCP_BRIDGE_CHANNEL_DEPTH + 1;
 const MOBILE_TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES: usize = MOBILE_TCP_BRIDGE_CHANNEL_DEPTH + 1;
 const LOW_MEMORY_TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES: usize =
@@ -245,6 +250,8 @@ struct FlowBudgetPolicy {
     tcp: TcpFlowBudgetPolicy,
     udp: UdpFlowBudgetPolicy,
     tcp_buffer_size: usize,
+    tcp_initial_rx_buffer_size: usize,
+    tcp_remote_prefetch_limit: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +287,8 @@ const MOBILE_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_total: 4 * 1024 * 1024,
     },
     tcp_buffer_size: TCP_BUFFER_SIZE,
+    tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
+    tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
 };
 
 const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -294,6 +303,8 @@ const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_total: 8 * 1024 * 1024,
     },
     tcp_buffer_size: TCP_BUFFER_SIZE,
+    tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
+    tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
 };
 
 const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -308,6 +319,8 @@ const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_total: 64 * 1024 * 1024,
     },
     tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
+    tcp_initial_rx_buffer_size: DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+    tcp_remote_prefetch_limit: DESKTOP_TCP_REMOTE_PREFETCH_LIMIT,
 };
 
 const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -328,6 +341,8 @@ const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_total: 2 * 1024 * 1024,
     },
     tcp_buffer_size: TCP_BUFFER_SIZE,
+    tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
+    tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
 };
 
 const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -342,6 +357,8 @@ const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
         max_queued_bytes_total: 128 * 1024 * 1024,
     },
     tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
+    tcp_initial_rx_buffer_size: DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+    tcp_remote_prefetch_limit: DESKTOP_TCP_REMOTE_PREFETCH_LIMIT,
 };
 
 const DEFAULT_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
@@ -970,6 +987,10 @@ impl FlowBudgetState {
 
     fn tcp_buffer_size(&self) -> usize {
         self.policy.tcp_buffer_size
+    }
+
+    fn tcp_remote_prefetch_limit(&self) -> usize {
+        self.policy.tcp_remote_prefetch_limit
     }
 
     fn pending_upload_max_bytes(&self) -> usize {
@@ -2912,7 +2933,7 @@ fn try_apply_stack_event(
             flow.pending_remote.push_back(data);
             debug_assert!(flow.pending_remote_delivery.is_none());
             flow.pending_remote_delivery = Some(delivery);
-            acknowledge_remote_data(flow);
+            acknowledge_remote_data_with_limit(flow, flow_budget_state.tcp_remote_prefetch_limit());
         }
         StackEvent::RemoteClosed { handle, generation } => {
             if let Some(flow) = tcp_flows
@@ -3051,6 +3072,7 @@ fn write_remote_data_to_sockets(
     flow_budget_state.tcp_fin_waits_for_handshake = false;
 
     let target_send_buffer = flow_budget_state.tcp_buffer_size();
+    let prefetch_limit = flow_budget_state.tcp_remote_prefetch_limit();
     for (handle, flow) in flows {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         if flow.remote_aborted {
@@ -3088,7 +3110,7 @@ fn write_remote_data_to_sockets(
                 break;
             }
         }
-        acknowledge_remote_data(flow);
+        acknowledge_remote_data_with_limit(flow, prefetch_limit);
         if flow.remote_closed && flow.pending_remote.is_empty() && !flow.has_deferred_remote_data {
             if socket.may_send() {
                 socket.close();
@@ -3102,10 +3124,15 @@ fn write_remote_data_to_sockets(
     written_bytes
 }
 
+#[cfg(test)]
 fn acknowledge_remote_data(flow: &mut TcpFlow) {
+    acknowledge_remote_data_with_limit(flow, TCP_REMOTE_PREFETCH_LIMIT);
+}
+
+fn acknowledge_remote_data_with_limit(flow: &mut TcpFlow, prefetch_limit: usize) {
     // Reserve room for the next maximum-size chunk before letting its producer
     // read again. A deferred chunk and admitted data share this per-flow bound.
-    if flow.pending_remote_bytes <= TCP_REMOTE_PREFETCH_LIMIT - TCP_DOWNLOAD_CHUNK_SIZE {
+    if flow.pending_remote_bytes <= prefetch_limit.saturating_sub(TCP_DOWNLOAD_CHUNK_SIZE) {
         if let Some(delivery) = flow.pending_remote_delivery.take() {
             delivery.complete();
         }
@@ -3870,6 +3897,7 @@ async fn bridge_tcp_flow_inner(
     let dns_deadline = is_dns_proxy.then(|| TokioInstant::now() + dns_operation_timeout);
     let mut opened = None;
     let mut last_failure = None;
+    let mut last_failure_reason: &'static str = "core_error";
 
     let dial_candidates = destination.dial_candidates();
     let dial_candidate_count = dial_candidates.len();
@@ -3990,10 +4018,16 @@ async fn bridge_tcp_flow_inner(
             }
             // A DNS handler is not a byte-stream transport for this flow.
             Ok((TcpSessionOutbound::Dns(_), _, _)) => {
+                last_failure_reason = "no_outbound";
                 last_failure = Some((crate::CoreError::NoSupportedOutbound.to_string(), None));
                 continue;
             }
             Err(error) => {
+                last_failure_reason = if is_dns_proxy {
+                    "dns_timeout"
+                } else {
+                    "route_error"
+                };
                 last_failure = Some((error, None));
                 continue;
             }
@@ -4038,6 +4072,7 @@ async fn bridge_tcp_flow_inner(
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(TokioInstant::now());
                 if remaining.is_zero() {
+                    last_failure_reason = "dns_timeout";
                     last_failure = Some((
                         "DNS TCP proxy candidate deadline elapsed".to_owned(),
                         outbound_tag,
@@ -4090,6 +4125,7 @@ async fn bridge_tcp_flow_inner(
                 if let Some(node) = outbound_node {
                     context.outbound_router.report_open_error(node, &error);
                 }
+                last_failure_reason = crate::connection::classify_core_error(&error);
                 last_failure = Some((error.to_string(), outbound_tag));
             }
             Err(_) => {
@@ -4098,6 +4134,11 @@ async fn bridge_tcp_flow_inner(
                 if let (Some(node), None) = (outbound_node, candidate_deadline) {
                     context.outbound_router.report_open_timeout(node);
                 }
+                last_failure_reason = if is_dns_proxy {
+                    "dns_timeout"
+                } else {
+                    "timeout"
+                };
                 last_failure = Some((
                     format!(
                         "outbound open timed out after {} ms",
@@ -4147,6 +4188,13 @@ async fn bridge_tcp_flow_inner(
             &client_target,
             outbound_tag.as_deref(),
             &error,
+        );
+        context.connection_registry.record_failure(
+            true,
+            if is_dns_proxy { "dns" } else { "dial" },
+            last_failure_reason,
+            outbound_tag.clone(),
+            Some(client_target.port),
         );
         if is_dns_proxy {
             let _ =
@@ -4438,8 +4486,26 @@ where
                 .await
                 {
                     Some(Ok(())) => Ok(false),
-                    _ => {
+                    Some(Err(err)) => {
                         context.tun.record_tcp_remote_write_error();
+                        context.connection_registry.record_failure(
+                            true,
+                            "relay",
+                            crate::connection::classify_io_error(&err),
+                            outbound_tag.map(str::to_owned),
+                            Some(target.port),
+                        );
+                        Err(())
+                    }
+                    None => {
+                        context.tun.record_tcp_remote_write_error();
+                        context.connection_registry.record_failure(
+                            true,
+                            "relay",
+                            "timeout",
+                            outbound_tag.map(str::to_owned),
+                            Some(target.port),
+                        );
                         Err(())
                     }
                 };
@@ -4463,9 +4529,30 @@ where
                 ),
             )
             .await;
-            if !matches!(write, Some(Ok(()))) {
-                context.tun.record_tcp_remote_write_error();
-                return Err(());
+            match write {
+                Some(Ok(())) => {}
+                Some(Err(err)) => {
+                    context.tun.record_tcp_remote_write_error();
+                    context.connection_registry.record_failure(
+                        true,
+                        "relay",
+                        crate::connection::classify_io_error(&err),
+                        outbound_tag.map(str::to_owned),
+                        Some(target.port),
+                    );
+                    return Err(());
+                }
+                None => {
+                    context.tun.record_tcp_remote_write_error();
+                    context.connection_registry.record_failure(
+                        true,
+                        "relay",
+                        "timeout",
+                        outbound_tag.map(str::to_owned),
+                        Some(target.port),
+                    );
+                    return Err(());
+                }
             }
             Ok(true)
         };
@@ -4475,7 +4562,16 @@ where
                 if let Some(end) = remote_read_end.take() {
                     match end {
                         RemoteReadEnd::Closed => context.tun.record_tcp_remote_closed(),
-                        RemoteReadEnd::Failed => context.tun.record_tcp_remote_read_error(),
+                        RemoteReadEnd::Failed(reason) => {
+                            context.tun.record_tcp_remote_read_error();
+                            context.connection_registry.record_failure(
+                                true,
+                                "relay",
+                                reason,
+                                outbound_tag.map(str::to_owned),
+                                Some(target.port),
+                            );
+                        }
                     }
                     break 'bridge TcpBridgeTermination::Graceful;
                 }
@@ -6064,6 +6160,13 @@ async fn bridge_udp_vless_flow(
                 });
             }
             context.tun.record_udp_open_error();
+            context.connection_registry.record_failure(
+                false,
+                "dial",
+                crate::connection::classify_core_error(&error),
+                None,
+                Some(target.port),
+            );
             if matches!(error, crate::CoreError::VisionUdp443Rejected) {
                 context.tun.record_udp_vision_udp443_rejection();
             }
@@ -6424,6 +6527,7 @@ fn admit_tcp_listener(
         endpoint,
         context.tun.mtu(),
         context.runtime_policy.flows.tcp_buffer_size,
+        context.runtime_policy.flows.tcp_initial_rx_buffer_size,
     );
 }
 
@@ -6485,15 +6589,19 @@ fn tcp_rx_buffer_size_for_target(mtu: usize, target_buffer_size: usize) -> usize
 /// buffer needs a scale starts with all of it.
 #[cfg(test)]
 fn tcp_initial_rx_buffer_size(mtu: usize) -> usize {
-    tcp_initial_rx_buffer_size_for_target(mtu, TCP_BUFFER_SIZE)
+    tcp_initial_rx_buffer_size_for_target(mtu, TCP_BUFFER_SIZE, TCP_INITIAL_RX_BUFFER_SIZE)
 }
 
-fn tcp_initial_rx_buffer_size_for_target(mtu: usize, target_buffer_size: usize) -> usize {
+fn tcp_initial_rx_buffer_size_for_target(
+    mtu: usize,
+    target_buffer_size: usize,
+    initial_rx_window: usize,
+) -> usize {
     let full = tcp_rx_buffer_size_for_target(mtu, target_buffer_size);
     if full > usize::from(u16::MAX) {
         return full;
     }
-    TCP_INITIAL_RX_BUFFER_SIZE
+    initial_rx_window
         .max(2 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
         .min(full)
 }
@@ -6574,7 +6682,14 @@ fn add_tcp_listener(
     endpoint: IpEndpoint,
     mtu: usize,
 ) {
-    add_tcp_listener_with_target(sockets, listeners, endpoint, mtu, TCP_BUFFER_SIZE);
+    add_tcp_listener_with_target(
+        sockets,
+        listeners,
+        endpoint,
+        mtu,
+        TCP_BUFFER_SIZE,
+        TCP_INITIAL_RX_BUFFER_SIZE,
+    );
 }
 
 fn add_tcp_listener_with_target(
@@ -6583,20 +6698,22 @@ fn add_tcp_listener_with_target(
     endpoint: IpEndpoint,
     mtu: usize,
     target_buffer_size: usize,
+    initial_rx_window: usize,
 ) {
     // A socket takes its full buffers only when it carries data: a SYN that
     // is never completed, or a flow whose outbound does not connect, holds
-    // a few KiB instead of two buffers of 32 KiB. When `target_buffer_size`
-    // requires RFC 1323 window scaling (> 64 KiB, such as Desktop's 256 KiB),
+    // a few KiB instead of two full buffers. When `target_buffer_size`
+    // requires RFC 1323 window scaling (> 64 KiB, such as Desktop's 512 KiB),
     // the backing RX buffer starts at full capacity so smoltcp negotiates the
     // window scale on SYN-ACK while `set_receive_window_limit` caps pre-open
-    // advertised credit to the initial window until the flow carries data.
-    let initial_rx = tcp_initial_rx_buffer_size_for_target(mtu, target_buffer_size);
+    // advertised credit to `initial_rx_window` until the flow carries data.
+    let initial_rx =
+        tcp_initial_rx_buffer_size_for_target(mtu, target_buffer_size, initial_rx_window);
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; initial_rx]),
         tcp::SocketBuffer::new(Vec::new()),
     );
-    let pre_open_window = TCP_INITIAL_RX_BUFFER_SIZE
+    let pre_open_window = initial_rx_window
         .max(2 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
         .min(initial_rx);
     if pre_open_window < initial_rx {
@@ -11872,7 +11989,9 @@ mod tests {
         let desktop = tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(
             TunRuntimeProfile::Desktop,
         ));
-        assert_eq!(desktop.flows.tcp_buffer_size, 256 * 1024);
+        assert_eq!(desktop.flows.tcp_buffer_size, 512 * 1024);
+        assert_eq!(desktop.flows.tcp_initial_rx_buffer_size, 32 * 1024);
+        assert_eq!(desktop.flows.tcp_remote_prefetch_limit, 512 * 1024);
         assert_eq!(desktop.bridge_read_buffer_size, 64 * 1024);
         assert_eq!(desktop.tcp_upload.max_flow_bytes, 1024 * 1024);
 
@@ -11880,6 +11999,8 @@ mod tests {
             TunRuntimeProfile::Mobile,
         ));
         assert_eq!(mobile.flows.tcp_buffer_size, 32 * 1024);
+        assert_eq!(mobile.flows.tcp_initial_rx_buffer_size, 8 * 1024);
+        assert_eq!(mobile.flows.tcp_remote_prefetch_limit, 256 * 1024);
         assert_eq!(mobile.bridge_read_buffer_size, 16 * 1024);
         assert_eq!(mobile.tcp_upload.max_flow_bytes, 256 * 1024);
 
@@ -11887,10 +12008,12 @@ mod tests {
             TunRuntimeProfile::LowMemory,
         ));
         assert_eq!(low_mem.flows.tcp_buffer_size, 32 * 1024);
+        assert_eq!(low_mem.flows.tcp_initial_rx_buffer_size, 8 * 1024);
+        assert_eq!(low_mem.flows.tcp_remote_prefetch_limit, 256 * 1024);
         assert_eq!(low_mem.bridge_read_buffer_size, 16 * 1024);
         assert_eq!(low_mem.tcp_upload.max_flow_bytes, 128 * 1024);
 
-        // Verify smoltcp SYN-ACK negotiates RFC 1323 WS=3 and advertises scaled 256 KiB window once active.
+        // Verify smoltcp SYN-ACK negotiates RFC 1323 WS=4 and advertises scaled 512 KiB window once active.
         let tun = TunEndpoint::new(xray_tun::TunConfig {
             mtu: 1500,
             queue_depth: 16,
@@ -11907,7 +12030,14 @@ mod tests {
         iface.set_any_ip(true);
         let mut sockets = SocketSet::new(Vec::new());
         let mut listeners = HashMap::new();
-        add_tcp_listener_with_target(&mut sockets, &mut listeners, endpoint, 1500, 256 * 1024);
+        add_tcp_listener_with_target(
+            &mut sockets,
+            &mut listeners,
+            endpoint,
+            1500,
+            DESKTOP_TCP_BUFFER_SIZE,
+            DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+        );
         let handle = listeners[&endpoint].handle;
 
         // Build a SYN with RFC 1323 Window Scale option (kind=3, len=3, shift=8, nop).
@@ -11929,7 +12059,7 @@ mod tests {
         let server_seq = ipv4_tcp_sequence(&syn_ack).unwrap();
         let syn_ack_hdr_len = usize::from((syn_ack[32] >> 4) * 4);
         let options = &syn_ack[40..20 + syn_ack_hdr_len];
-        // Parse TCP options in SYN-ACK to verify Window Scale option = 3.
+        // Parse TCP options in SYN-ACK to verify Window Scale option = 4.
         let mut idx = 0;
         let mut advertised_ws = None;
         while idx < options.len() {
@@ -11947,12 +12077,12 @@ mod tests {
         }
         assert_eq!(
             advertised_ws,
-            Some(3),
-            "Desktop 256 KiB RX buffer must negotiate WS=3"
+            Some(4),
+            "Desktop 512 KiB RX buffer must negotiate WS=4"
         );
-        // Pre-open window in SYN-ACK is capped to TCP_INITIAL_RX_BUFFER_SIZE (8 KiB).
+        // Pre-open window in SYN-ACK is capped to DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE (32 KiB).
         let syn_ack_win = u16::from_be_bytes([syn_ack[34], syn_ack[35]]);
-        assert_eq!(usize::from(syn_ack_win), TCP_INITIAL_RX_BUFFER_SIZE);
+        assert_eq!(usize::from(syn_ack_win), DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE);
 
         device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
             client_ip,
@@ -12008,8 +12138,8 @@ mod tests {
             .last()
             .expect("ACK after opening full desktop window");
         let raw_window = usize::from(u16::from_be_bytes([ack_pkt[34], ack_pkt[35]]));
-        let scaled_window = raw_window << 3;
-        assert_eq!(scaled_window, 256 * 1024);
+        let scaled_window = raw_window << 4;
+        assert_eq!(scaled_window, 512 * 1024);
 
         let flow = flows.get_mut(&handle).unwrap();
         flow.pending_remote
@@ -12019,8 +12149,146 @@ mod tests {
         write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
         assert_eq!(
             sockets.get::<tcp::Socket>(handle).send_capacity(),
-            256 * 1024
+            512 * 1024
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_tcp_prefetch_and_idle_release_stay_distinct_and_bounded() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for profile in [
+            TunRuntimeProfile::LowMemory,
+            TunRuntimeProfile::Mobile,
+            TunRuntimeProfile::MobilePlus,
+            TunRuntimeProfile::Desktop,
+            TunRuntimeProfile::Throughput,
+        ] {
+            let flows =
+                tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(profile)).flows;
+            assert!(flows.tcp_remote_prefetch_limit >= TCP_DOWNLOAD_CHUNK_SIZE);
+            assert!(flows.tcp_remote_prefetch_limit <= flows.tcp_remote.normal_per_flow_bytes);
+            assert!(flows.tcp_initial_rx_buffer_size <= flows.tcp_buffer_size);
+            if matches!(
+                profile,
+                TunRuntimeProfile::Desktop | TunRuntimeProfile::Throughput
+            ) {
+                assert_eq!(flows.tcp_buffer_size, DESKTOP_TCP_BUFFER_SIZE);
+                assert_eq!(
+                    flows.tcp_initial_rx_buffer_size,
+                    DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE
+                );
+                assert_eq!(
+                    flows.tcp_remote_prefetch_limit,
+                    DESKTOP_TCP_REMOTE_PREFETCH_LIMIT
+                );
+            } else {
+                assert_eq!(flows.tcp_buffer_size, TCP_BUFFER_SIZE);
+                assert_eq!(flows.tcp_initial_rx_buffer_size, TCP_INITIAL_RX_BUFFER_SIZE);
+                assert_eq!(flows.tcp_remote_prefetch_limit, TCP_REMOTE_PREFETCH_LIMIT);
+            }
+        }
+
+        // Verify Desktop remote prefetch stops at 512 KiB (8 chunks) and resumes on progress.
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; DESKTOP_TCP_BUFFER_SIZE]),
+            tcp::SocketBuffer::new(vec![0; DESKTOP_TCP_BUFFER_SIZE]),
+        ));
+        let mut flows = HashMap::from([(
+            handle,
+            TcpFlow {
+                generation: 1,
+                to_remote: None,
+                task: None,
+                remote_open: true,
+                upload_queue_packets: None,
+                upload_pending: Arc::default(),
+                upload_max_bytes: TCP_BRIDGE_FLOW_MAX_BYTES,
+                pending_remote: VecDeque::new(),
+                pending_remote_bytes: 0,
+                has_deferred_remote_data: false,
+                pending_remote_delivery: None,
+                remote_closed: false,
+                remote_aborted: false,
+                send_buffer_idle_since: None,
+            },
+        )]);
+        let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
+        let serial = Arc::new(tokio::sync::Mutex::new(()));
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut delayed = VecDeque::new();
+        let mut udp = HashMap::new();
+        let mut device = PacketDevice::new(1500);
+        let mut sender = Box::pin(send_remote_data(
+            &tx,
+            &serial,
+            handle,
+            1,
+            Bytes::from(vec![0x5a; 9 * TCP_DOWNLOAD_CHUNK_SIZE]),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..8 {
+            assert!(sender.as_mut().poll(&mut cx).is_pending());
+            drain_stack_events(
+                &mut rx,
+                &mut delayed,
+                &mut flows,
+                &mut budget,
+                &mut udp,
+                &mut device,
+                None,
+            );
+        }
+        assert_eq!(
+            flows[&handle].pending_remote_bytes,
+            DESKTOP_TCP_REMOTE_PREFETCH_LIMIT
+        );
+        assert!(sender.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            rx.try_recv().is_err(),
+            "a ninth chunk must stay at the producer under desktop 512 KiB prefetch limit"
+        );
+
+        let flow = flows.get_mut(&handle).unwrap();
+        let consumed = flow.pending_remote.pop_front().unwrap();
+        budget.record_pending_remote_dequeue(flow.pending_remote_bytes, consumed.len());
+        flow.pending_remote_bytes -= consumed.len();
+        acknowledge_remote_data_with_limit(flow, budget.tcp_remote_prefetch_limit());
+        assert!(sender.as_mut().poll(&mut cx).is_pending());
+        drain_stack_events(
+            &mut rx,
+            &mut delayed,
+            &mut flows,
+            &mut budget,
+            &mut udp,
+            &mut device,
+            None,
+        );
+        assert_eq!(
+            flows[&handle].pending_remote_bytes,
+            DESKTOP_TCP_REMOTE_PREFETCH_LIMIT
+        );
+
+        // Drain pending data and verify idle send buffer release still shrinks the 512 KiB buffer.
+        let flow = flows.get_mut(&handle).unwrap();
+        flow.pending_remote.clear();
+        flow.pending_remote_bytes = 0;
+        let t0 = TokioInstant::now();
+        assert_eq!(
+            release_idle_tcp_send_buffers(&mut sockets, &mut flows, t0),
+            Some(t0 + TCP_SEND_BUFFER_IDLE)
+        );
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).send_capacity(),
+            DESKTOP_TCP_BUFFER_SIZE
+        );
+        assert_eq!(
+            release_idle_tcp_send_buffers(&mut sockets, &mut flows, t0 + TCP_SEND_BUFFER_IDLE),
+            None
+        );
+        assert_eq!(sockets.get::<tcp::Socket>(handle).send_capacity(), 0);
     }
 
     #[test]

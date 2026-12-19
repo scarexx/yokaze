@@ -23,7 +23,7 @@ impl AsyncRead for FramedReader {
         {
             ReadStep::Pending => Poll::Pending,
             ReadStep::End(RemoteReadEnd::Closed) => Poll::Ready(Ok(())),
-            ReadStep::End(RemoteReadEnd::Failed) => {
+            ReadStep::End(RemoteReadEnd::Failed(_)) => {
                 Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
             }
             ReadStep::Data(data) => {
@@ -64,7 +64,7 @@ async fn ready_frames_are_batched_without_waiting_for_more_data() {
 
 #[tokio::test]
 async fn batching_keeps_tail_bytes_before_eof_or_error_and_respects_capacity() {
-    for end in [RemoteReadEnd::Closed, RemoteReadEnd::Failed] {
+    for end in [RemoteReadEnd::Closed, RemoteReadEnd::Failed("conn_reset")] {
         let mut reader = FramedReader(VecDeque::from([
             ReadStep::Data(Bytes::from_static(b"12345")),
             ReadStep::Data(Bytes::from_static(b"67890")),

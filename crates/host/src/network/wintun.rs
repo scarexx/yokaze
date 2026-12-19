@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, task::JoinHandle};
 use windows_sys::Win32::{
@@ -36,9 +36,92 @@ const DLL_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cac
 const RING_CAPACITIES: [u32; 3] = [8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024];
 const PACKET_QUEUE: usize = 1024;
 const INBOUND_BATCH_LIMIT: usize = 128;
+/// Bounds buffered inbound batches between the Wintun reader thread and ingest
+/// task so worst-case queued packets (`16 * 128 = 2048`) stay comparable to
+/// `PACKET_QUEUE` while absorbing single-packet wakeups.
+const INBOUND_BATCH_QUEUE: usize = 16;
+const INBOUND_SLAB_CAPACITY: usize = 256 * 1024;
 const INBOUND_DROP_BURST_LIMIT: usize = 1024;
 const OUTBOUND_BATCH_LIMIT: usize = 128;
 const IPPROTO_IGMP: u8 = 2;
+
+struct PacketSlab {
+    buf: BytesMut,
+    slab_capacity: usize,
+}
+
+impl PacketSlab {
+    fn new(slab_capacity: usize) -> Self {
+        Self {
+            buf: BytesMut::with_capacity(slab_capacity),
+            slab_capacity,
+        }
+    }
+
+    fn copy_from_slice(&mut self, bytes: &[u8]) -> Bytes {
+        if bytes.is_empty() {
+            return Bytes::new();
+        }
+        debug_assert!(self.buf.is_empty());
+        if self.buf.capacity() < bytes.len() {
+            self.buf = BytesMut::with_capacity(bytes.len().max(self.slab_capacity));
+        }
+        self.buf.extend_from_slice(bytes);
+        self.buf.split().freeze()
+    }
+
+    #[cfg(test)]
+    fn remaining_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+}
+
+fn collect_inbound_batch<P, E, F, B>(
+    first: P,
+    mut try_next: F,
+    as_bytes: B,
+    subnet_broadcasts: &[Ipv4Addr],
+    slab: &mut PacketSlab,
+    batch_limit: usize,
+    drop_burst_limit: usize,
+) -> Result<(Vec<Bytes>, usize), E>
+where
+    F: FnMut() -> Result<Option<P>, E>,
+    B: Fn(&P) -> &[u8],
+{
+    let mut batch = Vec::new();
+    let mut dropped = 0usize;
+    {
+        let bytes = as_bytes(&first);
+        if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
+            batch.reserve(16);
+            batch.push(slab.copy_from_slice(bytes));
+        } else {
+            dropped += 1;
+        }
+    }
+    drop(first);
+
+    while batch.len() < batch_limit && dropped < drop_burst_limit {
+        let Some(packet) = try_next()? else {
+            break;
+        };
+        {
+            let bytes = as_bytes(&packet);
+            if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
+                if batch.is_empty() {
+                    batch.reserve(16);
+                }
+                batch.push(slab.copy_from_slice(bytes));
+            } else {
+                dropped += 1;
+            }
+        }
+        drop(packet);
+    }
+
+    Ok((batch, dropped))
+}
 
 fn is_ipv6_link_local(addr: Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xffc0) == 0xfe80
@@ -641,10 +724,11 @@ impl PacketBridge {
                 *guard = Some(msg);
             }
         };
-        let (sender, mut receiver) = mpsc::channel::<Vec<Bytes>>(PACKET_QUEUE);
+        let (sender, mut receiver) = mpsc::channel::<Vec<Bytes>>(INBOUND_BATCH_QUEUE);
         let input = session.clone();
         let read_fail = failure.clone();
         let read = tokio::task::spawn_blocking(move || {
+            let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
             loop {
                 let packet = match input.receive_blocking() {
                     Ok(packet) => packet,
@@ -654,36 +738,22 @@ impl PacketBridge {
                         return Err(error.into());
                     }
                 };
-                let mut batch = Vec::new();
-                let mut dropped = 0usize;
-                if !should_drop_inbound_ip_packet(packet.bytes(), &subnet_broadcasts) {
-                    batch.reserve(16);
-                    batch.push(Bytes::copy_from_slice(packet.bytes()));
-                } else {
-                    dropped += 1;
-                }
-                drop(packet);
-                while batch.len() < INBOUND_BATCH_LIMIT && dropped < INBOUND_DROP_BURST_LIMIT {
-                    match input.try_receive() {
-                        Ok(Some(packet)) => {
-                            if !should_drop_inbound_ip_packet(packet.bytes(), &subnet_broadcasts) {
-                                if batch.is_empty() {
-                                    batch.reserve(16);
-                                }
-                                batch.push(Bytes::copy_from_slice(packet.bytes()));
-                            } else {
-                                dropped += 1;
-                            }
-                            drop(packet);
-                        }
-                        Ok(None) => break,
-                        Err(wintun_bindings::Error::ShuttingDown) => return Ok(()),
-                        Err(error) => {
-                            record_failure(&read_fail, format!("read try_receive: {error}"));
-                            return Err(error.into());
-                        }
+                let (batch, _dropped) = match collect_inbound_batch(
+                    packet,
+                    || input.try_receive(),
+                    |packet| packet.bytes(),
+                    &subnet_broadcasts,
+                    &mut slab,
+                    INBOUND_BATCH_LIMIT,
+                    INBOUND_DROP_BURST_LIMIT,
+                ) {
+                    Ok(result) => result,
+                    Err(wintun_bindings::Error::ShuttingDown) => return Ok(()),
+                    Err(error) => {
+                        record_failure(&read_fail, format!("read try_receive: {error}"));
+                        return Err(error.into());
                     }
-                }
+                };
                 if batch.is_empty() {
                     continue;
                 }
@@ -980,5 +1050,120 @@ mod tests {
         ] {
             assert!(!should_drop_inbound_ip_packet(&pkt, &broadcasts));
         }
+    }
+
+    #[test]
+    fn packet_slab_shares_backing_rolls_over_and_handles_oversized_and_empty_packets() {
+        let mut slab = PacketSlab::new(256);
+
+        // Normal packets carve contiguous zero-copy slices from the same backing slab.
+        let p1 = slab.copy_from_slice(&[0x11; 100]);
+        let p2 = slab.copy_from_slice(&[0x22; 100]);
+        assert_eq!(p1.as_ref(), &[0x11; 100]);
+        assert_eq!(p2.as_ref(), &[0x22; 100]);
+        assert_eq!(
+            p2.as_ptr() as usize,
+            p1.as_ptr() as usize + p1.len(),
+            "consecutive packets that fit must share one slab allocation"
+        );
+        assert_eq!(slab.remaining_capacity(), 56);
+
+        // Empty packet returns empty Bytes without consuming or rolling the slab.
+        let empty = slab.copy_from_slice(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(slab.remaining_capacity(), 56);
+
+        // Packet exceeding remaining capacity rolls over to a fresh slab while preserving p1/p2.
+        let p3 = slab.copy_from_slice(&[0x33; 80]);
+        assert_eq!(p3.as_ref(), &[0x33; 80]);
+        assert_ne!(p3.as_ptr() as usize, p2.as_ptr() as usize + p2.len());
+        assert_eq!(slab.remaining_capacity(), 256 - 80);
+        assert_eq!(p1.as_ref(), &[0x11; 100]);
+        assert_eq!(p2.as_ref(), &[0x22; 100]);
+
+        // Oversized packet (> slab_capacity) allocates exact size without retaining a giant slab.
+        let big = vec![0x44; 400];
+        let p_big = slab.copy_from_slice(&big);
+        assert_eq!(p_big.as_ref(), big.as_slice());
+        assert_eq!(slab.remaining_capacity(), 0);
+
+        // Subsequent normal packet resumes with a standard-sized slab.
+        let p4 = slab.copy_from_slice(&[0x55; 32]);
+        assert_eq!(p4.as_ref(), &[0x55; 32]);
+        assert_eq!(slab.remaining_capacity(), 256 - 32);
+    }
+
+    #[test]
+    fn inbound_batch_collector_accounts_drops_without_consuming_slab_and_enforces_limits() {
+        let tun_src = Ipv4Addr::new(198, 19, 254, 2);
+        let broadcasts = [Ipv4Addr::new(198, 19, 254, 3)];
+        let valid = ipv4_packet(17, tun_src, Ipv4Addr::new(104, 29, 144, 34));
+        let mdns = ipv4_packet(17, tun_src, Ipv4Addr::new(224, 0, 0, 251));
+        let bcast = ipv4_packet(17, tun_src, Ipv4Addr::new(198, 19, 254, 3));
+
+        // Mixed stream: dropped packets increment drop count and consume zero slab bytes.
+        let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
+        let cap_before = slab.remaining_capacity();
+        let mut queued = std::collections::VecDeque::from([
+            mdns.clone(),
+            valid.clone(),
+            bcast.clone(),
+            valid.clone(),
+        ]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            valid.clone(),
+            || Ok(queued.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            INBOUND_BATCH_LIMIT,
+            INBOUND_DROP_BURST_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(dropped, 2);
+        assert_eq!(cap_before - slab.remaining_capacity(), 3 * valid.len());
+        assert_eq!(
+            batch[1].as_ptr() as usize,
+            batch[0].as_ptr() as usize + batch[0].len()
+        );
+        assert_eq!(
+            batch[2].as_ptr() as usize,
+            batch[1].as_ptr() as usize + batch[1].len()
+        );
+
+        // Batch limit stops draining accepted packets at batch_limit.
+        let mut more_valid = std::collections::VecDeque::from(vec![valid.clone(); 10]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            valid.clone(),
+            || Ok(more_valid.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            4,
+            10,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(dropped, 0);
+        assert_eq!(more_valid.len(), 7);
+
+        // Drop burst limit bounds continuous non-routable flood and allocates nothing from slab.
+        let cap_before_flood = slab.remaining_capacity();
+        let mut flood = std::collections::VecDeque::from(vec![mdns.clone(); 10]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            mdns,
+            || Ok(flood.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            4,
+            5,
+        )
+        .unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(dropped, 5);
+        assert_eq!(slab.remaining_capacity(), cap_before_flood);
+        assert_eq!(flood.len(), 6);
     }
 }

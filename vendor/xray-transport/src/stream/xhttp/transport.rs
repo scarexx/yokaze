@@ -36,7 +36,10 @@ use xray_routing::Target;
 use super::super::http_headers::HeaderMap as XhttpHeaderMap;
 use super::config::{XhttpConfig, XhttpEndpoint, XhttpMode, XhttpRange};
 use super::h1::{start_chunked_request, start_fixed_request, H1Error, H1Request, H1ResponseBody};
-use super::h2::{connect_h2_with_window, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
+use super::h2::{
+    connect_h2_with_window, H2Client, H2Error, H2PendingResponse, H2ReceiveWindow, H2ResponseBody,
+    H2Upload,
+};
 use super::h3::{
     connect_h3_candidates, H3Client, H3ConnectConfig, H3Error, H3QuicConfig, H3ResponseBody,
 };
@@ -58,6 +61,11 @@ const PACKET_RESPONSE_CAP_FALLBACK: usize = 1;
 const H1_PACKET_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_PACKET_RESPONSE_TASKS: usize = 256;
 const MAX_H1_IDLE_UPLOAD_STREAMS: usize = 256;
+/// Default HTTP/2 read-idle PING cadence when `xmux.hKeepAlivePeriod` is zero.
+/// Many NAT gateways, CDNs, and reverse proxies cut idle HTTP/2 streams after
+/// 30-45 seconds; probing at 30 seconds keeps long-lived SSE/gRPC flows alive
+/// while still retiring dead peers after `PING_TIMEOUT` (15s).
+const DEFAULT_H2_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(30);
 const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // Quinn 0.11 exposes a blocking `open_bi` future but no public getter or
 // non-consuming probe for the peer's remaining outbound stream budget. Until
@@ -505,7 +513,7 @@ impl XhttpTransport {
 
     /// Effective HTTP/2 read-idle/PING cadence retained for the H2 lifecycle
     /// layer. `None` is the explicit negative-value disable sentinel; zero in
-    /// config becomes Xray's Chrome-like 45-second default.
+    /// config becomes the 30-second default.
     #[doc(hidden)]
     pub fn h2_keep_alive_period(&self) -> Option<Duration> {
         self.xmux.h2_keep_alive_period
@@ -777,9 +785,9 @@ impl XhttpTransport {
                 (Box::new(upload) as BoxedWrite, opening, Vec::new())
             }
             XhttpHttpVersion::Http2 => {
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let (upload, pending) = checkout.client.start_streaming(request).await?;
+                let (checkout, upload, pending) = self
+                    .start_h2_streaming_with_retry(&client, dial.stream()?, &prepared)
+                    .await?;
                 let opening: OpenReadFuture = Box::pin(async move {
                     let response = pending.open().await?;
                     Ok(h2_response_reader(response, auto_gzip))
@@ -865,9 +873,9 @@ impl XhttpTransport {
             }
             XhttpHttpVersion::Http2 => {
                 let monitor_client = Arc::clone(&client);
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let (upload, pending) = checkout.client.start_streaming(request).await?;
+                let (checkout, upload, pending) = self
+                    .start_h2_streaming_with_retry(&client, dial.stream()?, &prepared)
+                    .await?;
                 let monitor_failure = Arc::clone(&failure);
                 let monitor = tokio::spawn(async move {
                     let _activity = checkout.activity;
@@ -1013,9 +1021,9 @@ impl XhttpTransport {
                 (opening, Vec::new())
             }
             XhttpHttpVersion::Http2 => {
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
+                let (checkout, pending) = self
+                    .start_h2_download_with_retry(client, dial.stream()?, &prepared)
+                    .await?;
                 let opening: OpenReadFuture = Box::pin(async move {
                     let response = pending.open().await?;
                     Ok(h2_response_reader(response, auto_gzip))
@@ -1523,6 +1531,64 @@ impl XhttpTransport {
             None => response_future.await?,
         };
         drain_h3_response(response, auto_gzip).await
+    }
+
+    async fn start_h2_streaming_with_retry(
+        &self,
+        client: &XmuxClient,
+        dial: XhttpDial,
+        prepared: &PreparedRequest,
+    ) -> Result<(H2Checkout, H2Upload, H2PendingResponse), XhttpTransportError> {
+        let mut force_fresh = false;
+        loop {
+            let checkout = if force_fresh {
+                client.fresh_h2_client(Arc::clone(&dial)).await?
+            } else {
+                client.h2_client(Arc::clone(&dial)).await?
+            };
+            let request = h2_request(&prepared.request, &self.endpoint, None)?;
+            match checkout.client.start_streaming(request).await {
+                Ok((upload, pending)) => return Ok((checkout, upload, pending)),
+                Err(error)
+                    if !force_fresh
+                        && checkout.was_pooled
+                        && error.is_remote_goaway_before_request_commit() =>
+                {
+                    checkout.retire();
+                    force_fresh = true;
+                }
+                Err(error) => return Err(XhttpTransportError::Http2(error)),
+            }
+        }
+    }
+
+    async fn start_h2_download_with_retry(
+        &self,
+        client: &XmuxClient,
+        dial: XhttpDial,
+        prepared: &PreparedRequest,
+    ) -> Result<(H2Checkout, H2PendingResponse), XhttpTransportError> {
+        let mut force_fresh = false;
+        loop {
+            let checkout = if force_fresh {
+                client.fresh_h2_client(Arc::clone(&dial)).await?
+            } else {
+                client.h2_client(Arc::clone(&dial)).await?
+            };
+            let request = h2_request(&prepared.request, &self.endpoint, None)?;
+            match checkout.client.start_fixed(request, Bytes::new()).await {
+                Ok(pending) => return Ok((checkout, pending)),
+                Err(error)
+                    if !force_fresh
+                        && checkout.was_pooled
+                        && error.is_remote_goaway_before_request_commit() =>
+                {
+                    checkout.retire();
+                    force_fresh = true;
+                }
+                Err(error) => return Err(XhttpTransportError::Http2(error)),
+            }
+        }
     }
 
     fn compose_stream(
@@ -2544,7 +2610,7 @@ impl XmuxManager {
         };
         let h2_keep_alive_period = match policy.h_keep_alive_period_secs {
             value if value < 0 => None,
-            0 => Some(Duration::from_secs(45)),
+            0 => Some(DEFAULT_H2_KEEP_ALIVE_PERIOD),
             value => Some(Duration::from_secs(value as u64)),
         };
         Ok(Self {
@@ -3789,5 +3855,52 @@ mod xmux_reservation_tests {
             second_watcher.is_finished(),
             "dropping XmuxClient/XmuxManager must abort its network watcher task"
         );
+    }
+
+    #[test]
+    fn h2_keepalive_defaults_to_30s_and_honors_explicit_overrides() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput::default())
+            .expect("default config");
+        let endpoint = XhttpEndpoint::new(super::super::config::XhttpScheme::Https, "example.test")
+            .expect("endpoint");
+
+        let default_transport = XhttpTransport::new(
+            config.clone(),
+            endpoint.clone(),
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy::default(),
+        )
+        .expect("default transport");
+        assert_eq!(
+            default_transport.h2_keep_alive_period(),
+            Some(Duration::from_secs(30))
+        );
+
+        let custom_transport = XhttpTransport::new(
+            config.clone(),
+            endpoint.clone(),
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                h_keep_alive_period_secs: 60,
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("custom transport");
+        assert_eq!(
+            custom_transport.h2_keep_alive_period(),
+            Some(Duration::from_secs(60))
+        );
+
+        let disabled_transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                h_keep_alive_period_secs: -1,
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("disabled transport");
+        assert_eq!(disabled_transport.h2_keep_alive_period(), None);
     }
 }

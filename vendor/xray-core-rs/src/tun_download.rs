@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoteReadEnd {
     Closed,
-    Failed,
+    Failed(&'static str),
 }
 
 /// Coalesce only immediately available data, up to `limit` bytes (at most
@@ -30,8 +30,10 @@ pub(super) async fn read_remote_batch<R: AsyncRead + Unpin>(
             match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut buffer) {
                 std::task::Poll::Pending if before == 0 => return std::task::Poll::Pending,
                 std::task::Poll::Pending => break,
-                std::task::Poll::Ready(Err(_)) => {
-                    end = Some(RemoteReadEnd::Failed);
+                std::task::Poll::Ready(Err(err)) => {
+                    end = Some(RemoteReadEnd::Failed(
+                        crate::connection::classify_io_error(&err),
+                    ));
                     break;
                 }
                 std::task::Poll::Ready(Ok(())) if buffer.filled().len() == before => {

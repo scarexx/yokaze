@@ -55,8 +55,9 @@ const TUN_OUTBOUND_QUEUE_DEPTH: usize = 4096;
 const GENERATED_DNS_TAG_PREFIX: &str = "xray.system.";
 
 pub use connection::{
-    ConnectionCloseError, ConnectionId, ConnectionInfo, ConnectionRegistry, ConnectionSnapshot,
-    ConnectionState, OutboundAccounting, OutboundAccountingSnapshot,
+    classify_core_error, classify_io_error, ConnectionCloseError, ConnectionId, ConnectionInfo,
+    ConnectionRegistry, ConnectionSnapshot, ConnectionState, FlowFailureRecord,
+    OutboundAccounting, OutboundAccountingSnapshot,
 };
 pub use dns_outbound::{
     build_refused_response, build_return_response, parse_dns_query, CompiledDnsOutboundPolicy,
@@ -1222,6 +1223,22 @@ impl Core {
 
     pub fn close_connection(&self, id: ConnectionId) -> Result<u64, ConnectionCloseError> {
         self.connection_registry.close(id)
+    }
+
+    pub fn recent_flow_failures(&self, limit: usize) -> Vec<FlowFailureRecord> {
+        self.connection_registry.recent_failures(limit)
+    }
+
+    pub fn record_flow_failure(
+        &self,
+        tcp: bool,
+        stage: &'static str,
+        reason: &'static str,
+        outbound_tag: Option<String>,
+        port: Option<u16>,
+    ) {
+        self.connection_registry
+            .record_failure(tcp, stage, reason, outbound_tag, port);
     }
 
     /// Queues fresh protected carrier sockets for live Hysteria connections.

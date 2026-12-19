@@ -2614,10 +2614,18 @@ mod tests {
             NetworkLifecycle::new(config).unwrap()
         };
         let mut host = open();
-        let off = AwgExperiments::default();
-        assert_eq!(host.awg_desired, Some(off));
-        let mut expected = off;
-        for (tx, fair) in [(true, false), (true, true), (false, true), (false, false)] {
+        let defaults = AwgExperiments::default();
+        assert_eq!(
+            defaults,
+            AwgExperiments {
+                tx: true,
+                fair: true
+            }
+        );
+        // Missing sidecar file defaults to both optimizations enabled.
+        assert_eq!(host.awg_desired, Some(defaults));
+        let mut expected = defaults;
+        for (tx, fair) in [(true, false), (false, false), (false, true), (true, true)] {
             let desired = AwgExperiments { tx, fair };
             let session = host.session;
             assert!(
@@ -2652,31 +2660,86 @@ mod tests {
             expected = desired;
         }
         let sidecar = dir.path().join("settings.json.awg-experiments-v1.json");
+        // Explicit opt-out sidecar overrides the enabled-by-default baseline.
+        std::fs::write(&sidecar, br#"{"tx":false,"fair":false}"#).unwrap();
+        assert_eq!(
+            open().awg_desired,
+            Some(AwgExperiments {
+                tx: false,
+                fair: false
+            })
+        );
         std::fs::write(&sidecar, b"corrupt").unwrap();
         let mut invalid = open();
         assert_eq!(invalid.awg_desired, None);
         assert!(
             invalid
-                .save_awg_settings(invalid.session, off, off)
+                .save_awg_settings(invalid.session, defaults, defaults)
                 .is_err()
         );
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"corrupt");
         let mut no_storage = open();
-        no_storage.awg_desired = Some(off);
+        no_storage.awg_desired = Some(defaults);
         no_storage.config.settings = Some(dir.path().join("missing").join("settings.json"));
         assert!(
             no_storage
                 .save_awg_settings(
                     no_storage.session,
-                    off,
+                    defaults,
                     AwgExperiments {
-                        tx: true,
-                        fair: true
+                        tx: false,
+                        fair: false
                     }
                 )
                 .is_err()
         );
-        assert_eq!(no_storage.awg_desired, Some(off));
+        assert_eq!(no_storage.awg_desired, Some(defaults));
+    }
+
+    #[test]
+    fn details_includes_bounded_sanitized_flow_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "backend": {
+                "mode": "wintun",
+                "dll": dir.path().join("not-executed.dll"),
+                "uplink_index": 1,
+                "routes": {
+                    "journal": dir.path().join("lease.json"),
+                    "addresses": ["192.0.2.1/32"],
+                },
+            },
+            "awg_profile": dir.path().join("never-opened.conf"),
+        }))
+        .unwrap();
+        let mut host = NetworkLifecycle::new(config).unwrap();
+        assert!(host.details(None, None, None).flow_failures.is_empty());
+
+        let parsed = xray_config::parse_xray_json(
+            r#"{"inbounds":[{"protocol":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap()
+        .config;
+        let core = Core::new(parsed).unwrap();
+        for idx in 1..=25u16 {
+            let tag = if idx == 25 {
+                Some("proxy-nl\n\x07".to_owned())
+            } else {
+                Some(format!("node-{idx}"))
+            };
+            core.record_flow_failure(idx % 2 == 0, "relay", "xhttp_eof", tag, Some(idx));
+        }
+        host.active = Some(core);
+
+        let details = host.details(None, None, None);
+        assert_eq!(details.flow_failures.len(), 20);
+        assert_eq!(details.flow_failures.first().and_then(|f| f.port), Some(6));
+        let last = details.flow_failures.last().unwrap();
+        assert_eq!(last.port, Some(25));
+        assert_eq!(last.stage, "relay");
+        assert_eq!(last.reason, "xhttp_eof");
+        assert!(!last.tcp);
+        assert_eq!(last.outbound.as_deref(), Some("proxy-nl"));
     }
 
     #[tokio::test]

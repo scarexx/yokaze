@@ -354,6 +354,23 @@ impl NetworkLifecycle {
             metrics.sent = awg.sent.load(Ordering::Relaxed);
             metrics.received = awg.received.load(Ordering::Relaxed);
         }
+        let flow_failures = self
+            .active
+            .as_ref()
+            .map(|core| {
+                core.recent_flow_failures(20)
+                    .into_iter()
+                    .map(|record| vpn_ipc::FlowFailure {
+                        unix_seconds: record.unix_seconds,
+                        tcp: record.tcp,
+                        stage: record.stage.to_owned(),
+                        reason: record.reason.to_owned(),
+                        outbound: tun_policy::clean_outbound_tag(record.outbound_tag),
+                        port: record.port,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut members = offset
             .and_then(|n| self.live.as_ref().map(|p| p.members(n)))
             .unwrap_or_default();
@@ -363,6 +380,7 @@ impl NetworkLifecycle {
         Box::new(Details {
             awg_experiments: self.awg_status(),
             events: self.events.iter().cloned().collect(),
+            flow_failures,
             session: self.session,
             connected_seconds: self.connected_since.map(|start| start.elapsed().as_secs()),
             backend: if self.config.awg_profile.is_some() {

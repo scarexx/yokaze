@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,6 +7,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::watch;
 use xray_routing::{Network, Target};
+use xray_transport::TransportError;
+
+pub const MAX_FLOW_FAILURES: usize = 32;
+
+/// Bounded, privacy-safe record of a recent flow failure kept inside
+/// [`ConnectionRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowFailureRecord {
+    pub unix_seconds: u64,
+    pub tcp: bool,
+    pub stage: &'static str,
+    pub reason: &'static str,
+    pub outbound_tag: Option<String>,
+    pub port: Option<u16>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
@@ -119,6 +135,7 @@ struct ConnectionRegistryState {
     revision: u64,
     active: BTreeMap<ConnectionId, ConnectionEntry>,
     accounting: BTreeMap<Option<String>, OutboundAccounting>,
+    flow_failures: VecDeque<FlowFailureRecord>,
 }
 
 #[derive(Debug, Default)]
@@ -208,6 +225,45 @@ impl ConnectionRegistry {
         };
         let _ = close.0.send(true);
         Ok(close.1)
+    }
+
+    pub fn record_failure(
+        &self,
+        tcp: bool,
+        stage: &'static str,
+        reason: &'static str,
+        outbound_tag: Option<String>,
+        port: Option<u16>,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.flow_failures.len() >= MAX_FLOW_FAILURES {
+            state.flow_failures.pop_front();
+        }
+        state.flow_failures.push_back(FlowFailureRecord {
+            unix_seconds: unix_seconds(),
+            tcp,
+            stage,
+            reason,
+            outbound_tag,
+            port,
+        });
+    }
+
+    /// Returns up to `limit` most recent failure records in chronological order
+    /// (oldest first, newest last).
+    pub fn recent_failures(&self, limit: usize) -> Vec<FlowFailureRecord> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skip = state.flow_failures.len().saturating_sub(limit);
+        state.flow_failures.iter().skip(skip).cloned().collect()
     }
 
     pub(crate) fn register(
@@ -357,6 +413,218 @@ fn unix_millis() -> u64 {
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Classifies an I/O error into a privacy-safe static diagnostic category.
+pub fn classify_io_error(err: &io::Error) -> &'static str {
+    let lower = err.to_string().to_ascii_lowercase();
+    match err.kind() {
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionRefused => "conn_refused",
+        io::ErrorKind::BrokenPipe => "broken_pipe",
+        io::ErrorKind::UnexpectedEof => {
+            if lower.contains("xhttp") {
+                "xhttp_eof"
+            } else if lower.contains("http/2") || lower.contains("h2") {
+                "h2_reset"
+            } else if lower.contains("tls") || lower.contains("close_notify") {
+                "tls_eof"
+            } else {
+                "unexpected_eof"
+            }
+        }
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+            if lower.contains("http/2")
+                || lower.contains("h2")
+                || lower.contains("goaway")
+                || lower.contains("rst_stream")
+            {
+                "h2_reset"
+            } else if lower.contains("xhttp") {
+                "xhttp_eof"
+            } else if lower.contains("tls") || lower.contains("close_notify") {
+                "tls_eof"
+            } else {
+                "conn_reset"
+            }
+        }
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::AddrNotAvailable => "unreachable",
+        _ => {
+            if lower.contains("xhttp")
+                && (lower.contains("eof")
+                    || lower.contains("closed")
+                    || lower.contains("reset")
+                    || lower.contains("stopped"))
+            {
+                "xhttp_eof"
+            } else if lower.contains("http/2")
+                || lower.contains("h2")
+                || lower.contains("goaway")
+                || lower.contains("rst_stream")
+            {
+                "h2_reset"
+            } else if lower.contains("tls")
+                && (lower.contains("eof")
+                    || lower.contains("close_notify")
+                    || lower.contains("closed"))
+            {
+                "tls_eof"
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                "timeout"
+            } else if lower.contains("connection reset") {
+                "conn_reset"
+            } else if lower.contains("connection refused") {
+                "conn_refused"
+            } else if lower.contains("broken pipe") {
+                "broken_pipe"
+            } else if lower.contains("unexpected eof") || lower.contains("eof") {
+                "unexpected_eof"
+            } else if lower.contains("unreachable") || lower.contains("network down") {
+                "unreachable"
+            } else {
+                "io_error"
+            }
+        }
+    }
+}
+
+fn classify_message(lower: &str, default: &'static str) -> &'static str {
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("xhttp")
+        && (lower.contains("eof")
+            || lower.contains("closed")
+            || lower.contains("stopped")
+            || lower.contains("unexpected"))
+    {
+        "xhttp_eof"
+    } else if lower.contains("http/2")
+        || lower.contains("h2")
+        || lower.contains("goaway")
+        || lower.contains("rst_stream")
+    {
+        "h2_reset"
+    } else if lower.contains("tls")
+        && (lower.contains("eof") || lower.contains("close_notify") || lower.contains("closed"))
+    {
+        "tls_eof"
+    } else if lower.contains("connection reset") || lower.contains("reset") {
+        "conn_reset"
+    } else if lower.contains("connection refused") || lower.contains("refused") {
+        "conn_refused"
+    } else if lower.contains("broken pipe") {
+        "broken_pipe"
+    } else if lower.contains("unexpected eof") || lower.contains("eof") {
+        "unexpected_eof"
+    } else if lower.contains("unreachable") || lower.contains("network down") {
+        "unreachable"
+    } else {
+        default
+    }
+}
+
+/// Classifies a [`crate::CoreError`] into a privacy-safe static diagnostic
+/// category without retaining destinations, hostnames, IPs, or raw messages.
+pub fn classify_core_error(err: &crate::CoreError) -> &'static str {
+    match err {
+        crate::CoreError::Io(io_err) => classify_io_error(io_err),
+        crate::CoreError::Transport(transport_err) => match transport_err {
+            TransportError::Dns { source, .. } => {
+                if source.kind() == io::ErrorKind::TimedOut {
+                    "dns_timeout"
+                } else {
+                    let lower = source.to_string().to_ascii_lowercase();
+                    if lower.contains("timed out") || lower.contains("timeout") {
+                        "dns_timeout"
+                    } else {
+                        "transport_error"
+                    }
+                }
+            }
+            TransportError::Tcp(io_err)
+            | TransportError::Kcp(io_err)
+            | TransportError::RealmSocket(io_err)
+            | TransportError::SocketProtection(io_err) => classify_io_error(io_err),
+            TransportError::Tls(io_err) => match io_err.kind() {
+                io::ErrorKind::TimedOut => "timeout",
+                io::ErrorKind::UnexpectedEof => "tls_eof",
+                _ => {
+                    let classified = classify_io_error(io_err);
+                    if classified == "io_error" {
+                        "tls_eof"
+                    } else {
+                        classified
+                    }
+                }
+            },
+            TransportError::Xhttp(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    "timeout"
+                } else if lower.contains("eof")
+                    || lower.contains("closed")
+                    || lower.contains("stopped")
+                {
+                    "xhttp_eof"
+                } else if lower.contains("goaway")
+                    || lower.contains("rst_stream")
+                    || lower.contains("http/2")
+                    || lower.contains("h2")
+                    || lower.contains("reset")
+                {
+                    "h2_reset"
+                } else if lower.contains("refused") {
+                    "conn_refused"
+                } else if lower.contains("unreachable") {
+                    "unreachable"
+                } else {
+                    "xhttp_eof"
+                }
+            }
+            TransportError::Http2Connect(inner) => {
+                classify_message(&inner.to_string().to_ascii_lowercase(), "h2_reset")
+            }
+            TransportError::Grpc(msg) => {
+                classify_message(&msg.to_ascii_lowercase(), "transport_error")
+            }
+            TransportError::Reality(inner) => {
+                classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+            }
+            _ => "transport_error",
+        },
+        crate::CoreError::Wireguard(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::Hysteria(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::Masque(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::Trojan(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::Socks(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::Http(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "transport_error")
+        }
+        crate::CoreError::VlessHeader(inner) => {
+            classify_message(&inner.to_string().to_ascii_lowercase(), "core_error")
+        }
+        _ => "core_error",
+    }
 }
 
 pub(crate) async fn wait_for_connection_close(close: &mut watch::Receiver<bool>) {
@@ -512,5 +780,126 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(totals, [(3, 0, 0, 0), (0, 7, 0, 0), (11, 120, 0, 0)]);
+    }
+
+    #[test]
+    fn flow_failure_ring_buffer_caps_at_32_preserves_order_and_honors_limit() {
+        let registry = ConnectionRegistry::new();
+        assert!(registry.recent_failures(10).is_empty());
+
+        for index in 1..=40u16 {
+            registry.record_failure(
+                index % 2 == 0,
+                if index % 2 == 0 { "relay" } else { "dial" },
+                "xhttp_eof",
+                Some(format!("node-{index}")),
+                Some(index),
+            );
+        }
+
+        let all = registry.recent_failures(100);
+        assert_eq!(all.len(), super::MAX_FLOW_FAILURES);
+        assert_eq!(all.first().and_then(|r| r.port), Some(9));
+        assert_eq!(all.last().and_then(|r| r.port), Some(40));
+
+        let limited = registry.recent_failures(5);
+        assert_eq!(limited.len(), 5);
+        let ports: Vec<Option<u16>> = limited.iter().map(|r| r.port).collect();
+        assert_eq!(
+            ports,
+            vec![Some(36), Some(37), Some(38), Some(39), Some(40)]
+        );
+        assert!(registry.recent_failures(0).is_empty());
+    }
+
+    #[test]
+    fn classify_core_error_returns_privacy_safe_static_categories() {
+        use std::io;
+        use xray_transport::TransportError;
+
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "secret.internal:443 timed out"
+            ))),
+            "timeout"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Dns {
+                domain: "private.example".to_owned(),
+                port: 443,
+                source: io::Error::new(io::ErrorKind::TimedOut, "dns timed out"),
+            })),
+            "dns_timeout"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
+                "XHTTP packet worker stopped unexpectedly (eof)".to_owned()
+            ))),
+            "xhttp_eof"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
+                "HTTP/2 GOAWAY from peer".to_owned()
+            ))),
+            "h2_reset"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Tls(
+                io::Error::new(io::ErrorKind::UnexpectedEof, "tls eof")
+            ))),
+            "tls_eof"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "reset by peer"
+            ))),
+            "conn_reset"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "refused"
+            ))),
+            "conn_refused"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "broken pipe"
+            ))),
+            "broken_pipe"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short read"
+            ))),
+            "unexpected_eof"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "no route"
+            ))),
+            "unreachable"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Io(io::Error::other(
+                "opaque low-level failure"
+            ))),
+            "io_error"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::TlsConfig(
+                "bad cert".to_owned()
+            ))),
+            "transport_error"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::BlackholeOutbound),
+            "core_error"
+        );
     }
 }

@@ -425,10 +425,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn diagnostic_report(status: &vpn_ipc::ControlStatus) -> serde_json::Value {
     let data = status.details.as_deref();
-    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"network":status.network,
-        "protection":status.protection,"rollback_pending":status.rollback_pending,
-        "full_tun":data.map(|d|d.full_tun),"gaming":data.map(|d|d.gaming),
-        "last_refresh_unix":data.and_then(|d|d.last_refresh_unix),"events":data.map(|d|&d.events),"metrics":data.map(|d|&d.metrics)})
+    let mut report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "network": status.network,
+        "protection": status.protection,
+        "rollback_pending": status.rollback_pending,
+        "full_tun": data.map(|d| d.full_tun),
+        "gaming": data.map(|d| d.gaming),
+        "last_refresh_unix": data.and_then(|d| d.last_refresh_unix),
+        "events": data.map(|d| &d.events),
+        "metrics": data.map(|d| &d.metrics),
+    });
+    if let Some(failures) = data.map(|d| &d.flow_failures).filter(|f| !f.is_empty()) {
+        // Export concise, redacted flow failure summaries without user-supplied outbound labels.
+        let redacted = failures
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "unix_seconds": f.unix_seconds,
+                    "tcp": f.tcp,
+                    "stage": f.stage,
+                    "reason": f.reason,
+                    "port": f.port,
+                })
+            })
+            .collect();
+        if let Some(map) = report.as_object_mut() {
+            map.insert(
+                "flow_failures".to_owned(),
+                serde_json::Value::Array(redacted),
+            );
+        }
+    }
+    report
 }
 
 #[derive(Subcommand)]
@@ -563,11 +592,65 @@ fn manage_service(command: Scm) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #[test]
     fn report_does_not_export_user_supplied_labels() {
-        let status: vpn_ipc::ControlStatus=serde_json::from_value(serde_json::json!({
+        let status: vpn_ipc::ControlStatus = serde_json::from_value(serde_json::json!({
             "network":"connected","profile":"secret","profiles":["secret"],"outbound":"secret",
             "rollback_pending":false,"uplink_index":null,"proxy_address":"127.0.0.1:8080","protection":"inactive"
         })).unwrap();
-        let report = super::diagnostic_report(&status).to_string();
-        assert!(!report.contains("secret") && !report.contains("127.0.0.1"));
+        let report = super::diagnostic_report(&status);
+        let text = report.to_string();
+        assert!(!text.contains("secret") && !text.contains("127.0.0.1"));
+        assert!(report.get("flow_failures").is_none());
+    }
+
+    #[test]
+    fn report_includes_redacted_flow_failures_when_non_empty() {
+        let status: vpn_ipc::ControlStatus = serde_json::from_value(serde_json::json!({
+            "network": "connected",
+            "profile": "secret",
+            "profiles": ["secret"],
+            "outbound": "secret",
+            "rollback_pending": false,
+            "uplink_index": null,
+            "proxy_address": null,
+            "protection": "dynamic",
+            "details": {
+                "events": [],
+                "flow_failures": [{
+                    "unix_seconds": 1_797_700_000,
+                    "tcp": true,
+                    "stage": "relay",
+                    "reason": "xhttp_eof",
+                    "outbound": "secret-node",
+                    "port": 443
+                }],
+                "session": 1,
+                "backend": "wintun",
+                "full_tun": true,
+                "gaming": false,
+                "gaming_path": "direct_inside_tun",
+                "auto_connect": false,
+                "persistent_settings": true,
+                "subscription": "idle",
+                "last_refresh_unix": null,
+                "refresh_pending_reconnect": false,
+                "metrics": {
+                    "sent": 0, "received": 0, "opened": 0, "completed": 0,
+                    "connects": 0, "disconnects": 0, "switches": 0, "rule_revision": null
+                },
+                "connections": [],
+                "members": [],
+                "more": false
+            }
+        }))
+        .unwrap();
+        let report = super::diagnostic_report(&status);
+        let text = report.to_string();
+        assert!(!text.contains("secret"));
+        let failures = report["flow_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["stage"], "relay");
+        assert_eq!(failures[0]["reason"], "xhttp_eof");
+        assert_eq!(failures[0]["port"], 443);
+        assert!(failures[0].get("outbound").is_none());
     }
 }
