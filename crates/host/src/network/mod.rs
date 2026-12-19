@@ -268,6 +268,94 @@ pub struct WintunPreflight {
 
 const RECOVERY_REQUIRED: &str = "wintun_lease_recovery_required";
 const RECOVERY_ADAPTER_MISSING: &str = "wintun_lease_adapter_missing";
+const OFFLOAD_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const OFFLOAD_IDLE_TTL: Duration = Duration::from_secs(900);
+const FAKE_IP_STORE_MAX_BYTES: usize = 256 * 1024;
+const FAKE_IP_STORE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct PersistedFakeIpEntry {
+    #[serde(rename = "d", alias = "domain")]
+    pub domain: String,
+    #[serde(rename = "i", alias = "ip")]
+    pub ip: std::net::Ipv4Addr,
+    #[serde(rename = "e", alias = "expires_unix_secs")]
+    pub expires_unix_secs: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedFakeIpSnapshot {
+    entries: Vec<PersistedFakeIpEntry>,
+}
+
+#[allow(dead_code)]
+pub(super) fn fake_ip_path(settings: &Path) -> PathBuf {
+    let mut name = settings.as_os_str().to_owned();
+    name.push(".fake-ip-v1.json");
+    PathBuf::from(name)
+}
+
+#[allow(dead_code)]
+pub(super) fn save_fake_ip_entries(
+    settings: &Path,
+    entries: &[PersistedFakeIpEntry],
+) -> io::Result<()> {
+    let bounded = &entries[..entries.len().min(FAKE_IP_STORE_MAX_ENTRIES)];
+    let mut snapshot = PersistedFakeIpSnapshot {
+        entries: bounded.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec(&snapshot)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    while bytes.len() > FAKE_IP_STORE_MAX_BYTES && !snapshot.entries.is_empty() {
+        let target = ((snapshot.entries.len() as u64 * FAKE_IP_STORE_MAX_BYTES as u64)
+            / bytes.len() as u64) as usize;
+        let next_len = target.min(snapshot.entries.len() - 1);
+        snapshot.entries.truncate(next_len);
+        bytes = serde_json::to_vec(&snapshot)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    }
+    let path = fake_ip_path(settings);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::providers::write_atomic(&path, &bytes)
+}
+
+#[allow(dead_code)]
+pub(super) fn load_fake_ip_entries(
+    settings: &Path,
+    now_unix_secs: u64,
+) -> Vec<PersistedFakeIpEntry> {
+    let path = fake_ip_path(settings);
+    let Ok(file) = File::open(&path) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(FAKE_IP_STORE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() > FAKE_IP_STORE_MAX_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(snapshot) = serde_json::from_slice::<PersistedFakeIpSnapshot>(&raw) else {
+        return Vec::new();
+    };
+    snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            !entry.domain.is_empty()
+                && entry.domain.len() <= 253
+                && entry.expires_unix_secs > now_unix_secs
+        })
+        .take(FAKE_IP_STORE_MAX_ENTRIES)
+        .collect()
+}
 
 fn recovery_read_only(command: &Control) -> bool {
     matches!(
@@ -770,6 +858,29 @@ impl NetworkLifecycle {
         let Ok((bytes, _)) = vpn_subscription::secrets::read(&path, 512 * 1024) else {
             return;
         };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Ok(snapshot) = serde_json::from_slice::<PersistedFakeIpSnapshot>(&bytes) {
+            let entries: Vec<xray_core_rs::FakeIpSnapshotEntry> = snapshot
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let remaining = entry.expires_unix_secs.checked_sub(now_unix)?;
+                    (remaining > 0).then_some(xray_core_rs::FakeIpSnapshotEntry {
+                        domain: entry.domain,
+                        ip: entry.ip,
+                        remaining_ttl_secs: remaining,
+                    })
+                })
+                .take(FAKE_IP_STORE_MAX_ENTRIES)
+                .collect();
+            if !entries.is_empty() {
+                let _ = core.import_fake_ip_snapshot(&entries);
+            }
+            return;
+        }
         let Ok(entries) = serde_json::from_slice::<Vec<(String, std::net::IpAddr)>>(&bytes) else {
             return;
         };
@@ -783,13 +894,38 @@ impl NetworkLifecycle {
         let Some((path, scope)) = self.fake_ip_cache_target() else {
             return;
         };
-        let mut entries = core.export_fake_ip_cache();
-        if entries.is_empty() {
-            return;
-        }
-        entries.truncate(4096);
-        let Ok(raw) = serde_json::to_vec(&entries) else {
-            return;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let snapshot_entries: Vec<PersistedFakeIpEntry> = core
+            .export_fake_ip_snapshot()
+            .into_iter()
+            .take(FAKE_IP_STORE_MAX_ENTRIES)
+            .map(|entry| PersistedFakeIpEntry {
+                domain: entry.domain,
+                ip: entry.ip,
+                expires_unix_secs: now_unix.saturating_add(entry.remaining_ttl_secs),
+            })
+            .collect();
+        let raw = if !snapshot_entries.is_empty() {
+            let snapshot = PersistedFakeIpSnapshot {
+                entries: snapshot_entries,
+            };
+            let Ok(encoded) = serde_json::to_vec(&snapshot) else {
+                return;
+            };
+            encoded
+        } else {
+            let mut entries = core.export_fake_ip_cache();
+            if entries.is_empty() {
+                return;
+            }
+            entries.truncate(FAKE_IP_STORE_MAX_ENTRIES);
+            let Ok(encoded) = serde_json::to_vec(&entries) else {
+                return;
+            };
+            encoded
         };
         let payload = match scope {
             Some(machine) => match vpn_subscription::secrets::protect(&raw, machine) {
@@ -1188,6 +1324,7 @@ impl NetworkLifecycle {
                 active_policy = Some(tun_policy);
             }
             self.restore_fake_ip_cache(&core);
+            core.set_effective_pmtu(self.pmtu.current_mtu());
             set_connect_stage(ConnectStage::CoreStart);
             Box::pin(core.start()).await.map_err(core_error)?;
             if let Some(live) = &live
@@ -1368,6 +1505,7 @@ impl NetworkLifecycle {
             self.persist_fake_ip_cache(old_core);
         }
         self.restore_fake_ip_cache(&new_core);
+        new_core.set_effective_pmtu(self.pmtu.current_mtu());
 
         self.clear_check().await;
         self.failover_probe.shutdown().await;
@@ -1920,6 +2058,7 @@ impl NetworkLifecycle {
             ),
         );
         let mut net_debounce_deadline: Option<tokio::time::Instant> = None;
+        let mut next_offload_prune = tokio::time::Instant::now() + OFFLOAD_PRUNE_INTERVAL;
         let mut ticks = tokio::time::interval(Duration::from_millis(250));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2078,6 +2217,9 @@ impl NetworkLifecycle {
                 let uplink_mtu = self.physical.as_ref().and_then(|p| p.current_mtu());
                 self.pmtu
                     .reset_on_roam(uplink_mtu, std::time::Instant::now());
+                if let Some(core) = self.active.as_ref() {
+                    core.set_effective_pmtu(self.pmtu.current_mtu());
+                }
                 write_service_log(
                     "pmtu",
                     &format!(
@@ -2125,6 +2267,18 @@ impl NetworkLifecycle {
             {
                 let _ = self.start_refresh();
                 next_refresh = tokio::time::Instant::now() + Duration::from_secs(seconds);
+            }
+            if tokio::time::Instant::now() >= next_offload_prune {
+                if let Some(offload) = &self.kernel_offload {
+                    let pruned = offload.prune_stale(OFFLOAD_IDLE_TTL);
+                    if pruned > 0 {
+                        write_service_log(
+                            "offload_prune",
+                            &format!("pruned={pruned} active={}", offload.count()),
+                        );
+                    }
+                }
+                next_offload_prune = tokio::time::Instant::now() + OFFLOAD_PRUNE_INTERVAL;
             }
             self.poll_auto_failover(std::time::Instant::now());
             if manual {
@@ -4597,5 +4751,84 @@ rules:
         nl_task.abort();
         de_task.abort();
         manager.disconnect().await.unwrap();
+    }
+
+    #[test]
+    fn fake_ip_store_round_trips_and_filters_expired_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let entries = vec![
+            PersistedFakeIpEntry {
+                domain: "expired-equal.test".into(),
+                ip: std::net::Ipv4Addr::new(198, 18, 0, 10),
+                expires_unix_secs: 1_000,
+            },
+            PersistedFakeIpEntry {
+                domain: "expired-past.test".into(),
+                ip: std::net::Ipv4Addr::new(198, 18, 0, 11),
+                expires_unix_secs: 999,
+            },
+            PersistedFakeIpEntry {
+                domain: "fresh.test".into(),
+                ip: std::net::Ipv4Addr::new(198, 18, 0, 12),
+                expires_unix_secs: 1_001,
+            },
+            PersistedFakeIpEntry {
+                domain: "later.test".into(),
+                ip: std::net::Ipv4Addr::new(198, 18, 0, 13),
+                expires_unix_secs: 5_000,
+            },
+        ];
+
+        save_fake_ip_entries(&settings, &entries).unwrap();
+        assert!(fake_ip_path(&settings).is_file());
+
+        let loaded = load_fake_ip_entries(&settings, 1_000);
+        assert_eq!(loaded, entries[2..]);
+    }
+
+    #[test]
+    fn fake_ip_store_fails_safe_on_missing_corrupt_or_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let path = fake_ip_path(&settings);
+
+        // Missing file returns empty without error.
+        assert!(load_fake_ip_entries(&settings, 1_000).is_empty());
+
+        // Corrupt JSON returns empty without error.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(load_fake_ip_entries(&settings, 1_000).is_empty());
+
+        // Oversized sidecar (> 256 KiB) is rejected safely.
+        let oversized = vec![b' '; FAKE_IP_STORE_MAX_BYTES + 1];
+        std::fs::write(&path, oversized).unwrap();
+        assert!(load_fake_ip_entries(&settings, 1_000).is_empty());
+    }
+
+    #[test]
+    fn fake_ip_store_bounds_entry_count_to_max_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let total = FAKE_IP_STORE_MAX_ENTRIES + 500;
+        let entries: Vec<PersistedFakeIpEntry> = (0..total)
+            .map(|i| PersistedFakeIpEntry {
+                domain: format!("d{i}.t"),
+                ip: std::net::Ipv4Addr::new(198, 18, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8),
+                expires_unix_secs: 2_000,
+            })
+            .collect();
+
+        save_fake_ip_entries(&settings, &entries).unwrap();
+        let size = std::fs::metadata(fake_ip_path(&settings)).unwrap().len() as usize;
+        assert!(size <= FAKE_IP_STORE_MAX_BYTES);
+
+        let loaded = load_fake_ip_entries(&settings, 1_000);
+        assert_eq!(loaded.len(), FAKE_IP_STORE_MAX_ENTRIES);
+        assert_eq!(loaded[0], entries[0]);
+        assert_eq!(
+            loaded[FAKE_IP_STORE_MAX_ENTRIES - 1],
+            entries[FAKE_IP_STORE_MAX_ENTRIES - 1]
+        );
     }
 }

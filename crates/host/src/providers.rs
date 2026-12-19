@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -21,6 +21,8 @@ use crate::{http, policy::LivePolicy};
 
 const MAX_PROVIDER: usize = 16 * 1024 * 1024;
 const MAX_PARALLEL_PROVIDER_FETCHES: usize = 6;
+const COLD_START_PROVIDER_TIMEOUT: Duration = Duration::from_secs(3);
+const COLD_START_DEFERRED_RETRY: Duration = Duration::from_secs(2);
 
 struct Entry {
     spec: ProviderSpec,
@@ -51,6 +53,16 @@ impl ProviderManager {
         local: &BTreeMap<String, PathBuf>,
         cache: &Path,
     ) -> io::Result<Self> {
+        Self::prepare_with_timeout(source, policy, local, cache, COLD_START_PROVIDER_TIMEOUT).await
+    }
+
+    async fn prepare_with_timeout(
+        source: RoutingSource,
+        policy: Arc<LivePolicy>,
+        local: &BTreeMap<String, PathBuf>,
+        cache: &Path,
+        cold_start_timeout: Duration,
+    ) -> io::Result<Self> {
         fs::create_dir_all(cache)?;
         let mut paths = local.clone();
         let mut entries = Vec::new();
@@ -80,8 +92,9 @@ impl ProviderManager {
             }
             entries.push(entry);
         }
+        let deadline = Instant::now() + cold_start_timeout;
         // If any uncached remote provider routes through an automatic (fallback/url-test) group
-        // that has not been probed yet, run one parallel probe pass first so cold startup works.
+        // that has not been probed yet, run one parallel probe pass bounded by the cold-start budget.
         if missing_indices.iter().any(|&idx| {
             entries[idx]
                 .spec
@@ -90,14 +103,16 @@ impl ProviderManager {
                 .is_some_and(|target| policy.provider_route(target).is_err())
         }) && policy.has_automatic_groups()
         {
-            policy.clone().prime_automatic_groups().await;
+            let _ =
+                tokio::time::timeout_at(deadline, policy.clone().prime_automatic_groups()).await;
         }
         let mut pending = Vec::new();
         let mut deferred_indices = Vec::new();
         if !missing_indices.is_empty() {
+            let mut in_flight: BTreeSet<usize> = missing_indices.iter().copied().collect();
             let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_PROVIDER_FETCHES));
             let mut jobs = JoinSet::new();
-            for idx in missing_indices {
+            for &idx in &missing_indices {
                 let entry_name = entries[idx].spec.name.clone();
                 let entry_url = entries[idx].url.clone();
                 let entry_proxy = entries[idx].spec.proxy.clone();
@@ -128,22 +143,31 @@ impl ProviderManager {
                     Ok::<_, io::Error>((idx, downloaded))
                 });
             }
-            while let Some(result) = jobs.join_next().await {
-                match result {
-                    Ok(Ok((idx, Ok((name, destination, file, meta))))) => {
+            loop {
+                match tokio::time::timeout_at(deadline, jobs.join_next()).await {
+                    Ok(Some(Ok(Ok((idx, Ok((name, destination, file, meta))))))) => {
+                        in_flight.remove(&idx);
                         paths.insert(name.clone(), file.path().to_owned());
                         pending.push((name, destination, file, meta));
-                        let _ = idx;
                     }
-                    Ok(Ok((idx, Err(_)))) => {
+                    Ok(Some(Ok(Ok((idx, Err(_)))))) => {
+                        in_flight.remove(&idx);
                         deferred_indices.push(idx);
                     }
-                    _ => {}
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        // Cold-start budget reached: abort slow/blocked fetches so connect proceeds
+                        // immediately; background refresh will pull them right after tunnel bring-up.
+                        jobs.abort_all();
+                        break;
+                    }
                 }
             }
+            deferred_indices.extend(in_flight);
         }
         if !deferred_indices.is_empty() {
-            let retry_at = Instant::now() + Duration::from_secs(15);
+            let retry_at = Instant::now() + COLD_START_DEFERRED_RETRY;
             for &idx in &deferred_indices {
                 entries[idx].next = Some(retry_at);
             }
@@ -541,5 +565,107 @@ mod tests {
             Egress::Reject("rejected_by_policy")
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_start_times_out_hanging_provider_and_adopts_fast_provider_promptly() {
+        // Hanging server accepts TCP and stalls forever without sending HTTP headers.
+        let hanging_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging_url = format!("http://{}/hang", hanging_listener.local_addr().unwrap());
+        let hanging_server = tokio::spawn(async move {
+            let (_socket, _) = hanging_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        // Fast server replies immediately with a valid rule set.
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_url = format!("http://{}/fast", fast_listener.local_addr().unwrap());
+        let fast_server = tokio::spawn(async move {
+            let (mut client, _) = fast_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(client.read_u8().await.unwrap());
+            }
+            let body = b"payload: ['DOMAIN,fast.test']\n";
+            client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            client.write_all(body).await.unwrap();
+        });
+
+        let source = RoutingSource::from_bytes(
+            serde_json::to_string(&serde_json::json!({
+                "rule-providers": {
+                    "hanging": {"type":"http","format":"yaml","behavior":"classical","url":hanging_url},
+                    "fast": {"type":"http","format":"yaml","behavior":"classical","url":fast_url}
+                },
+                "rules": [
+                    "RULE-SET,hanging,REJECT",
+                    "RULE-SET,fast,REJECT",
+                    "MATCH,DIRECT"
+                ]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        let folder = tempfile::tempdir().unwrap();
+
+        let started = std::time::Instant::now();
+        let manager = ProviderManager::prepare_with_timeout(
+            source,
+            live.clone(),
+            &BTreeMap::new(),
+            folder.path(),
+            Duration::from_millis(150),
+        )
+        .await
+        .expect("cold start must not stall or fail on a hanging provider");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "prepare_with_timeout stalled for {elapsed:?} instead of returning promptly"
+        );
+
+        // Fast provider was adopted immediately; hanging provider was deferred with short retry.
+        assert!(manager.paths.contains_key("fast"));
+        assert!(!manager.paths.contains_key("hanging"));
+        let hanging_entry = manager
+            .entries
+            .iter()
+            .find(|e| e.spec.name == "hanging")
+            .unwrap();
+        let retry_at = hanging_entry
+            .next
+            .expect("hanging provider must be scheduled for fast deferred retry");
+        assert!(
+            retry_at.saturating_duration_since(Instant::now())
+                <= COLD_START_DEFERRED_RETRY + Duration::from_millis(200)
+        );
+
+        let policy = FlowPolicy::Live(live);
+        let fast_plan = policy.plan(
+            "192.0.2.1:443".parse().unwrap(),
+            Network::Tcp,
+            Some("fast.test"),
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            fast_plan.egress,
+            Egress::Reject("rejected_by_policy")
+        ));
+
+        fast_server.await.unwrap();
+        hanging_server.abort();
     }
 }
