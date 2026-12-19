@@ -19,6 +19,13 @@ const MAX_SNAPSHOT: usize = 64 * 1024;
 const SLOT_COUNT: u8 = 5;
 pub type Hash = [u8; SHA_BYTES];
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[path = "win_journal.rs"]
+mod win_journal;
+#[cfg(windows)]
+pub use win_journal::WindowsJournalIo;
+
 fn sha(bytes: &[u8]) -> Hash {
     digest::digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }

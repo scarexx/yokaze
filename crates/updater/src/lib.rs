@@ -9,6 +9,7 @@ mod github_https;
 mod helper;
 mod manifest;
 mod policy;
+mod provisioning;
 mod release_driver;
 mod release_factory;
 mod releases;
@@ -26,9 +27,13 @@ pub mod install_journal;
 pub use helper::*;
 pub use manifest::*;
 pub use policy::*;
+pub use provisioning::{
+    format_key_pin, parse_client_id, parse_key_id, parse_key_pin, parse_trusted_keys,
+};
 pub use release_driver::*;
 pub use release_factory::*;
 pub use releases::*;
+pub use semver::Version;
 pub use session::*;
 pub use stage::*;
 pub use view::*;

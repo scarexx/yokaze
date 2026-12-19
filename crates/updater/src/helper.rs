@@ -60,6 +60,19 @@ pub trait ApplyBackend {
     fn restore_verified_backup(&mut self) -> Result<(), HelperError>;
 }
 
+/// Object-safe bridge for an independently verified apply backend injected by
+/// the host application. Default `ReleasePortConfig::foreground` leaves this
+/// unset (`None`), preserving fail-closed behavior.
+pub trait UpdateApplier: Send + 'static {
+    fn apply_staged(&mut self, staged: &mut StagedPackage) -> ApplyResult;
+}
+
+impl<B: ApplyBackend + Send + 'static> UpdateApplier for B {
+    fn apply_staged(&mut self, staged: &mut StagedPackage) -> ApplyResult {
+        staged.apply(self)
+    }
+}
+
 impl StagedPackage {
     /// Explicit install request; a busy, active, unknown or recovery-pending
     /// tunnel never calls replace. Backup cleanup is deliberately not automatic.

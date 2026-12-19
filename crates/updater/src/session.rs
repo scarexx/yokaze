@@ -441,6 +441,22 @@ impl<V: TokenVault> UpdateSession<V> {
         operation_id: u64,
         backend: &mut impl ApplyBackend,
     ) -> Option<ApplyResult> {
+        self.install_inner(operation_id, |stage| stage.apply(backend))
+    }
+
+    pub fn install_with(
+        &mut self,
+        operation_id: u64,
+        applier: &mut dyn crate::UpdateApplier,
+    ) -> Option<ApplyResult> {
+        self.install_inner(operation_id, |stage| applier.apply_staged(stage))
+    }
+
+    fn install_inner(
+        &mut self,
+        operation_id: u64,
+        run: impl FnOnce(&mut StagedPackage) -> ApplyResult,
+    ) -> Option<ApplyResult> {
         if !self.begin_operation(operation_id)
             || !matches!(
                 self.snapshot.state,
@@ -451,16 +467,26 @@ impl<V: TokenVault> UpdateSession<V> {
         }
         let stage = self.staged.as_mut()?;
         self.snapshot.state = UpdateState::Installing;
-        let result = stage.apply(backend);
+        let result = run(stage);
+        let retain_stage = matches!(
+            result,
+            ApplyResult::Deferred(_)
+                | ApplyResult::FailedBeforeReplacement(crate::HelperError::UacRejected)
+        );
         self.snapshot.state = match result {
             ApplyResult::Deferred(Gate::DeferVpn) => UpdateState::DeferredVpn,
             ApplyResult::Deferred(Gate::DeferBusy) => UpdateState::Ready,
             ApplyResult::Deferred(Gate::NoSpace) => UpdateState::NoSpace,
+            ApplyResult::FailedBeforeReplacement(crate::HelperError::UacRejected) => {
+                self.snapshot.notes =
+                    Some("Administrator confirmation was cancelled. No files were changed.".into());
+                UpdateState::Ready
+            }
             ApplyResult::Installed => UpdateState::Installed,
             ApplyResult::RolledBack => UpdateState::RolledBack,
             _ => UpdateState::Unavailable,
         };
-        if !matches!(result, ApplyResult::Deferred(_)) {
+        if !retain_stage {
             self.staged = None;
         }
         Some(result)
