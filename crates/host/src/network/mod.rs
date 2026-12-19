@@ -30,6 +30,7 @@ mod filters;
 pub mod journal;
 mod offload;
 pub mod owners;
+pub mod pmtu;
 mod subscription_refresh;
 pub use subscription_refresh::{normalize_profile, standalone_vless};
 mod tun_policy;
@@ -340,6 +341,7 @@ pub struct NetworkLifecycle {
     live: Option<Arc<crate::policy::LivePolicy>>,
     tun_policy: Option<Arc<tun_policy::TunPolicy>>,
     kernel_offload: Option<Arc<offload::KernelOffloadManager>>,
+    pmtu: pmtu::PmtuProber,
     flow_meta: Arc<tun_policy::FlowMetaStore>,
     maintenance: JoinSet<()>,
     probes: JoinSet<()>,
@@ -605,6 +607,12 @@ impl NetworkLifecycle {
             live: None,
             tun_policy: None,
             kernel_offload: None,
+            pmtu: pmtu::PmtuProber::new(
+                None,
+                pmtu::VLESS_OVERHEAD,
+                None,
+                std::time::Instant::now(),
+            ),
             flow_meta: Arc::default(),
             maintenance: JoinSet::new(),
             probes: JoinSet::new(),
@@ -917,10 +925,32 @@ impl NetworkLifecycle {
         };
         set_connect_stage(ConnectStage::BridgeStart);
         let luid = adapter.luid();
-        let tun_mtu = match &endpoint {
-            wintun::Endpoint::Core(ep) => u16::try_from(ep.mtu()).ok(),
-            wintun::Endpoint::Awg(_) => awg_mtu,
+        let uplink_mtu = self.physical.as_ref().and_then(|phys| phys.current_mtu());
+        let (pmtu_overhead, pmtu_configured, tun_mtu) = match &endpoint {
+            wintun::Endpoint::Core(ep) => {
+                (pmtu::VLESS_OVERHEAD, None, u16::try_from(ep.mtu()).ok())
+            }
+            wintun::Endpoint::Awg(_) => {
+                let effective_awg =
+                    pmtu::effective_tunnel_mtu(uplink_mtu, pmtu::WIREGUARD_OVERHEAD, awg_mtu);
+                (pmtu::WIREGUARD_OVERHEAD, awg_mtu, Some(effective_awg))
+            }
         };
+        self.pmtu = pmtu::PmtuProber::new(
+            uplink_mtu,
+            pmtu_overhead,
+            pmtu_configured,
+            std::time::Instant::now(),
+        );
+        let pmtu_effective = pmtu::effective_tunnel_mtu(uplink_mtu, pmtu_overhead, pmtu_configured);
+        write_service_log(
+            "pmtu",
+            &format!(
+                "pmtu_effective uplink_mtu={uplink_mtu:?} overhead={pmtu_overhead} effective={pmtu_effective} ceiling={} state={:?}",
+                self.pmtu.ceiling(),
+                self.pmtu.state(),
+            ),
+        );
         let subnet_broadcasts = self.subnet_broadcasts();
         self.bridge = Some(PacketBridge::start(adapter, endpoint, subnet_broadcasts)?);
         write_service_log("attach_wintun", &format!("bridge_started luid={luid}"));
@@ -1669,6 +1699,38 @@ impl NetworkLifecycle {
         self.primary_result = None;
     }
 
+    /// Evacuates half-open (`Opening`) flows bound to stale pre-roam sockets so clients
+    /// re-dial immediately on the new physical uplink instead of waiting for TCP SYN timeouts.
+    fn close_opening_connections(&self) -> usize {
+        let Some(core) = self.active.as_ref() else {
+            return 0;
+        };
+        let mut cursor = 0u64;
+        let mut to_close = Vec::new();
+        for _ in 0..128 {
+            let page = core.connection_page(cursor, 64);
+            if page.connections.is_empty() {
+                break;
+            }
+            for conn in &page.connections {
+                cursor = cursor.max(conn.id.get());
+                if conn.state == xray_core_rs::ConnectionState::Opening {
+                    to_close.push(conn.id);
+                }
+            }
+            if page.connections.len() < 64 {
+                break;
+            }
+        }
+        let mut closed = 0usize;
+        for id in to_close {
+            if core.close_connection(id).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     pub async fn disconnect(&mut self) -> io::Result<()> {
         self.clear_check().await;
         self.failover_probe.shutdown().await;
@@ -1705,6 +1767,7 @@ impl NetworkLifecycle {
         self.tun_policy = None;
         self.kernel_offload = None;
         self.dialer = None;
+        self.pmtu.reset_on_roam(None, std::time::Instant::now());
         self.flow_meta.clear();
         let bridge_result = if let Some(bridge) = self.bridge.take() {
             bridge.stop().await
@@ -1846,12 +1909,46 @@ impl NetworkLifecycle {
         let mut applied = None;
         let mut failed = None;
         let mut last_power_gen = crate::service_app::power_resume_generation();
+        let net_watcher = uplink::NetworkChangeWatcher::start();
+        write_service_log(
+            "network_watcher",
+            &format!(
+                "registered={}",
+                net_watcher
+                    .as_ref()
+                    .map_or(0, uplink::NetworkChangeWatcher::registered_count)
+            ),
+        );
+        let mut net_debounce_deadline: Option<tokio::time::Instant> = None;
         let mut ticks = tokio::time::interval(Duration::from_millis(250));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let mut os_network_event = false;
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => break,
+                _ = async {
+                    if let Some(watcher) = net_watcher.as_ref() {
+                        watcher.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if net_watcher.is_some() => {
+                    if net_debounce_deadline.is_none() {
+                        net_debounce_deadline =
+                            Some(tokio::time::Instant::now() + uplink::NETWORK_CHANGE_DEBOUNCE);
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = net_debounce_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if net_debounce_deadline.is_some() => {
+                    net_debounce_deadline = None;
+                    os_network_event = true;
+                }
                 outcome=self.refresh.join_next(),if !self.refresh.is_empty()=>{
                     let result = match outcome {
                         Some(Ok(inner)) => inner,
@@ -1939,6 +2036,8 @@ impl NetworkLifecycle {
             };
             let roamed_index = if power_resumed {
                 self.physical.as_ref().and_then(|p| p.invalidate())
+            } else if os_network_event {
+                self.physical.as_ref().and_then(|p| p.poll_roam_immediate())
             } else {
                 self.physical.as_ref().and_then(|p| p.poll_roam())
             };
@@ -1953,6 +2052,8 @@ impl NetworkLifecycle {
                 self.failover.reset_on_manual_switch(&snapshot);
                 let reason = if power_resumed {
                     "power_resume"
+                } else if os_network_event {
+                    "os_network_change"
                 } else {
                     "uplink_change"
                 };
@@ -1969,14 +2070,27 @@ impl NetworkLifecycle {
                         )
                     })
                     .unwrap_or_default();
+                let evacuated_opening = self.close_opening_connections();
                 if let (Some(offload), Some(phys)) = (&self.kernel_offload, &self.physical) {
                     let (v4_gw, v6_gw) = phys.active_gateways();
                     offload.rebind_uplink(v4_gw, v6_gw);
                 }
+                let uplink_mtu = self.physical.as_ref().and_then(|p| p.current_mtu());
+                self.pmtu
+                    .reset_on_roam(uplink_mtu, std::time::Instant::now());
+                write_service_log(
+                    "pmtu",
+                    &format!(
+                        "pmtu_effective reason={reason} uplink_mtu={uplink_mtu:?} effective={} ceiling={} state={:?}",
+                        self.pmtu.current_mtu(),
+                        self.pmtu.ceiling(),
+                        self.pmtu.state(),
+                    ),
+                );
                 write_service_log(
                     "network_roam",
                     &format!(
-                        "reason={reason} uplink={roamed_index:?} dialer={rebound:?} quic={quic} hy={hysteria} wg={wg} ext={ext}"
+                        "reason={reason} uplink={roamed_index:?} dialer={rebound:?} quic={quic} hy={hysteria} wg={wg} ext={ext} evacuated_opening={evacuated_opening}"
                     ),
                 );
                 if let Some(live) = &self.live {

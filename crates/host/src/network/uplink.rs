@@ -1,35 +1,42 @@
 use std::{
+    ffi::c_void,
     io,
     mem::MaybeUninit,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use tokio::sync::Notify;
 use vpn_vless::{SocketHandle, SocketProtector};
 use windows_sys::{
     Win32::{
+        Foundation::HANDLE,
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceGuidToLuid, ConvertInterfaceIndexToLuid,
+                CancelMibChangeNotify2, ConvertInterfaceGuidToLuid, ConvertInterfaceIndexToLuid,
                 ConvertInterfaceLuidToGuid, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
                 GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
                 MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+                MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MibInitialNotification,
+                NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
             },
             Ndis::{IfOperStatusUp, NET_LUID_LH},
         },
         Networking::WinSock::{
-            ADDRESS_FAMILY, AF_INET, AF_INET6, IP_MULTICAST_IF, IP_UNICAST_IF, IPPROTO_IP,
-            IPPROTO_IPV6, IPV6_MULTICAST_IF, IPV6_UNICAST_IF, SO_PROTOCOL_INFOW, SOCK_DGRAM,
-            SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt, setsockopt,
+            ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IP_MULTICAST_IF, IP_UNICAST_IF,
+            IPPROTO_IP, IPPROTO_IPV6, IPV6_MULTICAST_IF, IPV6_UNICAST_IF, SO_PROTOCOL_INFOW,
+            SOCK_DGRAM, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt,
+            setsockopt,
         },
     },
     core::GUID,
 };
 
 const OBSERVATION_TTL: Duration = Duration::from_millis(500);
+pub const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
@@ -175,6 +182,40 @@ impl PhysicalEgress {
         changed(&mut last, sample)
             .then_some(obs.ipv4.or(obs.ipv6))
             .flatten()
+    }
+
+    /// Re-evaluate the active physical path immediately in response to a native OS
+    /// interface/address/route change callback, bypassing the 1s poll throttle and cache TTL.
+    pub fn poll_roam_immediate(&self) -> Option<u32> {
+        if let Ok(mut guard) = self.observation.lock() {
+            *guard = None;
+        }
+        let mut last = self.last_path.lock().ok()?;
+        if let Ok(mut sampled) = self.sampled_at.lock() {
+            *sampled = Instant::now();
+        }
+        let obs = self.observe();
+        let sample = PathSample {
+            indices: (obs.ipv4, obs.ipv6),
+            gateways: self.active_gateways(),
+            addresses: addresses(obs)?,
+        };
+        changed(&mut last, sample)
+            .then_some(obs.ipv4.or(obs.ipv6))
+            .flatten()
+    }
+
+    /// Queries the current physical uplink interface MTU (`MIB_IF_ROW2.Mtu`) via `GetIfEntry2`.
+    pub fn current_mtu(&self) -> Option<u32> {
+        let index = self.current_index()?;
+        let mut row = MIB_IF_ROW2::default();
+        if unsafe { ConvertInterfaceIndexToLuid(index, &mut row.InterfaceLuid) } != 0
+            || unsafe { row.InterfaceLuid.Value } == self.virtual_luid
+            || unsafe { GetIfEntry2(&mut row) } != 0
+        {
+            return None;
+        }
+        (row.Mtu >= 576).then_some(row.Mtu)
     }
 
     fn observe(&self) -> Observation {
@@ -512,6 +553,195 @@ impl SocketProtector for PhysicalEgress {
     }
 }
 
+struct WatcherContext {
+    notify: Notify,
+    events: AtomicU64,
+}
+
+impl WatcherContext {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            events: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn signal(&self) {
+        self.events.fetch_add(1, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+struct NotifyHandle(HANDLE);
+
+// SAFETY: IpHelper notification handles are opaque kernel registration tokens
+// that may be cancelled from any thread via `CancelMibChangeNotify2`.
+unsafe impl Send for NotifyHandle {}
+unsafe impl Sync for NotifyHandle {}
+
+/// RAII wrapper around native Win32 IpHelper network change notifications
+/// (`NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange`, `NotifyRouteChange2`).
+///
+/// `Drop` cancels every registered handle via `CancelMibChangeNotify2` (which synchronizes
+/// with any in-flight OS callback) *before* dropping `ctx`, guaranteeing zero use-after-free.
+pub struct NetworkChangeWatcher {
+    handles: Vec<NotifyHandle>,
+    // Kept strictly after `handles` and explicitly kept alive until every handle is cancelled
+    // in `Drop::drop`.
+    ctx: Arc<WatcherContext>,
+}
+
+impl NetworkChangeWatcher {
+    /// Registers native Win32 network change callbacks.
+    /// Returns `None` if all registrations fail (e.g. restricted sandbox) so the caller can
+    /// transparently fall back to periodic polling.
+    pub fn start() -> Option<Self> {
+        let ctx = Arc::new(WatcherContext::new());
+        let ctx_ptr = Arc::as_ptr(&ctx) as *const c_void;
+        let mut handles = Vec::with_capacity(3);
+
+        let mut iface_handle: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(on_ip_interface_change),
+                ctx_ptr,
+                false,
+                &mut iface_handle,
+            )
+        } == 0
+            && !iface_handle.is_null()
+        {
+            handles.push(NotifyHandle(iface_handle));
+        }
+
+        let mut addr_handle: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(on_unicast_ip_change),
+                ctx_ptr,
+                false,
+                &mut addr_handle,
+            )
+        } == 0
+            && !addr_handle.is_null()
+        {
+            handles.push(NotifyHandle(addr_handle));
+        }
+
+        let mut route_handle: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyRouteChange2(
+                AF_UNSPEC,
+                Some(on_route_change),
+                ctx_ptr,
+                false,
+                &mut route_handle,
+            )
+        } == 0
+            && !route_handle.is_null()
+        {
+            handles.push(NotifyHandle(route_handle));
+        }
+
+        if handles.is_empty() {
+            return None;
+        }
+        Some(Self { handles, ctx })
+    }
+
+    pub fn registered_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    #[cfg(test)]
+    pub fn event_count(&self) -> u64 {
+        self.ctx.events.load(Ordering::Acquire)
+    }
+
+    /// Waits for a single OS network change notification.
+    pub async fn changed(&self) {
+        self.ctx.notify.notified().await;
+    }
+
+    /// Waits for an OS network change notification and coalesces any burst arriving within
+    /// `debounce` into a single wakeup.
+    #[allow(dead_code)]
+    pub async fn wait_debounced(&self, debounce: Duration) {
+        wait_debounced(&self.ctx.notify, debounce).await;
+    }
+}
+
+impl Drop for NetworkChangeWatcher {
+    fn drop(&mut self) {
+        // Cancel every OS callback FIRST; `CancelMibChangeNotify2` blocks until any in-flight
+        // callback finishes, guaranteeing `self.ctx` can be safely dropped afterward.
+        for handle in self.handles.drain(..) {
+            if !handle.0.is_null() {
+                unsafe {
+                    CancelMibChangeNotify2(handle.0);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn on_ip_interface_change(
+    caller_context: *const c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if notification_type == MibInitialNotification || caller_context.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(caller_context as *const WatcherContext) };
+    ctx.signal();
+}
+
+unsafe extern "system" fn on_unicast_ip_change(
+    caller_context: *const c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
+    notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if notification_type == MibInitialNotification || caller_context.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(caller_context as *const WatcherContext) };
+    ctx.signal();
+}
+
+unsafe extern "system" fn on_route_change(
+    caller_context: *const c_void,
+    _row: *const MIB_IPFORWARD_ROW2,
+    notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if notification_type == MibInitialNotification || caller_context.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(caller_context as *const WatcherContext) };
+    ctx.signal();
+}
+
+/// Awaits one notification on `notify`, then drains any follow-up burst arriving within
+/// `debounce` so rapid DHCP/interface/route storms coalesce into one roam pass.
+pub async fn wait_debounced(notify: &Notify, debounce: Duration) {
+    notify.notified().await;
+    if debounce.is_zero() {
+        return;
+    }
+    let timer = tokio::time::sleep(debounce);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut timer => break,
+            _ = notify.notified() => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +802,62 @@ mod tests {
         egress
             .protect_raw(tcp4.as_raw_socket() as usize)
             .expect("IPv4 TCP protect should set IP_UNICAST_IF without failing on multicast opt");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_debounced_coalesces_rapid_burst_into_single_wakeup() {
+        let notify = Arc::new(Notify::new());
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let n_task = notify.clone();
+        let w_task = wakeups.clone();
+        let handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                wait_debounced(&n_task, NETWORK_CHANGE_DEBOUNCE).await;
+                w_task.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+
+        tokio::task::yield_now().await;
+        // Fire a burst of 8 notifications over 70ms (well within the 150ms debounce window).
+        for _ in 0..8 {
+            notify.notify_one();
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            wakeups.load(Ordering::Acquire),
+            0,
+            "must not wake before debounce window elapses"
+        );
+        // Advance past the 150ms debounce window so the single coalesced wakeup completes.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            wakeups.load(Ordering::Acquire),
+            1,
+            "rapid burst must coalesce into exactly one wakeup"
+        );
+
+        // A later distinct event triggers a second wakeup cleanly after another debounce window.
+        notify.notify_one();
+        tokio::task::yield_now().await;
+        tokio::time::advance(NETWORK_CHANGE_DEBOUNCE + Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(wakeups.load(Ordering::Acquire), 2);
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn network_change_watcher_creates_and_drops_cleanly_without_mutating_host() {
+        let watcher = NetworkChangeWatcher::start();
+        if let Some(watcher) = watcher {
+            assert!(watcher.registered_count() >= 1);
+            assert_eq!(watcher.event_count(), 0);
+            drop(watcher);
+        }
     }
 }
