@@ -25,6 +25,7 @@ use xray_core_rs::{Core, OutboundProbeOutcome, StartupProbeOptions};
 pub(crate) mod awg;
 pub use awg::awg_routes;
 mod control;
+mod failover;
 mod filters;
 pub mod journal;
 mod offload;
@@ -342,6 +343,8 @@ pub struct NetworkLifecycle {
     flow_meta: Arc<tun_policy::FlowMetaStore>,
     maintenance: JoinSet<()>,
     probes: JoinSet<()>,
+    failover: failover::FailoverTracker,
+    failover_probe: JoinSet<failover::FailoverProbeOutcome>,
     primary_checks: JoinSet<vpn_ipc::PrimaryCheck>,
     primary_result: Option<(String, vpn_ipc::PrimaryCheck)>,
     selected: Option<String>,
@@ -605,6 +608,8 @@ impl NetworkLifecycle {
             flow_meta: Arc::default(),
             maintenance: JoinSet::new(),
             probes: JoinSet::new(),
+            failover: failover::FailoverTracker::new(),
+            failover_probe: JoinSet::new(),
             primary_checks: JoinSet::new(),
             primary_result: None,
             selected: None,
@@ -1201,6 +1206,8 @@ impl NetworkLifecycle {
         self.tun_policy = active_policy;
         self.selected = candidate.map(str::to_owned);
         self.session = rand::random();
+        self.failover_probe.shutdown().await;
+        self.failover.reset_session();
         self.connected_since = Some(std::time::Instant::now());
         self.refresh_pending = false;
         self.counts.connects += 1;
@@ -1333,6 +1340,8 @@ impl NetworkLifecycle {
         self.restore_fake_ip_cache(&new_core);
 
         self.clear_check().await;
+        self.failover_probe.shutdown().await;
+        self.failover.reset_session();
         // 2. Swap cleanly over the live Wintun adapter (or SystemProxy port).
         if self.uses_wintun() {
             Box::pin(new_core.start()).await.map_err(core_error)?;
@@ -1415,11 +1424,200 @@ impl NetworkLifecycle {
             .as_ref()
             .ok_or_else(|| io::Error::other("network is disconnected"))?;
         if self.selected.as_deref() != Some(outbound) {
+            let (previous_target, affected_groups) =
+                match (self.live.as_deref(), self.config.selector.as_deref()) {
+                    (Some(live), Some(selector)) => (
+                        live.resolve_dns_target(selector),
+                        live.dependent_groups(selector),
+                    ),
+                    _ => (None, std::collections::BTreeSet::new()),
+                };
             Self::check_and_switch(&self.config, core, self.live.as_deref(), outbound).await?;
+            let next_target = match (self.live.as_deref(), self.config.selector.as_deref()) {
+                (Some(live), Some(selector)) => live.resolve_dns_target(selector),
+                _ => None,
+            };
+            if should_clear_direct_offload(previous_target.as_ref(), next_target.as_ref())
+                && let Some(offload) = &self.kernel_offload
+            {
+                offload.clear_all();
+            }
+            let closed = self.close_connections_for_groups(&affected_groups);
+            if closed > 0 {
+                write_service_log("switch", &format!("migrated_active_flows closed={closed}"));
+            }
+            self.failover_probe.abort_all();
+            let snapshot = self
+                .active
+                .as_ref()
+                .map(|core| core.recent_flow_failures(32))
+                .unwrap_or_default();
+            self.failover.reset_on_manual_switch(&snapshot);
             self.selected = Some(outbound.into());
             self.counts.switches += 1;
         }
         Ok(())
+    }
+
+    fn poll_auto_failover(&mut self, now: std::time::Instant) {
+        if !self.connected()
+            || self.rollback_pending
+            || self.route_mode() == vpn_ipc::RouteMode::Direct
+        {
+            return;
+        }
+        let (Some(core), Some(live)) = (self.active.as_ref(), self.live.as_ref()) else {
+            return;
+        };
+        let failures = core.recent_flow_failures(32);
+        let Some((group, active_node)) = live.primary_select_node(self.config.selector.as_deref())
+        else {
+            self.failover.observe(None, &failures, now);
+            return;
+        };
+        if !self.failover.observe(Some(&active_node), &failures, now) {
+            return;
+        }
+        if !self.failover_probe.is_empty() {
+            return;
+        }
+        let Some(health_url) = self
+            .config
+            .health_url
+            .as_deref()
+            .and_then(|u| crate::http::parse_url(u).ok())
+        else {
+            self.failover.enter_cooldown(now, &failures);
+            return;
+        };
+        let candidates =
+            live.failover_candidates(&group, &active_node, failover::MAX_PROBE_CANDIDATES);
+        if candidates.is_empty() {
+            self.failover.enter_cooldown(now, &failures);
+            write_service_log(
+                "auto_failover",
+                &format!("skipped group={group} from={active_node} reason=no_backup_candidates"),
+            );
+            return;
+        }
+        self.failover.mark_probe_started();
+        let session = self.session;
+        let live = live.clone();
+        self.failover_probe.spawn(async move {
+            let probed_count = candidates.len();
+            let mut selected = None;
+            for candidate in candidates {
+                if let Some(delay_ms) = live
+                    .probe_node(
+                        &candidate.node,
+                        &health_url,
+                        failover::FAILOVER_PROBE_TIMEOUT,
+                    )
+                    .await
+                {
+                    selected = Some(failover::FailoverCandidate {
+                        delay_ms: Some(delay_ms),
+                        ..candidate
+                    });
+                    break;
+                }
+            }
+            failover::FailoverProbeOutcome {
+                session,
+                group,
+                from_node: active_node,
+                selected,
+                probed_count,
+            }
+        });
+    }
+
+    pub(crate) fn apply_failover_outcome(
+        &mut self,
+        outcome: failover::FailoverProbeOutcome,
+        now: std::time::Instant,
+    ) -> bool {
+        self.failover.mark_probe_finished();
+        let snapshot = self
+            .active
+            .as_ref()
+            .map(|core| core.recent_flow_failures(32))
+            .unwrap_or_default();
+        if self.session != outcome.session
+            || self.rollback_pending
+            || !self.connected()
+            || self.route_mode() == vpn_ipc::RouteMode::Direct
+        {
+            return false;
+        }
+        let Some(candidate) = outcome.selected else {
+            self.failover.enter_cooldown(now, &snapshot);
+            write_service_log(
+                "auto_failover",
+                &format!(
+                    "aborted group={} from={} reason=all_backups_failed probed={}",
+                    outcome.group, outcome.from_node, outcome.probed_count
+                ),
+            );
+            return false;
+        };
+        let Some(live) = self.live.as_ref() else {
+            return false;
+        };
+        if live
+            .primary_select_node(self.config.selector.as_deref())
+            .as_ref()
+            != Some(&(outcome.group.clone(), outcome.from_node.clone()))
+        {
+            return false;
+        }
+        if failover::FailoverTracker::is_non_proxy_outbound(&candidate.member)
+            || failover::FailoverTracker::is_non_proxy_outbound(&candidate.node)
+            || live.is_direct_node(&candidate.member)
+            || live.is_reject_node(&candidate.member)
+            || live.is_direct_node(&candidate.node)
+            || live.is_reject_node(&candidate.node)
+        {
+            return false;
+        }
+        let Ok(crate::policy::ResolvedTarget::Node(resolved_node)) =
+            live.resolve_member(&outcome.group, &candidate.member)
+        else {
+            return false;
+        };
+        if resolved_node == outcome.from_node
+            || live.is_direct_node(&resolved_node)
+            || live.is_reject_node(&resolved_node)
+        {
+            return false;
+        }
+        let affected_groups = live.dependent_groups(&outcome.group);
+        if live.select(&outcome.group, &candidate.member).is_err() {
+            self.failover.enter_cooldown(now, &snapshot);
+            return false;
+        }
+        self.primary_checks.abort_all();
+        self.primary_result = None;
+        let closed = self.close_connections_for_groups(&affected_groups);
+        if self.config.selector.as_deref() == Some(outcome.group.as_str()) {
+            self.selected = Some(candidate.member.clone());
+        }
+        self.counts.switches += 1;
+        self.failover
+            .on_auto_failover_committed(now, &resolved_node, &snapshot);
+        self.record_with_reason(Operation::Switch, true, Some("auto_failover"));
+        write_service_log(
+            "auto_failover",
+            &format!(
+                "switched group={} from={} to={} member={} delay_ms={:?} closed={closed}",
+                outcome.group,
+                outcome.from_node,
+                resolved_node,
+                candidate.member,
+                candidate.delay_ms
+            ),
+        );
+        true
     }
 
     async fn check_and_switch(
@@ -1473,6 +1671,8 @@ impl NetworkLifecycle {
 
     pub async fn disconnect(&mut self) -> io::Result<()> {
         self.clear_check().await;
+        self.failover_probe.shutdown().await;
+        self.failover.reset_session();
         let stage_guard = ConnectStageGuard::new(ConnectStage::Idle);
         set_connect_stage(ConnectStage::Disconnect);
         let mut first_error: Option<io::Error> = None;
@@ -1670,6 +1870,18 @@ impl NetworkLifecycle {
                         *result = outcome.and_then(Result::ok).unwrap_or(vpn_ipc::PrimaryCheck::Interrupted);
                     }
                 }
+                outcome = self.failover_probe.join_next(), if !self.failover_probe.is_empty() => {
+                    match outcome {
+                        Some(Ok(result)) => {
+                            self.apply_failover_outcome(result, std::time::Instant::now());
+                        }
+                        Some(Err(_)) | None => {
+                            if self.failover_probe.is_empty() {
+                                self.failover.mark_probe_finished();
+                            }
+                        }
+                    }
+                }
                 _ = self.probes.join_next(), if !self.probes.is_empty() => {}
                 request = receive_control(&mut controller) => {
                     match request {
@@ -1732,6 +1944,13 @@ impl NetworkLifecycle {
             };
             if self.connected() && (power_resumed || roamed_index.is_some()) {
                 self.clear_check().await;
+                self.failover_probe.abort_all();
+                let snapshot = self
+                    .active
+                    .as_ref()
+                    .map(|core| core.recent_flow_failures(32))
+                    .unwrap_or_default();
+                self.failover.reset_on_manual_switch(&snapshot);
                 let reason = if power_resumed {
                     "power_resume"
                 } else {
@@ -1793,6 +2012,7 @@ impl NetworkLifecycle {
                 let _ = self.start_refresh();
                 next_refresh = tokio::time::Instant::now() + Duration::from_secs(seconds);
             }
+            self.poll_auto_failover(std::time::Instant::now());
             if manual {
                 continue;
             }
@@ -1998,13 +2218,14 @@ impl NetworkLifecycle {
                     .as_ref()
                     .filter(|_| !self.rollback_pending)
                     .ok_or("no live policy")?;
+                let previous = live.resolve_dns_target(&group);
                 let resolved = live
                     .resolve_member(&group, &member)
                     .map_err(|_| "ineligible group member")?;
-                if let crate::policy::ResolvedTarget::Node(node) = resolved {
+                if let crate::policy::ResolvedTarget::Node(ref node) = resolved {
                     let core = self.active.as_ref().ok_or("network unavailable")?;
                     if let Some(url) = self.config.health_url.clone() {
-                        Self::probe(core, url, tun_policy::node_tag(&node))
+                        Self::probe(core, url, tun_policy::node_tag(node))
                             .await
                             .map_err(|_| "candidate probe failed")?;
                     }
@@ -2012,7 +2233,9 @@ impl NetworkLifecycle {
                 let affected_groups = live.dependent_groups(&group);
                 live.select(&group, &member)
                     .map_err(|_| "could not select member")?;
-                if let Some(offload) = &self.kernel_offload {
+                if should_clear_direct_offload(previous.as_ref(), Some(&resolved))
+                    && let Some(offload) = &self.kernel_offload
+                {
                     offload.clear_all();
                 }
                 let closed = self.close_connections_for_groups(&affected_groups);
@@ -2022,6 +2245,13 @@ impl NetworkLifecycle {
                         &format!("migrated_active_flows closed={closed}"),
                     );
                 }
+                self.failover_probe.abort_all();
+                let snapshot = self
+                    .active
+                    .as_ref()
+                    .map(|core| core.recent_flow_failures(32))
+                    .unwrap_or_default();
+                self.failover.reset_on_manual_switch(&snapshot);
                 if self.config.selector.as_ref() == Some(&group) {
                     self.selected = Some(member);
                 }
@@ -2577,6 +2807,22 @@ fn read_text(path: &Path, max: u64) -> io::Result<String> {
         return Err(io::Error::other("network configuration is too large"));
     }
     String::from_utf8(bytes).map_err(|_| io::Error::other("network configuration is not UTF-8"))
+}
+
+/// Returns `false` when switching between two proxy nodes (where `DIRECT`
+/// kernel offload routes remain valid) and `true` whenever `DIRECT` or an
+/// unknown/unavailable target is involved.
+pub(super) fn should_clear_direct_offload(
+    previous: Option<&crate::policy::ResolvedTarget>,
+    next: Option<&crate::policy::ResolvedTarget>,
+) -> bool {
+    !matches!(
+        (previous, next),
+        (
+            Some(crate::policy::ResolvedTarget::Node(_)),
+            Some(crate::policy::ResolvedTarget::Node(_))
+        )
+    )
 }
 
 fn core_error(_: impl std::fmt::Display) -> io::Error {
@@ -3927,6 +4173,315 @@ rules:
             .unwrap();
         assert_eq!(beta.node.as_deref(), Some("se-01"));
 
+        manager.disconnect().await.unwrap();
+    }
+
+    #[test]
+    fn should_clear_direct_offload_preserves_proxy_to_proxy_and_clears_direct_or_unknown() {
+        use crate::policy::ResolvedTarget::{Direct, Node};
+
+        let nl = Node("NL-01".into());
+        let de = Node("DE-01".into());
+
+        // Switching between two proxy nodes never changes DIRECT offload routes.
+        assert!(!should_clear_direct_offload(Some(&nl), Some(&de)));
+        assert!(!should_clear_direct_offload(Some(&nl), Some(&nl)));
+
+        // Any transition involving DIRECT or unknown targets clears offload routes.
+        assert!(should_clear_direct_offload(Some(&nl), Some(&Direct)));
+        assert!(should_clear_direct_offload(Some(&Direct), Some(&de)));
+        assert!(should_clear_direct_offload(Some(&Direct), Some(&Direct)));
+        assert!(should_clear_direct_offload(None, Some(&de)));
+        assert!(should_clear_direct_offload(Some(&nl), None));
+        assert!(should_clear_direct_offload(None, None));
+    }
+
+    #[tokio::test]
+    async fn switch_and_select_group_migrate_affected_flows_and_preserve_offload_and_flow_meta() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let id = uuid::Uuid::new_v4();
+
+        async fn spawn_mock_vless(id: uuid::Uuid) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 18];
+                        if socket.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        if head[0] != 0 || &head[1..17] != id.as_bytes() {
+                            return;
+                        }
+                        let addon_len = usize::from(head[17]);
+                        if addon_len > 0 {
+                            let mut addon = vec![0u8; addon_len];
+                            if socket.read_exact(&mut addon).await.is_err() {
+                                return;
+                            }
+                        }
+                        let mut cmd_port_atype = [0u8; 4];
+                        if socket.read_exact(&mut cmd_port_atype).await.is_err() {
+                            return;
+                        }
+                        let dst_port = u16::from_be_bytes([cmd_port_atype[1], cmd_port_atype[2]]);
+                        match cmd_port_atype[3] {
+                            1 => {
+                                let mut ip = [0u8; 4];
+                                if socket.read_exact(&mut ip).await.is_err() {
+                                    return;
+                                }
+                            }
+                            2 => {
+                                let Ok(len) = socket.read_u8().await else {
+                                    return;
+                                };
+                                let mut domain = vec![0u8; usize::from(len)];
+                                if socket.read_exact(&mut domain).await.is_err() {
+                                    return;
+                                }
+                            }
+                            3 => {
+                                let mut ip = [0u8; 16];
+                                if socket.read_exact(&mut ip).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        }
+                        if dst_port == 80 {
+                            let mut req = Vec::new();
+                            let mut chunk = [0u8; 256];
+                            loop {
+                                match socket.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        req.extend_from_slice(&chunk[..n]);
+                                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = socket
+                                .write_all(b"\x00\x00HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = socket.write_all(b"\x00\x00ready").await;
+                            let mut sink = [0u8; 64];
+                            loop {
+                                match socket.read(&mut sink).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, task)
+        }
+
+        let (nl_port, nl_task) = spawn_mock_vless(id).await;
+        let (de_port, de_task) = spawn_mock_vless(id).await;
+
+        let direct_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_port = direct_server.local_addr().unwrap().port();
+        let direct_task = tokio::spawn(async move {
+            let (mut sock, _) = direct_server.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            if sock.read_exact(&mut buf).await.is_ok() {
+                let _ = sock.write_all(b"pong").await;
+            }
+            if sock.read_exact(&mut buf).await.is_ok() {
+                let _ = sock.write_all(b"stay").await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            format!(
+                r#"
+proxies:
+  - {{name: NL-01, type: vless, server: 127.0.0.1, port: {nl_port}, uuid: {id}, udp: true}}
+  - {{name: DE-01, type: vless, server: 127.0.0.1, port: {de_port}, uuid: {id}, udp: true}}
+proxy-groups:
+  - {{name: PROXY, type: select, proxies: [NL-01, DE-01, DIRECT]}}
+rules:
+  - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve
+  - MATCH,PROXY
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "selector": "PROXY",
+                "health_url": "http://127.0.0.1:80/generate_204",
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manager.connect(None).await.unwrap();
+
+        // Attach mock offload manager with an active DIRECT /32 route.
+        let mock_offload = Arc::new(offload::MockOffloadBackend::new());
+        let offload_mgr = Arc::new(offload::KernelOffloadManager::with_backend(
+            mock_offload.clone(),
+            Some((
+                42,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+            )),
+            None,
+            Default::default(),
+        ));
+        let direct_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        offload_mgr.offload_ips(&[direct_ip]);
+        assert_eq!(offload_mgr.count(), 1);
+        manager.kernel_offload = Some(offload_mgr.clone());
+
+        let proxy_addr = manager.proxy_address().unwrap();
+
+        // Open a DIRECT connection through the local proxy.
+        let mut direct_client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{direct_port} HTTP/1.1\r\nHost: 127.0.0.1:{direct_port}\r\n\r\n"
+        );
+        direct_client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 64];
+        let n = direct_client.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+        direct_client.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        direct_client.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+
+        // Open a proxied connection through PROXY -> NL-01.
+        let mut proxied_client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        proxied_client
+            .write_all(b"CONNECT proxied.example:443 HTTP/1.1\r\nHost: proxied.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let n = proxied_client.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+        let mut ready = [0u8; 5];
+        proxied_client.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+
+        // Confirm flow_meta recorded both flows.
+        assert!(
+            manager
+                .flow_meta
+                .lookup(true, "proxied.example", 443)
+                .is_some()
+        );
+        assert!(
+            manager
+                .flow_meta
+                .lookup(true, "127.0.0.1", direct_port)
+                .is_some()
+        );
+
+        // Proxy -> Proxy switch() migrates the PROXY flow, keeps DIRECT alive, preserves offload & flow_meta.
+        manager.switch("DE-01").await.unwrap();
+        let mut eof_buf = [0u8; 16];
+        let migrated_read = timeout(Duration::from_secs(2), proxied_client.read(&mut eof_buf))
+            .await
+            .expect("proxied flow should close promptly on switch");
+        assert!(
+            matches!(migrated_read, Ok(0) | Err(_)),
+            "expected proxied flow to be closed after switch, got {migrated_read:?}"
+        );
+
+        // DIRECT flow remains completely undisturbed after Proxy -> Proxy switch.
+        direct_client.write_all(b"more").await.unwrap();
+        let mut stay = [0u8; 4];
+        direct_client.read_exact(&mut stay).await.unwrap();
+        assert_eq!(&stay, b"stay");
+
+        // Offload route and warm flow_meta are preserved across Proxy -> Proxy switch.
+        assert_eq!(offload_mgr.count(), 1);
+        assert_eq!(mock_offload.removals.load(Ordering::Relaxed), 0);
+        assert!(
+            manager
+                .flow_meta
+                .lookup(true, "proxied.example", 443)
+                .is_some()
+        );
+
+        // SelectGroup Proxy -> DIRECT clears offload, preserves flow_meta.
+        manager
+            .apply_control(
+                Control::SelectGroup {
+                    group: "PROXY".into(),
+                    member: "DIRECT".into(),
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(offload_mgr.count(), 0);
+        assert_eq!(mock_offload.removals.load(Ordering::Relaxed), 1);
+        assert!(
+            manager
+                .flow_meta
+                .lookup(true, "proxied.example", 443)
+                .is_some()
+        );
+
+        // SelectGroup DIRECT -> Proxy clears offload so newly-proxied traffic stops bypassing TUN.
+        offload_mgr.offload_ips(&[direct_ip]);
+        assert_eq!(offload_mgr.count(), 1);
+        manager
+            .apply_control(
+                Control::SelectGroup {
+                    group: "PROXY".into(),
+                    member: "NL-01".into(),
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(offload_mgr.count(), 0);
+        assert_eq!(mock_offload.removals.load(Ordering::Relaxed), 2);
+
+        // SelectGroup Proxy -> Proxy preserves offload.
+        offload_mgr.offload_ips(&[direct_ip]);
+        assert_eq!(offload_mgr.count(), 1);
+        manager
+            .apply_control(
+                Control::SelectGroup {
+                    group: "PROXY".into(),
+                    member: "DE-01".into(),
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(offload_mgr.count(), 1);
+        assert_eq!(mock_offload.removals.load(Ordering::Relaxed), 2);
+
+        drop(direct_client);
+        drop(proxied_client);
+        direct_task.await.unwrap();
+        nl_task.abort();
+        de_task.abort();
         manager.disconnect().await.unwrap();
     }
 }

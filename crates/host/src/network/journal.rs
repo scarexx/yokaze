@@ -52,7 +52,9 @@ pub struct Configuration {
     pub dns_ipv6: Vec<Ipv6Addr>,
 }
 
-const FULL_ROUTES: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
+// Split defaults cover IPv4/IPv6 without deleting Windows default rows; `2001::/32`
+// also overrides Teredo's more-specific prefix on longest-prefix-match.
+const FULL_ROUTES: [&str; 5] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", "2001::/32"];
 
 impl MtuChange {
     fn valid(&self) -> bool {
@@ -199,7 +201,7 @@ impl Configuration {
             operations.extend(
                 FULL_ROUTES
                     .into_iter()
-                    .take(if self.full_tun { 4 } else { 2 })
+                    .take(if self.full_tun { 5 } else { 2 })
                     .map(|network| Operation {
                         kind: Kind::Route,
                         network: network.into(),
@@ -1475,6 +1477,88 @@ mod tests {
     }
 
     #[test]
+    fn full_tun_covers_teredo_ipv6_prefix_and_restores_cleanly() {
+        let folder = tempfile::tempdir().unwrap();
+        let full_config = Configuration {
+            full_tun: true,
+            full_ipv4: false,
+            journal: folder.path().join("full-tun.json"),
+            addresses: vec!["198.18.11.2/30".into(), "fd32::2/126".into()],
+            routes: vec![],
+            dns_ipv4: vec!["198.18.11.1".parse().unwrap()],
+            dns_ipv6: vec![],
+        };
+        let full_routes: Vec<String> = full_config
+            .operations()
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.kind == Kind::Route)
+            .map(|op| op.network)
+            .collect();
+        assert_eq!(
+            full_routes,
+            vec!["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", "2001::/32"]
+        );
+
+        let model = Model::default();
+        model
+            .rows
+            .borrow_mut()
+            .insert("203.0.113.0/24".to_owned(), 7);
+        model
+            .rows
+            .borrow_mut()
+            .insert("2001:db8::/32".to_owned(), 9);
+        let mut lease = RouteLease::new(&full_config, 17).unwrap();
+        lease
+            .install_with(&full_config, &model, |_, _| Ok(()))
+            .unwrap();
+        for route in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", "2001::/32"] {
+            assert_eq!(model.rows.borrow().get(route), Some(&42));
+        }
+        let state = super::super::read_json(&full_config.journal, 65536).unwrap();
+        validate_recovery(&full_config, &state, Some(17)).unwrap();
+        lease.restore_with(&model, |_, _| Ok(())).unwrap();
+        assert!(!full_config.journal.exists());
+        assert_eq!(model.rows.borrow().len(), 2);
+        assert_eq!(model.rows.borrow().get("203.0.113.0/24"), Some(&7));
+        assert_eq!(model.rows.borrow().get("2001:db8::/32"), Some(&9));
+
+        let ipv4_only = Configuration {
+            full_tun: false,
+            full_ipv4: true,
+            journal: folder.path().join("full-ipv4.json"),
+            addresses: vec!["198.18.11.2/30".into()],
+            routes: vec![],
+            dns_ipv4: vec!["198.18.11.1".parse().unwrap()],
+            dns_ipv6: vec![],
+        };
+        let ipv4_routes: Vec<String> = ipv4_only
+            .operations()
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.kind == Kind::Route)
+            .map(|op| op.network)
+            .collect();
+        assert_eq!(ipv4_routes, vec!["0.0.0.0/1", "128.0.0.0/1"]);
+
+        let mut v4_lease = RouteLease::new(&ipv4_only, 19).unwrap();
+        v4_lease
+            .install_with(&ipv4_only, &model, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(model.rows.borrow().get("0.0.0.0/1"), Some(&42));
+        assert_eq!(model.rows.borrow().get("128.0.0.0/1"), Some(&42));
+        assert!(!model.rows.borrow().contains_key("2001::/32"));
+        let v4_state = super::super::read_json(&ipv4_only.journal, 65536).unwrap();
+        validate_recovery(&ipv4_only, &v4_state, Some(19)).unwrap();
+        v4_lease.restore_with(&model, |_, _| Ok(())).unwrap();
+        assert!(!ipv4_only.journal.exists());
+        assert_eq!(model.rows.borrow().len(), 2);
+        assert_eq!(model.rows.borrow().get("203.0.113.0/24"), Some(&7));
+        assert_eq!(model.rows.borrow().get("2001:db8::/32"), Some(&9));
+    }
+
+    #[test]
     fn combined_default_routes_are_rejected_before_any_write() {
         let folder = tempfile::tempdir().unwrap();
         for routes in [["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]] {
@@ -1687,6 +1771,7 @@ mod tests {
             (Kind::Route, "128.0.0.0/1"),
             (Kind::Route, "::/1"),
             (Kind::Route, "8000::/1"),
+            (Kind::Route, "2001::/32"),
         ] {
             let op = Operation {
                 kind,

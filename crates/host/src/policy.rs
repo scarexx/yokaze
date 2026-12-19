@@ -34,6 +34,13 @@ pub(crate) enum ResolvedTarget {
     Node(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailoverCandidate {
+    pub member: String,
+    pub node: String,
+    pub delay_ms: Option<u64>,
+}
+
 pub struct Plan {
     pub decision: RouteDecision,
     pub egress: Egress,
@@ -322,6 +329,162 @@ impl LivePolicy {
         self.resolve_target(target, udp)
     }
 
+    fn is_select_group(&self, name: &str) -> bool {
+        self.groups
+            .members()
+            .any(|(group, kind, _, _)| group == name && kind == "select")
+    }
+
+    /// Resolves the primary user-selectable (`select`) proxy group and its currently active
+    /// dialable proxy node. Returns `None` when the primary group is automatic (`url-test` /
+    /// `fallback`) or currently resolves to `DIRECT` / `REJECT` / non-dialable.
+    pub(crate) fn primary_select_node(
+        &self,
+        preferred_selector: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(selector) = preferred_selector
+            && self.groups.contains(selector)
+        {
+            if !self.is_select_group(selector) {
+                return None;
+            }
+            return self
+                .resolve_target(selector, false)
+                .map(|node| (selector.to_owned(), node));
+        }
+        for preferred in ["PROXY", "GLOBAL"] {
+            if self.groups.contains(preferred) {
+                if !self.is_select_group(preferred) {
+                    return None;
+                }
+                return self
+                    .resolve_target(preferred, false)
+                    .map(|node| (preferred.to_owned(), node));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (group, kind, _, _) in self.groups.members() {
+            if !seen.insert(group) || kind != "select" {
+                continue;
+            }
+            if let Some(node) = self.resolve_target(group, false) {
+                return Some((group.to_owned(), node));
+            }
+        }
+        None
+    }
+
+    /// Collects up to `limit` alternative dialable proxy candidates from `group`,
+    /// excluding `active_node`, `DIRECT`, `REJECT`, DNS, and non-dialable entries.
+    /// Ordered by lowest measured `delay_ms` first, then original group order.
+    pub(crate) fn failover_candidates(
+        &self,
+        group: &str,
+        active_node: &str,
+        limit: usize,
+    ) -> Vec<FailoverCandidate> {
+        if limit == 0 || !self.is_select_group(group) {
+            return Vec::new();
+        }
+        let health = self.health.read().expect("group health lock");
+        let current = self.selections.read().expect("group selection lock");
+        struct Entry {
+            member: String,
+            node: String,
+            delay_ms: Option<u64>,
+            order: usize,
+            direct_member: bool,
+        }
+        let mut by_node: BTreeMap<String, Entry> = BTreeMap::new();
+        let mut order = 0usize;
+        for (grp, kind, member, _) in self.groups.members() {
+            if grp != group || kind != "select" {
+                continue;
+            }
+            let idx = order;
+            order += 1;
+            if member == active_node
+                || self.is_direct_node(member)
+                || self.is_reject_node(member)
+                || self.is_dns_node(member)
+            {
+                continue;
+            }
+            let Some(node) = self.groups.resolve(member, &current, &health.0, &health.1) else {
+                continue;
+            };
+            if node == active_node
+                || self.is_direct_node(node)
+                || self.is_reject_node(node)
+                || self.is_dns_node(node)
+                || !self.relays.contains_key(node)
+            {
+                continue;
+            }
+            let delay_ms = health
+                .0
+                .get(group)
+                .and_then(|sample| sample.get(node).copied())
+                .or_else(|| {
+                    health
+                        .0
+                        .values()
+                        .filter_map(|sample| sample.get(node).copied())
+                        .min()
+                });
+            let direct_member = !self.groups.contains(member);
+            match by_node.get_mut(node) {
+                Some(existing) => {
+                    if !existing.direct_member && direct_member {
+                        existing.member = member.to_owned();
+                        existing.direct_member = true;
+                    }
+                    if let Some(d) = delay_ms {
+                        existing.delay_ms = Some(existing.delay_ms.map_or(d, |cur| cur.min(d)));
+                    }
+                }
+                None => {
+                    by_node.insert(
+                        node.to_owned(),
+                        Entry {
+                            member: member.to_owned(),
+                            node: node.to_owned(),
+                            delay_ms,
+                            order: idx,
+                            direct_member,
+                        },
+                    );
+                }
+            }
+        }
+        let mut ranked: Vec<Entry> = by_node.into_values().collect();
+        ranked.sort_by_key(|entry| {
+            (
+                entry.delay_ms.is_none(),
+                entry.delay_ms.unwrap_or(u64::MAX),
+                entry.order,
+            )
+        });
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|entry| FailoverCandidate {
+                member: entry.member,
+                node: entry.node,
+                delay_ms: entry.delay_ms,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_health_for_test(&self, group: &str, sample: BTreeMap<String, u64>) {
+        self.health
+            .write()
+            .expect("group health lock")
+            .0
+            .insert(group.to_owned(), sample);
+    }
+
     pub(crate) fn resolve_target(&self, target: &str, udp: bool) -> Option<String> {
         let health = self.health.read().ok()?;
         let current = self.selections.read().ok()?;
@@ -605,6 +768,35 @@ impl LivePolicy {
             });
         }
         while jobs.join_next().await.is_some() {}
+    }
+
+    /// Probes a single dialable proxy relay with a bounded timeout.
+    /// Never probes or falls back to `DIRECT`, `REJECT`, or `DNS`.
+    pub(crate) async fn probe_node(&self, node: &str, url: &Url, timeout: Duration) -> Option<u64> {
+        if self.is_direct_node(node) || self.is_reject_node(node) || self.is_dns_node(node) {
+            return None;
+        }
+        let relay = self.relays.get(node)?;
+        let start = Instant::now();
+        let response = tokio::time::timeout(
+            timeout,
+            http::fetch(
+                url,
+                Some(relay),
+                self.protection.as_ref(),
+                self.bootstrap_resolver.as_deref(),
+                None,
+                None,
+                64 * 1024,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        response
+            .status
+            .is_success()
+            .then(|| start.elapsed().as_millis() as u64)
     }
 
     /// Test only the resolved proxy relay. Never retry through a direct connection.

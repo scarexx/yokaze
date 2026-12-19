@@ -222,9 +222,10 @@ impl NetworkLifecycle {
             .map_err(|_| "connection no longer active")
     }
 
-    /// Selectively closes active connections whose matched routing target belongs to one
-    /// of `affected_groups`, so switching a proxy group migrates its traffic immediately
-    /// without dropping unrelated games, voice calls, or direct flows.
+    /// Selectively closes live (`Active` and `Opening`) connections whose matched routing
+    /// target belongs to one of `affected_groups`, so switching a proxy group or failing over
+    /// migrates its traffic immediately without dropping unrelated games, voice calls, or
+    /// direct flows.
     pub(super) fn close_connections_for_groups(
         &self,
         affected_groups: &std::collections::BTreeSet<String>,
@@ -245,7 +246,10 @@ impl NetworkLifecycle {
             }
             for conn in &page.connections {
                 cursor = cursor.max(conn.id.get());
-                if conn.state != ConnectionState::Active {
+                if !matches!(
+                    conn.state,
+                    ConnectionState::Active | ConnectionState::Opening
+                ) {
                     continue;
                 }
                 active_ids.insert(conn.id.get());
