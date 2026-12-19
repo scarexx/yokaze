@@ -174,6 +174,7 @@ pub(crate) struct Ui {
     quick: Vec<(String, String)>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
     window_visible: Arc<AtomicBool>,
+    opening_window: bool,
     single_instance: Option<SingleInstanceGuard>,
     status: Option<ControlStatus>,
     visible: bool,
@@ -636,6 +637,7 @@ impl Ui {
             quick: vec![],
             jobs,
             window_visible,
+            opening_window: false,
             single_instance,
             status: None,
             visible: false,
@@ -2447,6 +2449,14 @@ fn acquire_single_instance() -> (
     }
 }
 
+fn quit_mode_for_tray(has_tray: bool) -> gpui::QuitMode {
+    if has_tray {
+        gpui::QuitMode::Explicit
+    } else {
+        gpui::QuitMode::LastWindowClosed
+    }
+}
+
 pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
     ui.read(cx).window_visible.store(true, Ordering::Relaxed);
     if let Some(existing) = cx.windows().first().copied() {
@@ -2456,9 +2466,16 @@ pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
         });
         return;
     }
+    if ui.read(cx).opening_window {
+        return;
+    }
+    ui.update(cx, |ui, _| {
+        ui.opening_window = true;
+    });
     let ui_entity = ui.clone();
+    let ui_for_task = ui.clone();
     let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-    cx.open_window(
+    let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.), px(580.))),
@@ -2489,8 +2506,20 @@ pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
             w.activate_window();
             ui_entity
         },
-    )
-    .detach_and_log_err(cx);
+    );
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let failed = open_task.await.is_err();
+        cx.update(|cx| {
+            let no_windows = cx.windows().is_empty();
+            ui_for_task.update(cx, |ui, _| {
+                ui.opening_window = false;
+                if failed && no_windows {
+                    ui.window_visible.store(false, Ordering::Relaxed);
+                }
+            });
+        });
+    })
+    .detach();
     cx.activate(true);
 }
 
@@ -2551,6 +2580,7 @@ fn main() {
     let start_minimized = args.minimized && is_primary_interactive;
     gpui_platform::application().run(move |cx: &mut App| {
         let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, single_instance_guard, cx));
+        cx.set_quit_mode(quit_mode_for_tray(ui.read(cx).tray.is_some()));
         if !start_minimized || ui.read(cx).tray.is_none() {
             open_or_activate_window(cx, &ui);
         } else {
@@ -2599,9 +2629,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Plan, build_connect_controls, collect_available_servers};
+    use super::{
+        Args, Plan, build_connect_controls, collect_available_servers, quit_mode_for_tray,
+    };
     use clap::Parser as _;
     use vpn_ipc::{AppRule, Control, RouteMode};
+
+    #[test]
+    fn quit_mode_stays_explicit_while_tray_is_attached() {
+        assert_eq!(quit_mode_for_tray(true), gpui::QuitMode::Explicit);
+        assert_eq!(quit_mode_for_tray(false), gpui::QuitMode::LastWindowClosed);
+    }
 
     #[test]
     fn collects_leaf_servers_prioritizing_primary_selector_and_resolved_exit() {
