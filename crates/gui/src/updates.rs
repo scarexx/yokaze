@@ -2,8 +2,9 @@
 //! Never infer trust, GitHub authorization or progress from UI state.
 use super::*;
 use vpn_updater::{
-    Channel, DeviceAuthorization, UpdateCommand, UpdatePort, UpdateRequest, UpdateSettings,
-    UpdateSnapshot, UpdateState, release_update_port,
+    Channel, DeviceAuthorization, Provisioning, UpdateCommand, UpdatePort, UpdateRequest,
+    UpdateSettings, UpdateSnapshot, UpdateState, release_update_port,
+    release_update_port_with_config,
 };
 
 pub(crate) type UpdateSender = std::sync::mpsc::SyncSender<UpdateRequest>;
@@ -46,16 +47,29 @@ fn poll(s: &UpdateSnapshot) -> bool {
     )
 }
 
-// No ordinary IPC commands are accepted here. The concrete production port is
-// offline/fail-closed. A backend must make dispatch nonblocking w.r.t. long jobs
-// so cancellation and authoritative state sampling can continue on this worker.
+// No ordinary IPC commands are accepted here. When unprovisioned, the concrete
+// production port is offline/fail-closed. When provisioned, the backend makes
+// dispatch nonblocking w.r.t. long jobs so cancellation and authoritative state
+// sampling continue smoothly on this worker.
+#[cfg(test)]
 fn run_worker(
     port: &mut dyn UpdatePort,
     requests: std::sync::mpsc::Receiver<UpdateRequest>,
     events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) {
+    run_worker_with(port, requests, events, |_| {});
+}
+
+fn run_worker_with(
+    port: &mut dyn UpdatePort,
+    requests: std::sync::mpsc::Receiver<UpdateRequest>,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    mut on_settings: impl FnMut(&UpdateSettings),
+) {
     use std::{sync::mpsc::RecvTimeoutError, time::Duration};
     let mut previous = port.snapshot();
+    let mut saved_settings = previous.settings.clone();
+    let mut fast_poll_until: Option<Instant> = None;
     if events
         .send(Event::Update(UpdateEvent::Snapshot(previous.clone())))
         .is_err()
@@ -63,16 +77,24 @@ fn run_worker(
         return;
     }
     loop {
-        let request = if poll(&previous) {
-            requests.recv_timeout(Duration::from_millis(500))
-        } else {
+        let request = if previous.state == UpdateState::Unavailable {
             requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else if poll(&previous) || fast_poll_until.is_some_and(|until| Instant::now() < until) {
+            requests.recv_timeout(Duration::from_millis(200))
+        } else {
+            requests.recv_timeout(Duration::from_millis(1000))
         };
         match request {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
                 let snapshot = port.snapshot();
                 if snapshot != previous {
+                    if snapshot.state != UpdateState::Unavailable
+                        && snapshot.settings != saved_settings
+                    {
+                        saved_settings = snapshot.settings.clone();
+                        on_settings(&saved_settings);
+                    }
                     if events
                         .send(Event::Update(UpdateEvent::Snapshot(snapshot.clone())))
                         .is_err()
@@ -85,11 +107,20 @@ fn run_worker(
             Ok(request) => {
                 let id = request.operation_id;
                 let current = port.snapshot();
-                let snapshot = if still_allowed(&current, &request) {
+                let allowed = still_allowed(&current, &request);
+                let snapshot = if allowed {
                     port.dispatch(request)
                 } else {
                     current
                 };
+                if allowed && snapshot.state != UpdateState::Unavailable {
+                    fast_poll_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+                if snapshot.state != UpdateState::Unavailable && snapshot.settings != saved_settings
+                {
+                    saved_settings = snapshot.settings.clone();
+                    on_settings(&saved_settings);
+                }
                 previous = snapshot.clone();
                 if events
                     .send(Event::Update(UpdateEvent::Reply(id, snapshot)))
@@ -109,8 +140,17 @@ pub(super) fn start_worker(
     std::thread::Builder::new()
         .name("yokaze-updater".into())
         .spawn(move || {
-            let mut port = release_update_port();
-            run_worker(port.as_mut(), receiver, events);
+            let mut port = if Provisioning::release().is_some() {
+                crate::update_apply::reconcile_incomplete_transactions();
+                release_update_port_with_config(Some(
+                    crate::update_host::build_release_port_config(),
+                ))
+            } else {
+                release_update_port()
+            };
+            run_worker_with(port.as_mut(), receiver, events, |settings| {
+                let _ = crate::update_host::save_update_settings(settings);
+            });
         })
         .ok()?;
     Some(sender)
@@ -873,13 +913,13 @@ impl Ui {
 mod tests {
     use super::{
         DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, copy, progress, run_worker,
-        still_allowed, valid_device_code, version_label,
+        run_worker_with, still_allowed, valid_device_code, version_label,
     };
     use crate::worker::Event;
     use std::time::Instant;
     use vpn_updater::{
-        DeviceAuthorization, UpdateActions, UpdateCommand, UpdatePort, UpdateRequest,
-        UpdateSnapshot, UpdateState,
+        Channel, DeviceAuthorization, UpdateActions, UpdateCommand, UpdatePort, UpdateRequest,
+        UpdateSettings, UpdateSnapshot, UpdateState,
     };
 
     #[test]
@@ -1075,5 +1115,115 @@ mod tests {
             assert!(ru.insert(copy(state, false).0));
             assert!(en.insert(copy(state, true).0));
         }
+    }
+
+    #[test]
+    fn live_worker_polls_async_transitions_and_persists_confirmed_settings() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct AsyncPort {
+            state: Arc<Mutex<UpdateSnapshot>>,
+        }
+        impl UpdatePort for AsyncPort {
+            fn snapshot(&self) -> UpdateSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+            fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot {
+                let mut s = self.state.lock().unwrap();
+                s.operation_id = request.operation_id;
+                let reply = s.clone();
+                let shared = Arc::clone(&self.state);
+                match request.command {
+                    UpdateCommand::Check => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let mut s = shared.lock().unwrap();
+                            s.state = UpdateState::Available;
+                            s.target_version = Some("0.2.0-rc.3".into());
+                        });
+                    }
+                    UpdateCommand::Configure(next) => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let mut s = shared.lock().unwrap();
+                            s.settings = next;
+                        });
+                    }
+                    _ => {}
+                }
+                reply
+            }
+        }
+
+        let initial = UpdateSnapshot {
+            state: UpdateState::NeverChecked,
+            actions: UpdateActions {
+                check: true,
+                configure: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut port = AsyncPort {
+            state: Arc::new(Mutex::new(initial)),
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let saved = Arc::new(Mutex::new(Vec::<UpdateSettings>::new()));
+        let saved_cb = Arc::clone(&saved);
+        let handle = std::thread::spawn(move || {
+            run_worker_with(&mut port, receiver, events, move |s| {
+                saved_cb.lock().unwrap().push(s.clone());
+            });
+        });
+
+        // Initial snapshot
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.state == UpdateState::NeverChecked
+        ));
+
+        // Non-blocking Check returns NeverChecked ack, then async thread publishes Available.
+        sender
+            .send(UpdateRequest {
+                operation_id: 1,
+                command: UpdateCommand::Check,
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Reply(1, s)) if s.state == UpdateState::NeverChecked
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.state == UpdateState::Available
+        ));
+
+        // Async Configure persists settings once confirmed in snapshot.
+        let desired = UpdateSettings {
+            auto_check: false,
+            background_download: false,
+            install_on_startup: true,
+            channel: Channel::Stable,
+        };
+        sender
+            .send(UpdateRequest {
+                operation_id: 2,
+                command: UpdateCommand::Configure(desired.clone()),
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Reply(2, _))
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.settings == desired
+        ));
+
+        drop(sender);
+        handle.join().unwrap();
+        assert_eq!(saved.lock().unwrap().as_slice(), &[desired]);
     }
 }

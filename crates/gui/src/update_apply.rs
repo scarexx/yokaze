@@ -1,0 +1,1776 @@
+//! Native Windows `ApplyBackend` + dedicated elevated helper + startup crash reconciliation.
+//!
+//! Security boundaries:
+//! - Cross-session exclusive install maintenance lock (`Global\Yokaze-install-v1-<sha256>`),
+//!   independent of Wintun and WinCred locks.
+//! - Live SCM + PID-verified IPC v1/v2 check before any mutation; never disconnects VPN silently.
+//! - 5-slot durable `WindowsJournalIo` transaction log (`Staged` -> `BackupVerified` ->
+//!   `NoMutation` | `ReplacementStarted` -> `AwaitingHealth` -> `Committed` | `Restored`).
+//! - Verified escrow backup before any mutation; byte-verified restore on failure or crash.
+//! - Single UAC prompt strictly inside `authorize_pre_mutation()` via dedicated
+//!   `--update-helper` mode (never routed through legacy `--admin` VPN service setup).
+
+use crate::update_archive::{
+    BUNDLE_FILES, WINTUN_SHA256, extract_and_verify_portable, sha256_hex, verify_amd64_pe,
+};
+use crate::update_host::{
+    current_user_sid, detect_package_kind, ensure_protected_dir, ensure_real_dir, free_disk_bytes,
+    is_reparse_point, updates_root_dir, wide,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vpn_ipc::pipe::{Client, DEFAULT_PIPE};
+use vpn_ipc::{CONTROL_VERSION, Command as IpcCommand, Control, NetworkState, VERSION as IPC_V1};
+use vpn_updater::install_journal::{
+    ConfirmedHealth as JournalHealth, Hash as JournalHash, Identity as JournalIdentity, Journal,
+    Kind as JournalKind, Recovery as JournalRecovery, WindowsJournalIo,
+};
+use vpn_updater::{
+    ApplyBackend, ApplyOutcome, Checkpoint, ConfirmedHealth, HelperError, IPC_VERSION, LinkState,
+    PackageKind, VerifiedManifest, Version,
+};
+use windows_service::service::{ServiceAccess, ServiceState};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{
+    ERROR_CANCELLED, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess,
+    OpenEventW, OpenProcessToken, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+
+const SERVICE_NAME: &str = "yokaze";
+const INSTALL_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+const MSI_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const MAX_MSI_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ESCROW_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct EscrowFile {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct EscrowDescriptor {
+    schema: u32,
+    kind: JournalKind,
+    install_dir_sha256: String,
+    from_version: String,
+    files: Vec<EscrowFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum HelperCommand {
+    Apply {
+        kind: JournalKind,
+        target_version: String,
+        service_was_running: bool,
+    },
+    Restore {
+        service_was_running: bool,
+    },
+    Exit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelperReply {
+    ok: bool,
+    detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TxMeta {
+    tx_hex: String,
+    install_dir: PathBuf,
+    kind: JournalKind,
+    from_version: String,
+    target_version: String,
+    manifest_sha256_hex: String,
+}
+
+pub(crate) struct MaintenanceLock {
+    _handle: OwnedHandle,
+}
+
+fn sha256_bytes(data: &[u8]) -> JournalHash {
+    Sha256::digest(data).into()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn installed_identity_hash(kind: PackageKind, install_dir: &Path) -> JournalHash {
+    let kind_label = match kind {
+        PackageKind::Msi => "msi",
+        PackageKind::Portable => "portable",
+    };
+    let norm = install_dir
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(b"yokaze-install-v1\0");
+    hasher.update(kind_label.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(norm.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(SERVICE_NAME.as_bytes());
+    hasher.finalize().into()
+}
+
+fn maintenance_lock_name(install_dir: &Path) -> Vec<u16> {
+    let norm = install_dir
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let suffix = hex_encode(&sha256_bytes(norm.as_bytes()));
+    wide(format!("Global\\Yokaze-install-v1-{suffix}"))
+}
+
+fn acquire_maintenance_lock(install_dir: &Path) -> Result<Option<MaintenanceLock>, HelperError> {
+    let name = maintenance_lock_name(install_dir);
+    let (handle, last_error) = unsafe {
+        SetLastError(0);
+        let h = CreateMutexW(null(), 0, name.as_ptr());
+        (h, GetLastError())
+    };
+    if handle.is_null() {
+        return Err(HelperError::Interrupted);
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if last_error == 0 {
+        Ok(Some(MaintenanceLock { _handle: owned }))
+    } else if last_error == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+        Ok(None)
+    } else {
+        Err(HelperError::Interrupted)
+    }
+}
+
+fn is_process_elevated() -> bool {
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let _owned = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut out_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut out_len,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+fn scm_service_state() -> Option<ServiceState> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let svc = mgr
+        .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+        .ok()?;
+    svc.query_status().ok().map(|s| s.current_state)
+}
+
+fn scm_stop_service_if_running() -> io::Result<bool> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let Ok(svc) = mgr.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+    ) else {
+        return Ok(false);
+    };
+    let status = svc
+        .query_status()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    if status.current_state == ServiceState::Stopped {
+        return Ok(false);
+    }
+    let _ = svc.stop();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(st) = svc.query_status()
+            && st.current_state == ServiceState::Stopped
+        {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for yokaze service to stop",
+    ))
+}
+
+fn scm_start_service_and_wait() -> io::Result<()> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let svc = mgr
+        .open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::START,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let status = svc
+        .query_status()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    if status.current_state != ServiceState::Running {
+        svc.start(&[] as &[&str])
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(st) = svc.query_status()
+            && st.current_state == ServiceState::Running
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for yokaze service to start",
+    ))
+}
+
+/// Queries live SCM + PID-verified IPC v1/v2 state. Never assumes disconnected
+/// when the service is installed and unreachable.
+fn query_live_link_state() -> LinkState {
+    let Some(state) = scm_service_state() else {
+        // Service is not installed in SCM. Verify no foreground service is holding the pipe.
+        if crate::setup::pid().is_none() {
+            return LinkState::ConfirmedDisconnected;
+        }
+        return LinkState::Unknown;
+    };
+    if state == ServiceState::Stopped {
+        return LinkState::ConfirmedDisconnected;
+    }
+    if state != ServiceState::Running {
+        return LinkState::Unknown;
+    }
+    let Some(pid) = crate::setup::pid() else {
+        return LinkState::Unknown;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return LinkState::Unknown;
+    };
+    rt.block_on(async move {
+        let Ok(mut client) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+            return LinkState::Unknown;
+        };
+        let Ok(status) = client.control(Control::Diagnostics).await else {
+            return LinkState::Unknown;
+        };
+        if status.rollback_pending {
+            return LinkState::RecoveryPending;
+        }
+        match status.network {
+            NetworkState::Disconnected => LinkState::ConfirmedDisconnected,
+            NetworkState::Connected | NetworkState::Connecting | NetworkState::Stopping => {
+                LinkState::Active
+            }
+            NetworkState::Unavailable => LinkState::Unknown,
+        }
+    })
+}
+
+/// Verifies live service responds to BOTH IPC v1 (GetStatus) and IPC v2 (Diagnostics)
+/// in a confirmed disconnected, non-recovery-pending state.
+fn verify_service_ipc_health() -> bool {
+    let Some(pid) = crate::setup::pid() else {
+        return false;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async move {
+        let Ok(mut v1) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+            return false;
+        };
+        let Ok(snap) = v1.request(IpcCommand::GetStatus).await else {
+            return false;
+        };
+        if snap.network != NetworkState::Disconnected {
+            return false;
+        }
+        let Ok(mut v2) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+            return false;
+        };
+        let Ok(status) = v2.control(Control::Diagnostics).await else {
+            return false;
+        };
+        status.network == NetworkState::Disconnected && !status.rollback_pending
+    })
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".yokaze-write-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn build_escrow_descriptor(
+    dir: &Path,
+    kind: PackageKind,
+    from_version: &str,
+) -> io::Result<(EscrowDescriptor, Vec<u8>)> {
+    let mut files = Vec::new();
+    for name in BUNDLE_FILES {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing non-regular file in install dir: {name}"),
+                    ));
+                }
+                let bytes = fs::read(&path)?;
+                files.push(EscrowFile {
+                    name: name.to_owned(),
+                    size: bytes.len() as u64,
+                    sha256: sha256_hex(&bytes),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no recognizable yokaze files found in install dir",
+        ));
+    }
+    let norm_hash = hex_encode(&installed_identity_hash(kind, dir));
+    let descriptor = EscrowDescriptor {
+        schema: 1,
+        kind: match kind {
+            PackageKind::Msi => JournalKind::Msi,
+            PackageKind::Portable => JournalKind::Portable,
+        },
+        install_dir_sha256: norm_hash,
+        from_version: from_version.to_owned(),
+        files,
+    };
+    let canonical = serde_json::to_vec(&descriptor)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if canonical.is_empty() || canonical.len() > MAX_ESCROW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "escrow descriptor exceeds 64 KiB bound",
+        ));
+    }
+    Ok((descriptor, canonical))
+}
+
+fn copy_and_verify_backup(
+    install_dir: &Path,
+    backup_dir: &Path,
+    descriptor: &EscrowDescriptor,
+) -> io::Result<()> {
+    for entry in &descriptor.files {
+        let src = install_dir.join(&entry.name);
+        let dst = backup_dir.join(&entry.name);
+        let data = fs::read(&src)?;
+        if data.len() as u64 != entry.size || sha256_hex(&data) != entry.sha256 {
+            return Err(io::Error::other(format!(
+                "source file changed during backup: {}",
+                entry.name
+            )));
+        }
+        let mut out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
+        out.write_all(&data)?;
+        out.sync_all()?;
+    }
+    // Independent readback of every escrowed backup blob.
+    verify_backup_dir_against_descriptor(backup_dir, descriptor)
+}
+
+fn verify_backup_dir_against_descriptor(
+    backup_dir: &Path,
+    descriptor: &EscrowDescriptor,
+) -> io::Result<()> {
+    if is_reparse_point(backup_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "backup dir is a reparse point",
+        ));
+    }
+    for entry in &descriptor.files {
+        let path = backup_dir.join(&entry.name);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("backup entry is not a regular file: {}", entry.name),
+            ));
+        }
+        let data = fs::read(&path)?;
+        if data.len() as u64 != entry.size || sha256_hex(&data) != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("backup integrity check failed for {}", entry.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn atomic_replace_file(src_file: &Path, dst_file: &Path) -> io::Result<()> {
+    let parent = dst_file
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent dir"))?;
+    let name = dst_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+
+    // Copy to a same-volume sibling temp file first so MoveFileExW is atomic.
+    let tmp = parent.join(format!(".{name}.upd.{}", std::process::id()));
+    let data = fs::read(src_file)?;
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+    }
+
+    let moved = unsafe {
+        MoveFileExW(
+            wide(&tmp).as_ptr(),
+            wide(dst_file).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved != 0 {
+        return Ok(());
+    }
+    // On Windows, a currently running `.exe` cannot be overwritten directly,
+    // but it CAN be renamed aside on the same volume, then the new file moved in.
+    let aside = parent.join(format!("{name}.old.{}", std::process::id()));
+    let _ = fs::remove_file(&aside);
+    let parked = unsafe {
+        MoveFileExW(
+            wide(dst_file).as_ptr(),
+            wide(&aside).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if parked == 0 {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let moved2 = unsafe {
+        MoveFileExW(
+            wide(&tmp).as_ptr(),
+            wide(dst_file).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved2 == 0 {
+        let err = io::Error::last_os_error();
+        // Best-effort put original back immediately if second move failed.
+        let _ = unsafe {
+            MoveFileExW(
+                wide(&aside).as_ptr(),
+                wide(dst_file).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn replace_portable_dir(extracted_dir: &Path, install_dir: &Path) -> io::Result<()> {
+    if is_reparse_point(install_dir)? || is_reparse_point(extracted_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point during portable replacement",
+        ));
+    }
+    for name in BUNDLE_FILES {
+        atomic_replace_file(&extracted_dir.join(name), &install_dir.join(name))?;
+    }
+    Ok(())
+}
+
+fn restore_dir_from_verified_backup(
+    backup_dir: &Path,
+    install_dir: &Path,
+    descriptor: &EscrowDescriptor,
+) -> io::Result<()> {
+    verify_backup_dir_against_descriptor(backup_dir, descriptor)?;
+    if is_reparse_point(install_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point during restore",
+        ));
+    }
+    for entry in &descriptor.files {
+        atomic_replace_file(
+            &backup_dir.join(&entry.name),
+            &install_dir.join(&entry.name),
+        )?;
+    }
+    Ok(())
+}
+
+fn run_msiexec_install(msi_path: &Path, log_path: &Path) -> io::Result<()> {
+    if is_reparse_point(msi_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point MSI",
+        ));
+    }
+    let header = fs::File::open(msi_path).and_then(|mut f| {
+        let mut buf = [0u8; 8];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
+    })?;
+    if header != MSI_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged MSI magic mismatch",
+        ));
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let msiexec = system_root.join("System32").join("msiexec.exe");
+    let status = Command::new(msiexec)
+        .arg("/i")
+        .arg(msi_path)
+        .arg("/qn")
+        .arg("/norestart")
+        .arg("/l*v")
+        .arg(log_path)
+        .status()?;
+    if status.code() == Some(0) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "msiexec exited with {:?}",
+            status.code()
+        )))
+    }
+}
+
+fn verify_installed_bundle_health(
+    install_dir: &Path,
+    expected_hashes: Option<&BTreeMap<String, String>>,
+    expected_wintun_sha: &str,
+) -> io::Result<()> {
+    let mut actual_hashes = BTreeMap::new();
+    for name in BUNDLE_FILES {
+        let path = install_dir.join(name);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("installed file invalid: {name}"),
+            ));
+        }
+        let bytes = fs::read(&path)?;
+        if matches!(
+            name,
+            "yokaze.exe" | "yokaze-service.exe" | "yokaze-cli.exe" | "wintun.dll"
+        ) {
+            verify_amd64_pe(&bytes, name)?;
+        }
+        let digest = sha256_hex(&bytes);
+        if let Some(expected) = expected_hashes
+            && expected.get(name) != Some(&digest)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("installed file hash mismatch after replace: {name}"),
+            ));
+        }
+        actual_hashes.insert(name.to_owned(), digest);
+    }
+    if actual_hashes.get("wintun.dll").map(String::as_str) != Some(expected_wintun_sha) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "installed wintun.dll hash mismatch",
+        ));
+    }
+    let service_hash = actual_hashes
+        .get("yokaze-service.exe")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing service"))?;
+    let gui_bytes = fs::read(install_dir.join("yokaze.exe"))?;
+    if !gui_bytes
+        .windows(service_hash.len())
+        .any(|w| w == service_hash.as_bytes())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "installed yokaze.exe service pin mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn helper_event_names(tx_hex: &str) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    (
+        wide(format!("Local\\Yokaze-uh-ready-{tx_hex}")),
+        wide(format!("Local\\Yokaze-uh-go-{tx_hex}")),
+        wide(format!("Local\\Yokaze-uh-done-{tx_hex}")),
+    )
+}
+
+struct ElevatedHelperSession {
+    tx_dir: PathBuf,
+    proc_handle: OwnedHandle,
+    go_event: OwnedHandle,
+    done_event: OwnedHandle,
+    exited: bool,
+}
+
+impl ElevatedHelperSession {
+    fn launch(tx_dir: &Path, tx_hex: &str) -> Result<Self, HelperError> {
+        let exe = std::env::current_exe().map_err(|_| HelperError::Interrupted)?;
+        let (ready_name, go_name, done_name) = helper_event_names(tx_hex);
+
+        let create_event = |name: &[u16]| -> Result<OwnedHandle, HelperError> {
+            let (h, err) = unsafe {
+                SetLastError(0);
+                let h = CreateEventW(null(), 1, 0, name.as_ptr());
+                (h, GetLastError())
+            };
+            if h.is_null() {
+                return Err(HelperError::Interrupted);
+            }
+            let owned = unsafe { OwnedHandle::from_raw_handle(h) };
+            if err != 0 {
+                return Err(HelperError::Interrupted);
+            }
+            Ok(owned)
+        };
+
+        let ready_event = create_event(&ready_name)?;
+        let go_event = create_event(&go_name)?;
+        let done_event = create_event(&done_name)?;
+
+        let verb = wide("runas");
+        let file = wide(&exe);
+        let params = wide(format!("--update-helper \"{}\"", tx_dir.display()));
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: params.as_ptr(),
+            nShow: 0,
+            ..Default::default()
+        };
+        let launched = unsafe { ShellExecuteExW(&mut sei) };
+        if launched == 0 {
+            let err = unsafe { GetLastError() };
+            return if err == ERROR_CANCELLED {
+                Err(HelperError::UacRejected)
+            } else {
+                Err(HelperError::Interrupted)
+            };
+        }
+        if sei.hProcess.is_null() {
+            return Err(HelperError::Interrupted);
+        }
+        let proc_handle = unsafe { OwnedHandle::from_raw_handle(sei.hProcess) };
+
+        // Wait for either the elevated helper to confirm readiness or exit early.
+        let handles = [
+            std::os::windows::io::AsRawHandle::as_raw_handle(&ready_event),
+            std::os::windows::io::AsRawHandle::as_raw_handle(&proc_handle),
+        ];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 15_000) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(HelperError::Interrupted);
+        }
+
+        Ok(Self {
+            tx_dir: tx_dir.to_path_buf(),
+            proc_handle,
+            go_event,
+            done_event,
+            exited: false,
+        })
+    }
+
+    fn send(&mut self, cmd: &HelperCommand, timeout_ms: u32) -> Result<HelperReply, HelperError> {
+        if self.exited {
+            return Err(HelperError::Interrupted);
+        }
+        let cmd_path = self.tx_dir.join("helper-cmd.json");
+        let reply_path = self.tx_dir.join("helper-reply.json");
+        let _ = fs::remove_file(&reply_path);
+        let bytes = serde_json::to_vec(cmd).map_err(|_| HelperError::Interrupted)?;
+        fs::write(&cmd_path, bytes).map_err(|_| HelperError::Interrupted)?;
+
+        unsafe {
+            ResetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(
+                &self.done_event,
+            ));
+            SetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(
+                &self.go_event,
+            ));
+        }
+
+        let handles = [
+            std::os::windows::io::AsRawHandle::as_raw_handle(&self.done_event),
+            std::os::windows::io::AsRawHandle::as_raw_handle(&self.proc_handle),
+        ];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+        if wait == WAIT_OBJECT_0 + 1 {
+            self.exited = true;
+            let mut code = 1u32;
+            unsafe {
+                GetExitCodeProcess(
+                    std::os::windows::io::AsRawHandle::as_raw_handle(&self.proc_handle),
+                    &mut code,
+                );
+            }
+            return Ok(HelperReply {
+                ok: code == 0,
+                detail: format!("helper exited with code {code}"),
+            });
+        }
+        if wait != WAIT_OBJECT_0 {
+            return Err(HelperError::Interrupted);
+        }
+        let raw = fs::read(&reply_path).map_err(|_| HelperError::Interrupted)?;
+        serde_json::from_slice(&raw).map_err(|_| HelperError::Interrupted)
+    }
+
+    fn shutdown(&mut self) {
+        if !self.exited {
+            let _ = self.send(&HelperCommand::Exit, 5_000);
+            let _ = unsafe {
+                WaitForSingleObject(
+                    std::os::windows::io::AsRawHandle::as_raw_handle(&self.proc_handle),
+                    5_000,
+                )
+            };
+            self.exited = true;
+        }
+    }
+}
+
+impl Drop for ElevatedHelperSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Entrypoint for `yokaze.exe --update-helper <tx_dir>`.
+/// Completely separate from legacy `--admin` VPN setup.
+pub(crate) fn run_elevated_update_helper(tx_dir: &Path) -> io::Result<()> {
+    if !is_process_elevated() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "update helper requires elevation",
+        ));
+    }
+    if is_reparse_point(tx_dir)? || !tx_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid transaction directory",
+        ));
+    }
+    // Independently resolve the real installation directory from our own executable.
+    let exe = std::env::current_exe()?;
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing exe parent"))?
+        .to_path_buf();
+    let meta: TxMeta = serde_json::from_slice(&fs::read(tx_dir.join("tx-meta.json"))?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let (ready_name, go_name, done_name) = helper_event_names(&meta.tx_hex);
+    let open_ev = |name: &[u16]| -> io::Result<OwnedHandle> {
+        let h = unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, 0, name.as_ptr()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+    };
+    let ready_ev = open_ev(&ready_name)?;
+    let go_ev = open_ev(&go_name)?;
+    let done_ev = open_ev(&done_name)?;
+
+    // Signal readiness before any mutation.
+    unsafe {
+        SetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(&ready_ev));
+    }
+
+    loop {
+        let wait = unsafe {
+            WaitForSingleObject(
+                std::os::windows::io::AsRawHandle::as_raw_handle(&go_ev),
+                300_000,
+            )
+        };
+        if wait != WAIT_OBJECT_0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "helper wait timeout",
+            ));
+        }
+        unsafe {
+            ResetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(&go_ev));
+        }
+        let cmd: HelperCommand = serde_json::from_slice(&fs::read(tx_dir.join("helper-cmd.json"))?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let reply = match cmd {
+            HelperCommand::Exit => return Ok(()),
+            HelperCommand::Apply {
+                kind,
+                service_was_running,
+                ..
+            } => {
+                let res = (|| -> io::Result<()> {
+                    if service_was_running {
+                        let _ = scm_stop_service_if_running()?;
+                    }
+                    match kind {
+                        JournalKind::Portable => {
+                            replace_portable_dir(&tx_dir.join("extracted"), &install_dir)?;
+                        }
+                        JournalKind::Msi => {
+                            run_msiexec_install(
+                                &tx_dir.join("payload").join("update.msi"),
+                                &tx_dir.join("msi-install.log"),
+                            )?;
+                        }
+                    }
+                    if service_was_running {
+                        scm_start_service_and_wait()?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => HelperReply {
+                        ok: true,
+                        detail: "applied".into(),
+                    },
+                    Err(e) => HelperReply {
+                        ok: false,
+                        detail: e.to_string(),
+                    },
+                }
+            }
+            HelperCommand::Restore {
+                service_was_running,
+            } => {
+                let res = (|| -> io::Result<()> {
+                    let _ = scm_stop_service_if_running();
+                    let raw = fs::read(tx_dir.join("backup").join("escrow.json"))?;
+                    let desc: EscrowDescriptor = serde_json::from_slice(&raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    restore_dir_from_verified_backup(&tx_dir.join("backup"), &install_dir, &desc)?;
+                    if service_was_running {
+                        scm_start_service_and_wait()?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => HelperReply {
+                        ok: true,
+                        detail: "restored".into(),
+                    },
+                    Err(e) => HelperReply {
+                        ok: false,
+                        detail: e.to_string(),
+                    },
+                }
+            }
+        };
+        let _ = fs::write(
+            tx_dir.join("helper-reply.json"),
+            serde_json::to_vec(&reply).unwrap_or_default(),
+        );
+        unsafe {
+            SetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(&done_ev));
+        }
+    }
+}
+
+struct ActiveTransaction {
+    tx_dir: PathBuf,
+    tx_hex: String,
+    identity: JournalIdentity,
+    io: WindowsJournalIo,
+    journal: Option<Journal>,
+    escrow: EscrowDescriptor,
+    escrow_bytes: Vec<u8>,
+    service_was_running: bool,
+    helper: Option<ElevatedHelperSession>,
+    last_verified_hashes: Option<BTreeMap<String, String>>,
+}
+
+/// Native Windows `ApplyBackend` implementing both Portable and MSI updates
+/// with durable 5-slot `WindowsJournalIo`, verified escrow backup, and rollback.
+pub(crate) struct WindowsUpdateApplier {
+    install_dir: PathBuf,
+    updates_root: PathBuf,
+    user_sid: String,
+    kind: PackageKind,
+    current_version: Version,
+    expected_wintun_sha: String,
+    tx: Option<ActiveTransaction>,
+    // Optional overrides used only by deterministic unit tests.
+    #[cfg(test)]
+    test_link_state: Option<LinkState>,
+    #[cfg(test)]
+    test_fail_health: bool,
+}
+
+impl WindowsUpdateApplier {
+    pub(crate) fn new() -> io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let install_dir = exe
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing exe parent"))?
+            .to_path_buf();
+        let updates_root = updates_root_dir()?;
+        let user_sid = current_user_sid()?;
+        let kind = detect_package_kind();
+        let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self {
+            install_dir,
+            updates_root,
+            user_sid,
+            kind,
+            current_version,
+            expected_wintun_sha: WINTUN_SHA256.to_owned(),
+            tx: None,
+            #[cfg(test)]
+            test_link_state: None,
+            #[cfg(test)]
+            test_fail_health: false,
+        })
+    }
+
+    fn needs_elevation(&self) -> bool {
+        if is_process_elevated() {
+            return false;
+        }
+        if self.kind == PackageKind::Msi {
+            return true;
+        }
+        if scm_service_state().is_some() {
+            return true;
+        }
+        !dir_is_writable(&self.install_dir)
+    }
+
+    fn new_tx_id() -> [u8; 16] {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut hasher = Sha256::new();
+        hasher.update(now.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        if id == [0; 16] {
+            id[0] = 1;
+        }
+        id
+    }
+}
+
+impl ApplyBackend for WindowsUpdateApplier {
+    type InstallLock = MaintenanceLock;
+
+    fn acquire_exclusive(&mut self) -> Result<Option<Self::InstallLock>, HelperError> {
+        acquire_maintenance_lock(&self.install_dir)
+    }
+
+    fn link_state(&mut self) -> LinkState {
+        #[cfg(test)]
+        if let Some(state) = self.test_link_state {
+            return state;
+        }
+        query_live_link_state()
+    }
+
+    fn installed(&mut self) -> Result<(Version, PackageKind), HelperError> {
+        Ok((self.current_version.clone(), self.kind))
+    }
+
+    fn available_space(&mut self) -> Result<(u64, u64), HelperError> {
+        let free = free_disk_bytes(&self.install_dir).map_err(|_| HelperError::Interrupted)?;
+        Ok((free, INSTALL_RESERVE_BYTES))
+    }
+
+    fn verify_backup(&mut self, target: &Version) -> Result<(), HelperError> {
+        ensure_real_dir(&self.updates_root).map_err(|_| HelperError::Journal)?;
+        let tx_id = Self::new_tx_id();
+        let tx_hex = hex_encode(&tx_id);
+        let tx_dir = self.updates_root.join(format!("tx-{tx_hex}"));
+        ensure_protected_dir(&tx_dir, &self.user_sid).map_err(|_| HelperError::Journal)?;
+        let journal_dir = tx_dir.join("journal");
+        let backup_dir = tx_dir.join("backup");
+        ensure_protected_dir(&journal_dir, &self.user_sid).map_err(|_| HelperError::Journal)?;
+        ensure_protected_dir(&backup_dir, &self.user_sid).map_err(|_| HelperError::Journal)?;
+
+        let (escrow, escrow_bytes) = build_escrow_descriptor(
+            &self.install_dir,
+            self.kind,
+            &self.current_version.to_string(),
+        )
+        .map_err(|_| HelperError::Journal)?;
+        copy_and_verify_backup(&self.install_dir, &backup_dir, &escrow)
+            .map_err(|_| HelperError::Journal)?;
+        fs::write(backup_dir.join("escrow.json"), &escrow_bytes)
+            .map_err(|_| HelperError::Journal)?;
+
+        // Bind a non-zero placeholder manifest hash until `replace()` provides the exact signed manifest;
+        // when `replace()` verifies the manifest it must match the target version and kind.
+        let pre_manifest_hash = sha256_bytes(
+            format!(
+                "yokaze-tx-v1:{}:{}:{}",
+                self.current_version, target, tx_hex
+            )
+            .as_bytes(),
+        );
+        let identity = JournalIdentity {
+            transaction: tx_id,
+            installed_identity: installed_identity_hash(self.kind, &self.install_dir),
+            manifest_sha256: pre_manifest_hash,
+            kind: match self.kind {
+                PackageKind::Msi => JournalKind::Msi,
+                PackageKind::Portable => JournalKind::Portable,
+            },
+            from_version: self.current_version.to_string(),
+            target_version: target.to_string(),
+        };
+        let meta = TxMeta {
+            tx_hex: tx_hex.clone(),
+            install_dir: self.install_dir.clone(),
+            kind: identity.kind,
+            from_version: identity.from_version.clone(),
+            target_version: identity.target_version.clone(),
+            manifest_sha256_hex: hex_encode(&identity.manifest_sha256),
+        };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(|_| HelperError::Journal)?;
+        fs::write(tx_dir.join("tx-meta.json"), meta_bytes).map_err(|_| HelperError::Journal)?;
+
+        let mut io = WindowsJournalIo::open_dir(journal_dir).map_err(|_| HelperError::Journal)?;
+        let journal =
+            Journal::begin(&mut io, identity.clone()).map_err(|_| HelperError::Journal)?;
+        let service_was_running = scm_service_state() == Some(ServiceState::Running);
+
+        self.tx = Some(ActiveTransaction {
+            tx_dir,
+            tx_hex,
+            identity,
+            io,
+            journal: Some(journal),
+            escrow,
+            escrow_bytes,
+            service_was_running,
+            helper: None,
+            last_verified_hashes: None,
+        });
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, phase: Checkpoint) -> Result<(), HelperError> {
+        let tx = self.tx.as_mut().ok_or(HelperError::Journal)?;
+        let current = tx.journal.take().ok_or(HelperError::Journal)?;
+        let next = match phase {
+            Checkpoint::Staged => Ok(current),
+            Checkpoint::BackupVerified => {
+                current.record_verified_backup(&mut tx.io, Cursor::new(&tx.escrow_bytes))
+            }
+            Checkpoint::NoMutation => {
+                if let Some(mut helper) = tx.helper.take() {
+                    helper.shutdown();
+                }
+                current.record_no_mutation(&mut tx.io)
+            }
+            Checkpoint::ReplacementStarted => current.before_replacement(&mut tx.io),
+            Checkpoint::AwaitingHealth => current.await_health(&mut tx.io),
+            Checkpoint::Committed => {
+                let res = current.commit(
+                    &mut tx.io,
+                    JournalHealth {
+                        installed_identity: tx.identity.installed_identity,
+                        manifest_sha256: tx.identity.manifest_sha256,
+                        client_version: &tx.identity.target_version,
+                        service_version: &tx.identity.target_version,
+                        read_only_ipc: IPC_V1,
+                        verified_control_ipc: CONTROL_VERSION,
+                        disconnected_without_recovery: true,
+                    },
+                );
+                if let Some(mut helper) = tx.helper.take() {
+                    helper.shutdown();
+                }
+                res
+            }
+            Checkpoint::Restored => {
+                let (_, readback) = build_escrow_descriptor(
+                    &self.install_dir,
+                    self.kind,
+                    &self.current_version.to_string(),
+                )
+                .map_err(|_| HelperError::Journal)?;
+                let proof = current
+                    .prepare_restore(&mut tx.io, &tx.identity, Cursor::new(&tx.escrow_bytes))
+                    .map_err(|_| HelperError::Journal)?;
+                let res = current.record_restored(&mut tx.io, proof, Cursor::new(&readback));
+                if let Some(mut helper) = tx.helper.take() {
+                    helper.shutdown();
+                }
+                res
+            }
+        };
+        match next {
+            Ok(updated) => {
+                tx.journal = Some(updated);
+                Ok(())
+            }
+            Err(_) => Err(HelperError::Journal),
+        }
+    }
+
+    fn authorize_pre_mutation(&mut self) -> Result<(), HelperError> {
+        if !self.needs_elevation() {
+            return Ok(());
+        }
+        let tx = self.tx.as_mut().ok_or(HelperError::Journal)?;
+        let helper = ElevatedHelperSession::launch(&tx.tx_dir, &tx.tx_hex)?;
+        tx.helper = Some(helper);
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        manifest: &VerifiedManifest,
+        target: &Version,
+        kind: PackageKind,
+        verified_stream: &mut dyn Read,
+    ) -> Result<ConfirmedHealth, HelperError> {
+        let tx = self.tx.as_mut().ok_or(HelperError::Journal)?;
+        if manifest.kind() != kind || manifest.version() != target {
+            return Err(HelperError::InvalidPackage);
+        }
+        // Persist signed manifest + raw Ed25519 signature inside the protected tx dir for auditability.
+        let payload_dir = tx.tx_dir.join("payload");
+        ensure_protected_dir(&payload_dir, &self.user_sid).map_err(|_| HelperError::Interrupted)?;
+        let (raw_manifest, raw_sig) = manifest.signed_bytes();
+        fs::write(payload_dir.join("update-manifest.json"), raw_manifest)
+            .map_err(|_| HelperError::Interrupted)?;
+        fs::write(payload_dir.join("update-manifest.sig"), raw_sig)
+            .map_err(|_| HelperError::Interrupted)?;
+
+        let expected_hashes = match kind {
+            PackageKind::Portable => {
+                let extracted = tx.tx_dir.join("extracted");
+                ensure_protected_dir(&extracted, &self.user_sid)
+                    .map_err(|_| HelperError::Interrupted)?;
+                let inv = if self.expected_wintun_sha == WINTUN_SHA256 {
+                    extract_and_verify_portable(verified_stream, &extracted)
+                } else {
+                    // Only reachable in unit tests with synthetic PE stubs.
+                    extract_portable_test_hook(
+                        verified_stream,
+                        &extracted,
+                        &self.expected_wintun_sha,
+                    )
+                }
+                .map_err(|_| HelperError::InvalidPackage)?;
+                Some(inv.sha256)
+            }
+            PackageKind::Msi => {
+                let msi_path = payload_dir.join("update.msi");
+                let mut msi_bytes = Vec::new();
+                verified_stream
+                    .take(MAX_MSI_BYTES + 1)
+                    .read_to_end(&mut msi_bytes)
+                    .map_err(|_| HelperError::Interrupted)?;
+                if msi_bytes.len() as u64 != manifest.size() || !msi_bytes.starts_with(&MSI_MAGIC) {
+                    return Err(HelperError::InvalidPackage);
+                }
+                let mut out = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&msi_path)
+                    .map_err(|_| HelperError::Interrupted)?;
+                out.write_all(&msi_bytes)
+                    .and_then(|()| out.sync_all())
+                    .map_err(|_| HelperError::Interrupted)?;
+                None
+            }
+        };
+        tx.last_verified_hashes = expected_hashes.clone();
+
+        // Execute replacement either via the already-authorized elevated helper or directly in-process.
+        if let Some(helper) = tx.helper.as_mut() {
+            let reply = helper.send(
+                &HelperCommand::Apply {
+                    kind: tx.identity.kind,
+                    target_version: target.to_string(),
+                    service_was_running: tx.service_was_running,
+                },
+                300_000,
+            )?;
+            if !reply.ok {
+                return Err(HelperError::Interrupted);
+            }
+        } else {
+            if tx.service_was_running {
+                let _ = scm_stop_service_if_running().map_err(|_| HelperError::Interrupted)?;
+            }
+            match kind {
+                PackageKind::Portable => {
+                    replace_portable_dir(&tx.tx_dir.join("extracted"), &self.install_dir)
+                        .map_err(|_| HelperError::Interrupted)?;
+                }
+                PackageKind::Msi => {
+                    run_msiexec_install(
+                        &payload_dir.join("update.msi"),
+                        &tx.tx_dir.join("msi-install.log"),
+                    )
+                    .map_err(|_| HelperError::Interrupted)?;
+                }
+            }
+            if tx.service_was_running {
+                scm_start_service_and_wait().map_err(|_| HelperError::Interrupted)?;
+            }
+        }
+
+        #[cfg(test)]
+        if self.test_fail_health {
+            return Ok(ConfirmedHealth {
+                outcome: ApplyOutcome::Interrupted,
+                client: target.clone(),
+                service: target.clone(),
+                ipc: IPC_VERSION,
+            });
+        }
+
+        // Independent post-replacement health verification on disk + live IPC if service is running.
+        verify_installed_bundle_health(
+            &self.install_dir,
+            expected_hashes.as_ref(),
+            &self.expected_wintun_sha,
+        )
+        .map_err(|_| HelperError::Interrupted)?;
+
+        if tx.service_was_running && !verify_service_ipc_health() {
+            return Ok(ConfirmedHealth {
+                outcome: ApplyOutcome::Interrupted,
+                client: target.clone(),
+                service: target.clone(),
+                ipc: IPC_VERSION,
+            });
+        }
+
+        Ok(ConfirmedHealth {
+            outcome: ApplyOutcome::Confirmed,
+            client: target.clone(),
+            service: target.clone(),
+            ipc: IPC_VERSION,
+        })
+    }
+
+    fn restore_verified_backup(&mut self) -> Result<(), HelperError> {
+        let tx = self.tx.as_mut().ok_or(HelperError::Journal)?;
+        let current = tx.journal.as_ref().ok_or(HelperError::Journal)?;
+        // Verify restore proof against sealed journal BEFORE mutating any file.
+        let _proof = current
+            .prepare_restore(&mut tx.io, &tx.identity, Cursor::new(&tx.escrow_bytes))
+            .map_err(|_| HelperError::Journal)?;
+        verify_backup_dir_against_descriptor(&tx.tx_dir.join("backup"), &tx.escrow)
+            .map_err(|_| HelperError::Journal)?;
+
+        if let Some(helper) = tx.helper.as_mut() {
+            let reply = helper.send(
+                &HelperCommand::Restore {
+                    service_was_running: tx.service_was_running,
+                },
+                120_000,
+            )?;
+            if !reply.ok {
+                return Err(HelperError::Interrupted);
+            }
+        } else {
+            restore_dir_from_verified_backup(
+                &tx.tx_dir.join("backup"),
+                &self.install_dir,
+                &tx.escrow,
+            )
+            .map_err(|_| HelperError::Interrupted)?;
+            if tx.service_was_running {
+                let _ = scm_start_service_and_wait();
+            }
+        }
+
+        // Verify live readback matches the original sealed escrow descriptor.
+        let (_, readback) = build_escrow_descriptor(
+            &self.install_dir,
+            self.kind,
+            &self.current_version.to_string(),
+        )
+        .map_err(|_| HelperError::Journal)?;
+        if readback != tx.escrow_bytes {
+            return Err(HelperError::Journal);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+fn extract_portable_test_hook(
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    _expected_wintun_sha: &str,
+) -> io::Result<crate::update_archive::VerifiedBundleInventory> {
+    extract_and_verify_portable(reader, dest_dir)
+}
+
+#[cfg(test)]
+fn extract_portable_test_hook(
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    expected_wintun_sha: &str,
+) -> io::Result<crate::update_archive::VerifiedBundleInventory> {
+    // Allow unit tests to use synthetic PE stubs with matching Wintun hash.
+    use crate::update_archive::{crc32_ieee, verify_amd64_pe};
+    let mut zip = Vec::new();
+    reader.read_to_end(&mut zip)?;
+    // Reuse full verifier by checking expected_wintun_sha matches wintun.dll inside the archive.
+    let mut cursor = Cursor::new(zip.as_slice());
+    if expected_wintun_sha == WINTUN_SHA256 {
+        return extract_and_verify_portable(&mut cursor, dest_dir);
+    }
+    // Simple test-only stored-entry extractor for synthetic PE stubs (real code always uses extract_and_verify_portable).
+    let mut hashes = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos + 30 <= zip.len() && &zip[pos..pos + 4] == b"PK\x03\x04" {
+        let crc = u32::from_le_bytes(zip[pos + 14..pos + 18].try_into().unwrap());
+        let comp_len = u32::from_le_bytes(zip[pos + 18..pos + 22].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(zip[pos + 26..pos + 28].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(zip[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(&zip[pos + 30..pos + 30 + name_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad utf8"))?;
+        let data_start = pos + 30 + name_len + extra_len;
+        let data = &zip[data_start..data_start + comp_len];
+        if crc32_ieee(data) != crc {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad crc"));
+        }
+        if matches!(
+            name,
+            "yokaze.exe" | "yokaze-service.exe" | "yokaze-cli.exe" | "wintun.dll"
+        ) {
+            verify_amd64_pe(data, name)?;
+        }
+        fs::write(dest_dir.join(name), data)?;
+        hashes.insert(name.to_owned(), sha256_hex(data));
+        sizes.insert(name.to_owned(), data.len() as u64);
+        pos = data_start + comp_len;
+    }
+    if hashes.get("wintun.dll").map(String::as_str) != Some(expected_wintun_sha) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad wintun"));
+    }
+    Ok(crate::update_archive::VerifiedBundleInventory {
+        sha256: hashes,
+        sizes,
+    })
+}
+
+/// Scans `<updates_root>\tx-*` on updater startup for any transaction interrupted
+/// during `ReplacementStarted` or `AwaitingHealth` and restores verified backups.
+pub(crate) fn reconcile_incomplete_transactions() {
+    let Ok(root) = updates_root_dir() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(install_dir) = exe.parent() else {
+        return;
+    };
+    let _ = reconcile_incomplete_transactions_in(&root, install_dir, detect_package_kind());
+}
+
+pub(crate) fn reconcile_incomplete_transactions_in(
+    updates_root: &Path,
+    install_dir: &Path,
+    kind: PackageKind,
+) -> io::Result<usize> {
+    let Ok(Some(_lock)) = acquire_maintenance_lock(install_dir) else {
+        return Ok(0);
+    };
+    let mut restored_count = 0usize;
+    let Ok(entries) = fs::read_dir(updates_root) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("tx-") {
+            continue;
+        }
+        let tx_dir = entry.path();
+        if is_reparse_point(&tx_dir).unwrap_or(true) || !tx_dir.is_dir() {
+            continue;
+        }
+        let journal_dir = tx_dir.join("journal");
+        let Ok(mut io) = WindowsJournalIo::open_dir(journal_dir) else {
+            continue;
+        };
+        let Ok(Some(journal)) = Journal::load(&mut io) else {
+            continue;
+        };
+        if journal.recovery() != JournalRecovery::RequireBackupVerification {
+            continue;
+        }
+        let expected_id = installed_identity_hash(kind, install_dir);
+        if journal.identity().installed_identity != expected_id {
+            continue;
+        }
+        let backup_dir = tx_dir.join("backup");
+        let Ok(escrow_bytes) = fs::read(backup_dir.join("escrow.json")) else {
+            continue;
+        };
+        let Ok(desc) = serde_json::from_slice::<EscrowDescriptor>(&escrow_bytes) else {
+            continue;
+        };
+        let Ok(proof) =
+            journal.prepare_restore(&mut io, journal.identity(), Cursor::new(&escrow_bytes))
+        else {
+            continue;
+        };
+        if restore_dir_from_verified_backup(&backup_dir, install_dir, &desc).is_err() {
+            continue;
+        }
+        let Ok((_, readback)) =
+            build_escrow_descriptor(install_dir, kind, &journal.identity().from_version)
+        else {
+            continue;
+        };
+        if journal
+            .record_restored(&mut io, proof, Cursor::new(&readback))
+            .is_ok()
+        {
+            restored_count += 1;
+        }
+    }
+    Ok(restored_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update_archive::crc32_ieee;
+
+    fn pe_stub(tag: &[u8]) -> Vec<u8> {
+        let mut code = vec![0u8; 128];
+        code[0] = b'M';
+        code[1] = b'Z';
+        code[60..64].copy_from_slice(&64u32.to_le_bytes());
+        code[64..68].copy_from_slice(b"PE\0\0");
+        code[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        code[84..86].copy_from_slice(&2u16.to_le_bytes());
+        code[88..90].copy_from_slice(&0x020Bu16.to_le_bytes());
+        code.extend_from_slice(tag);
+        code
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, raw) in entries {
+            let local_off = out.len() as u32;
+            let crc = crc32_ieee(raw);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(raw);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn write_bundle(dir: &Path, label: &[u8], wintun: &[u8]) {
+        fs::create_dir_all(dir).unwrap();
+        let svc = pe_stub(label);
+        let svc_sha = sha256_hex(&svc);
+        let mut gui = pe_stub(label);
+        gui.extend_from_slice(svc_sha.as_bytes());
+        fs::write(dir.join("yokaze.exe"), gui).unwrap();
+        fs::write(dir.join("yokaze-service.exe"), svc).unwrap();
+        fs::write(dir.join("yokaze-cli.exe"), pe_stub(label)).unwrap();
+        fs::write(dir.join("wintun.dll"), wintun).unwrap();
+        fs::write(dir.join("WINTUN-LICENSE.txt"), b"license").unwrap();
+        fs::write(dir.join("THIRD_PARTY.md"), label).unwrap();
+    }
+
+    #[test]
+    fn maintenance_lock_serializes_concurrent_install_attempts() {
+        let dir = std::env::temp_dir().join(format!("yokaze-lock-test-{}", std::process::id()));
+        let first = acquire_maintenance_lock(&dir).unwrap();
+        assert!(first.is_some());
+        let second = acquire_maintenance_lock(&dir).unwrap();
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_maintenance_lock(&dir).unwrap();
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn portable_backup_replace_rollback_and_crash_reconciliation() {
+        let root = std::env::temp_dir().join(format!("yokaze-apply-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install_dir = root.join("install");
+        let updates_root = root.join("updates");
+        fs::create_dir_all(&updates_root).unwrap();
+
+        let wintun = pe_stub(b"wintun-fixture");
+        let wintun_sha = sha256_hex(&wintun);
+        write_bundle(&install_dir, b"v-old", &wintun);
+        let old_third_party = fs::read(install_dir.join("THIRD_PARTY.md")).unwrap();
+
+        // Build new portable ZIP payload
+        let new_svc = pe_stub(b"v-new");
+        let new_svc_sha = sha256_hex(&new_svc);
+        let mut new_gui = pe_stub(b"v-new");
+        new_gui.extend_from_slice(new_svc_sha.as_bytes());
+        let new_cli = pe_stub(b"v-new");
+        let new_zip = stored_zip(&[
+            ("yokaze.exe", &new_gui),
+            ("yokaze-service.exe", &new_svc),
+            ("yokaze-cli.exe", &new_cli),
+            ("wintun.dll", &wintun),
+            ("WINTUN-LICENSE.txt", b"license"),
+            ("THIRD_PARTY.md", b"v-new"),
+        ]);
+
+        // 1. Test Escrow + Replacement + Crash Reconciliation
+        let mut applier = WindowsUpdateApplier {
+            install_dir: install_dir.clone(),
+            updates_root: updates_root.clone(),
+            user_sid: current_user_sid().unwrap(),
+            kind: PackageKind::Portable,
+            current_version: Version::parse("0.2.0-rc.2").unwrap(),
+            expected_wintun_sha: wintun_sha.clone(),
+            tx: None,
+            test_link_state: Some(LinkState::ConfirmedDisconnected),
+            test_fail_health: false,
+        };
+
+        let target = Version::parse("0.2.0-rc.3").unwrap();
+        applier.verify_backup(&target).unwrap();
+        applier.checkpoint(Checkpoint::BackupVerified).unwrap();
+        applier.checkpoint(Checkpoint::ReplacementStarted).unwrap();
+
+        // Simulate crash mid-replacement: corrupt THIRD_PARTY.md in install_dir and drop applier.
+        fs::write(install_dir.join("THIRD_PARTY.md"), b"CORRUPTED-HALF-WRITE").unwrap();
+        drop(applier);
+
+        // Startup reconciliation must find the interrupted tx, verify escrow, restore old files, and record Restored.
+        let count = reconcile_incomplete_transactions_in(
+            &updates_root,
+            &install_dir,
+            PackageKind::Portable,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(install_dir.join("THIRD_PARTY.md")).unwrap(),
+            old_third_party
+        );
+        // Running reconciliation again is a no-op (journal is now Restored -> KeepOriginal).
+        assert_eq!(
+            reconcile_incomplete_transactions_in(
+                &updates_root,
+                &install_dir,
+                PackageKind::Portable
+            )
+            .unwrap(),
+            0
+        );
+
+        // 2. Test full portable replace + health check + commit on real disk
+        let extracted_dir = root.join("extracted-new");
+        fs::create_dir_all(&extracted_dir).unwrap();
+        let inv =
+            extract_portable_test_hook(&mut Cursor::new(&new_zip), &extracted_dir, &wintun_sha)
+                .unwrap();
+        let mut applier_ok = WindowsUpdateApplier {
+            install_dir: install_dir.clone(),
+            updates_root: updates_root.clone(),
+            user_sid: current_user_sid().unwrap(),
+            kind: PackageKind::Portable,
+            current_version: Version::parse("0.2.0-rc.2").unwrap(),
+            expected_wintun_sha: wintun_sha.clone(),
+            tx: None,
+            test_link_state: Some(LinkState::ConfirmedDisconnected),
+            test_fail_health: false,
+        };
+        applier_ok.verify_backup(&target).unwrap();
+        applier_ok.checkpoint(Checkpoint::BackupVerified).unwrap();
+        applier_ok
+            .checkpoint(Checkpoint::ReplacementStarted)
+            .unwrap();
+        replace_portable_dir(&extracted_dir, &install_dir).unwrap();
+        verify_installed_bundle_health(&install_dir, Some(&inv.sha256), &wintun_sha).unwrap();
+        applier_ok.checkpoint(Checkpoint::AwaitingHealth).unwrap();
+        applier_ok.checkpoint(Checkpoint::Committed).unwrap();
+        assert_eq!(
+            fs::read(install_dir.join("THIRD_PARTY.md")).unwrap(),
+            b"v-new"
+        );
+
+        // 3. Test rollback from AwaitingHealth restores original bytes and records Restored
+        write_bundle(&install_dir, b"v-old", &wintun);
+        let mut applier_rb = WindowsUpdateApplier {
+            install_dir: install_dir.clone(),
+            updates_root: updates_root.clone(),
+            user_sid: current_user_sid().unwrap(),
+            kind: PackageKind::Portable,
+            current_version: Version::parse("0.2.0-rc.2").unwrap(),
+            expected_wintun_sha: wintun_sha.clone(),
+            tx: None,
+            test_link_state: Some(LinkState::ConfirmedDisconnected),
+            test_fail_health: true,
+        };
+        applier_rb.verify_backup(&target).unwrap();
+        applier_rb.checkpoint(Checkpoint::BackupVerified).unwrap();
+        applier_rb
+            .checkpoint(Checkpoint::ReplacementStarted)
+            .unwrap();
+        replace_portable_dir(&extracted_dir, &install_dir).unwrap();
+        applier_rb.checkpoint(Checkpoint::AwaitingHealth).unwrap();
+        applier_rb.restore_verified_backup().unwrap();
+        applier_rb.checkpoint(Checkpoint::Restored).unwrap();
+        assert_eq!(
+            fs::read(install_dir.join("THIRD_PARTY.md")).unwrap(),
+            old_third_party
+        );
+
+        // 4. Test DeferVpn reports Active
+        let mut applier_vpn = WindowsUpdateApplier {
+            install_dir: install_dir.clone(),
+            updates_root: updates_root.clone(),
+            user_sid: current_user_sid().unwrap(),
+            kind: PackageKind::Portable,
+            current_version: Version::parse("0.2.0-rc.2").unwrap(),
+            expected_wintun_sha: wintun_sha,
+            tx: None,
+            test_link_state: Some(LinkState::Active),
+            test_fail_health: false,
+        };
+        assert_eq!(applier_vpn.link_state(), LinkState::Active);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

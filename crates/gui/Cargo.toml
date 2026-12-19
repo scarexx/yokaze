@@ -14,7 +14,7 @@ gpui = { version = "=0.3.0", default-features = false }
 gpui_platform = { version = "=0.3.0", default-features = false }
 tokio.workspace = true
 vpn-ipc = { path = "../ipc" }
-vpn-updater = { path = "../updater" }
+vpn-updater = { path = "../updater", features = ["github-https"] }
 
 serde.workspace = true
 serde_json.workspace = true

@@ -15,6 +15,9 @@ mod setup;
 mod shell;
 mod site_icons;
 mod tray;
+mod update_apply;
+mod update_archive;
+mod update_host;
 mod updates;
 mod worker;
 
@@ -103,6 +106,8 @@ struct Args {
     sub: usize,
     #[arg(long, hide = true)]
     admin: Option<String>,
+    #[arg(long, hide = true)]
+    update_helper: Option<std::path::PathBuf>,
     #[arg(long, hide = true)]
     caller_sid: Option<String>,
     #[arg(long, hide = true)]
@@ -2454,6 +2459,12 @@ fn main() {
         std::process::exit(code);
     }
     let args = Args::parse();
+    if let Some(tx_dir) = args.update_helper.as_deref() {
+        match update_apply::run_elevated_update_helper(tx_dir) {
+            Ok(()) => std::process::exit(0),
+            Err(_) => std::process::exit(1),
+        }
+    }
     if let Some(a) = args.admin.as_deref() {
         let ctx = setup::AdminContext {
             caller_sid: args.caller_sid,
