@@ -17,12 +17,29 @@
     allow(dead_code)
 )]
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, io, sync::Arc, time::Duration};
 
 use crate::{SocketHandle, SocketProtector};
 
-/// Go's `Dialer.KeepAliveConfig` defaults in Xray-core's system dialer.
-pub const DEFAULT_TCP_KEEPALIVE_SECS: i32 = 45;
+/// Default OS-level TCP keepalive idle timeout in seconds (30 s) when
+/// `tcp_keep_alive_idle` is unset (`0`).
+pub const DEFAULT_TCP_KEEPALIVE_IDLE_SECS: i32 = 30;
+/// Default OS-level TCP keepalive probe interval in seconds (10 s) when
+/// `tcp_keep_alive_interval` is unset (`0`).
+pub const DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS: i32 = 10;
+/// Default TCP keepalive idle seconds retained for source compatibility.
+pub const DEFAULT_TCP_KEEPALIVE_SECS: i32 = DEFAULT_TCP_KEEPALIVE_IDLE_SECS;
+
+/// Applies the conservative OS-level default TCP keepalive (30 s idle, 10 s
+/// probe interval) to an outbound TCP stream on a best-effort basis.
+pub(crate) fn apply_default_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    let params = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_IDLE_SECS as u64))
+        .with_interval(Duration::from_secs(
+            DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS as u64,
+        ));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&params);
+}
 
 /// The socket-level part of one outbound's `sockopt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,7 +51,8 @@ pub struct SocketOptions {
     pub tcp_fast_open: i32,
     /// `tproxy` set to `tproxy` or `redirect`: Linux `IP_TRANSPARENT`.
     pub transparent: bool,
-    /// Seconds; zero keeps the 45-second default, negative turns keepalive off.
+    /// Seconds; zero keeps the conservative 30-second idle / 10-second interval
+    /// defaults, negative turns keepalive off.
     pub tcp_keep_alive_idle: i32,
     pub tcp_keep_alive_interval: i32,
     pub tcp_congestion: String,
@@ -107,6 +125,10 @@ impl SocketProtector for SocketOptionsProtector {
     fn multipath_tcp(&self) -> bool {
         self.options.multipath_tcp
     }
+
+    fn manages_tcp_keepalive(&self) -> bool {
+        true
+    }
 }
 
 /// Why an option stopped the others: an interface that cannot be bound fails
@@ -157,6 +179,46 @@ impl SocketOptions {
         }
     }
 
+    /// Resolves the effective OS-level TCP keepalive `(idle, interval)` pair.
+    ///
+    /// Unset (`0`) values fall back to [`DEFAULT_TCP_KEEPALIVE_IDLE_SECS`] (30 s)
+    /// and [`DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS`] (10 s). Negative values
+    /// explicitly disable keepalive (`Ok(None)`). Opposite signs fail with
+    /// `InvalidInput`, preserving Go's wrapping 32-bit sign check.
+    pub fn resolve_tcp_keepalive(&self) -> io::Result<Option<(Duration, Duration)>> {
+        // Go multiplies the two int32 values, wrapping as it does.
+        if self
+            .tcp_keep_alive_idle
+            .wrapping_mul(self.tcp_keep_alive_interval)
+            < 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: {} {}",
+                    self.tcp_keep_alive_idle, self.tcp_keep_alive_interval
+                ),
+            ));
+        }
+        if self.tcp_keep_alive_idle < 0 || self.tcp_keep_alive_interval < 0 {
+            return Ok(None);
+        }
+        let idle = if self.tcp_keep_alive_idle > 0 {
+            self.tcp_keep_alive_idle
+        } else {
+            DEFAULT_TCP_KEEPALIVE_IDLE_SECS
+        };
+        let interval = if self.tcp_keep_alive_interval > 0 {
+            self.tcp_keep_alive_interval
+        } else {
+            DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS
+        };
+        Ok(Some((
+            Duration::from_secs(idle as u64),
+            Duration::from_secs(interval as u64),
+        )))
+    }
+
     /// Applies the options to `socket`, an unconnected TCP socket or a UDP
     /// socket. Fails when the socket must not be used: a TCP socket whose
     /// keepalive times have opposite signs, or an interface that cannot be
@@ -172,21 +234,11 @@ impl SocketOptions {
             let Some(kind) = sys::socket_kind(fd) else {
                 return Ok(());
             };
-            // Go multiplies the two int32 values, wrapping as it does.
-            if kind.tcp
-                && self
-                    .tcp_keep_alive_idle
-                    .wrapping_mul(self.tcp_keep_alive_interval)
-                    < 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: {} {}",
-                        self.tcp_keep_alive_idle, self.tcp_keep_alive_interval
-                    ),
-                ));
-            }
+            let keepalive = if kind.tcp {
+                Some(self.resolve_tcp_keepalive()?)
+            } else {
+                None
+            };
             match sys::apply_outbound(fd, kind, self) {
                 Ok(()) => {}
                 Err(ApplyError::Bind(error)) => return Err(error),
@@ -196,12 +248,40 @@ impl SocketOptions {
                     }
                 }
             }
-            if kind.tcp {
-                sys::set_keepalive(fd, self);
+            if let Some(keepalive) = keepalive {
+                sys::set_keepalive(fd, keepalive);
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{BorrowedSocket, RawSocket};
+
+            let _ = report;
+            // SAFETY: `socket` is a live socket owned by the caller for the
+            // duration of `apply`.
+            let borrowed = unsafe { BorrowedSocket::borrow_raw(socket.raw() as RawSocket) };
+            let sock_ref = socket2::SockRef::from(&borrowed);
+            let is_tcp = sock_ref
+                .r#type()
+                .map(|kind| kind == socket2::Type::STREAM)
+                .unwrap_or(false);
+            if is_tcp {
+                match self.resolve_tcp_keepalive()? {
+                    Some((idle, interval)) => {
+                        let params = socket2::TcpKeepalive::new()
+                            .with_time(idle)
+                            .with_interval(interval);
+                        let _ = sock_ref.set_tcp_keepalive(&params);
+                    }
+                    None => {
+                        let _ = sock_ref.set_keepalive(false);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (socket, report);
             Ok(())
@@ -618,24 +698,21 @@ pub(crate) mod sys {
 
     pub(super) use platform::apply_outbound;
 
-    /// Go's `TCPConn.SetKeepAliveConfig` as Xray-core's dialer configures it,
-    /// whose failure the dialer ignores: on unless a time is negative, then
-    /// the idle time and the interval, each 45 seconds unless set.
-    pub(super) fn set_keepalive(fd: RawFd, options: &SocketOptions) {
-        let idle = options.tcp_keep_alive_idle;
-        let interval = options.tcp_keep_alive_interval;
-        if idle < 0 || interval < 0 {
+    /// Applies resolved TCP keepalive timings (`None` leaves keepalive off),
+    /// ignoring kernel errors just as Go's dialer does.
+    pub(super) fn set_keepalive(
+        fd: RawFd,
+        keepalive: Option<(std::time::Duration, std::time::Duration)>,
+    ) {
+        let Some((idle, interval)) = keepalive else {
             return;
-        }
-        let seconds = |value: i32| {
-            if value > 0 {
-                value
-            } else {
-                super::DEFAULT_TCP_KEEPALIVE_SECS
-            }
         };
         if set_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1).is_ok() {
-            let _ = platform::set_keepalive_times(fd, seconds(idle), seconds(interval));
+            let _ = platform::set_keepalive_times(
+                fd,
+                idle.as_secs() as c_int,
+                interval.as_secs() as c_int,
+            );
         }
     }
 }
@@ -726,11 +803,11 @@ mod socket_tests {
     }
 
     #[test]
-    fn every_tcp_socket_keeps_alive_after_45_seconds_and_every_45() {
+    fn every_tcp_socket_keeps_alive_after_30_seconds_and_every_10() {
         for ipv6 in [false, true] {
             let tcp = socket(true, ipv6);
             apply(&SocketOptions::default(), &tcp, &Reports::default()).unwrap();
-            assert_eq!(keepalive(&tcp), (true, 45, 45), "ipv6 {ipv6}");
+            assert_eq!(keepalive(&tcp), (true, 30, 10), "ipv6 {ipv6}");
         }
         let udp = socket(false, false);
         apply(&SocketOptions::default(), &udp, &Reports::default()).unwrap();
@@ -745,11 +822,11 @@ mod socket_tests {
             ..SocketOptions::default()
         };
         let tcp = socket(true, false);
-        apply(&times(30, 0), &tcp, &Reports::default()).unwrap();
-        assert_eq!(keepalive(&tcp), (true, 30, 45));
+        apply(&times(60, 0), &tcp, &Reports::default()).unwrap();
+        assert_eq!(keepalive(&tcp), (true, 60, 10));
         let tcp = socket(true, false);
         apply(&times(0, 20), &tcp, &Reports::default()).unwrap();
-        assert_eq!(keepalive(&tcp), (true, 45, 20));
+        assert_eq!(keepalive(&tcp), (true, 30, 20));
         for (idle, interval) in [(-1, 0), (0, -1), (-1, -1)] {
             let tcp = socket(true, false);
             apply(&times(idle, interval), &tcp, &Reports::default()).unwrap();
@@ -862,7 +939,7 @@ mod socket_tests {
             assert_eq!(get(&tcp, libc::IPPROTO_TCP, libc::TCP_NODELAY), 0);
             assert_eq!(reports.taken(), [message]);
             // Keepalive is the dialer's, not one of the options it stopped.
-            assert_eq!(keepalive(&tcp), (true, 45, 45));
+            assert_eq!(keepalive(&tcp), (true, 30, 10));
         }
     }
 
@@ -913,7 +990,7 @@ mod socket_tests {
             assert_eq!(get(&tcp, libc::IPPROTO_IP, 25), lo0, "{tcp_fast_open}");
             assert_eq!(reports.taken().len(), 1);
             // The dialer still turns keepalive on with the configured idle time.
-            assert_eq!(keepalive(&tcp), (true, 30, 45));
+            assert_eq!(keepalive(&tcp), (true, 30, 10));
 
             let udp = socket(false, false);
             apply(&options, &udp, &reports).unwrap();
@@ -1072,5 +1149,106 @@ mod tests {
         assert_eq!(parsed(i32::MIN), 0);
         assert_eq!(parsed(256), 256);
         assert_eq!(parsed(5), 5);
+    }
+
+    #[test]
+    fn resolve_tcp_keepalive_defaults_to_30s_idle_10s_interval_and_honors_overrides() {
+        let times = |idle, interval| SocketOptions {
+            tcp_keep_alive_idle: idle,
+            tcp_keep_alive_interval: interval,
+            ..SocketOptions::default()
+        };
+
+        assert_eq!(
+            SocketOptions::default().resolve_tcp_keepalive().unwrap(),
+            Some((Duration::from_secs(30), Duration::from_secs(10)))
+        );
+        assert_eq!(
+            times(60, 0).resolve_tcp_keepalive().unwrap(),
+            Some((Duration::from_secs(60), Duration::from_secs(10)))
+        );
+        assert_eq!(
+            times(0, 20).resolve_tcp_keepalive().unwrap(),
+            Some((Duration::from_secs(30), Duration::from_secs(20)))
+        );
+        assert_eq!(
+            times(45, 15).resolve_tcp_keepalive().unwrap(),
+            Some((Duration::from_secs(45), Duration::from_secs(15)))
+        );
+        for (idle, interval) in [(-1, 0), (0, -1), (-1, -1)] {
+            assert_eq!(
+                times(idle, interval).resolve_tcp_keepalive().unwrap(),
+                None,
+                "{idle} {interval}"
+            );
+        }
+        for (idle, interval) in [(5, -1), (-1, 5), (50_000, 50_000)] {
+            let error = times(idle, interval).resolve_tcp_keepalive().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_socket_options_apply_default_override_and_disabled_keepalive() {
+        use std::os::windows::io::AsRawSocket;
+
+        let make_socket = |tcp: bool, ipv6: bool| {
+            let domain = if ipv6 {
+                socket2::Domain::IPV6
+            } else {
+                socket2::Domain::IPV4
+            };
+            let kind = if tcp {
+                socket2::Type::STREAM
+            } else {
+                socket2::Type::DGRAM
+            };
+            socket2::Socket::new(domain, kind, None).expect("create socket")
+        };
+        let handle = |socket: &socket2::Socket| SocketHandle {
+            raw: socket.as_raw_socket() as i64,
+        };
+
+        // Default SocketOptions enables OS TCP keepalive (30s / 10s) on TCP sockets only.
+        for ipv6 in [false, true] {
+            let tcp = make_socket(true, ipv6);
+            SocketOptions::default().apply(handle(&tcp), None).unwrap();
+            assert!(tcp.keepalive().unwrap(), "ipv6 {ipv6}");
+        }
+        let udp = make_socket(false, false);
+        SocketOptions::default().apply(handle(&udp), None).unwrap();
+        // Windows rejects SO_KEEPALIVE on datagram sockets with WSAENOPROTOOPT (10042).
+        assert!(matches!(udp.keepalive(), Ok(false) | Err(_)));
+
+        // Explicit positive override enables keepalive.
+        let tcp = make_socket(true, false);
+        SocketOptions {
+            tcp_keep_alive_idle: 45,
+            tcp_keep_alive_interval: 15,
+            ..SocketOptions::default()
+        }
+        .apply(handle(&tcp), None)
+        .unwrap();
+        assert!(tcp.keepalive().unwrap());
+
+        // Explicit negative value disables keepalive even if previously enabled.
+        SocketOptions {
+            tcp_keep_alive_idle: -1,
+            ..SocketOptions::default()
+        }
+        .apply(handle(&tcp), None)
+        .unwrap();
+        assert!(!tcp.keepalive().unwrap());
+
+        // Opposite signs fail TCP sockets only.
+        let invalid = SocketOptions {
+            tcp_keep_alive_idle: 5,
+            tcp_keep_alive_interval: -1,
+            ..SocketOptions::default()
+        };
+        let err = invalid.apply(handle(&tcp), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        invalid.apply(handle(&udp), None).unwrap();
     }
 }

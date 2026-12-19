@@ -131,8 +131,24 @@ const GO_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
 /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
 const GO_MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
 
-/// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
-const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+/// Lower bound for adaptive HTTP/2 upload chunk sizing when an open stream
+/// already holds partial send capacity.
+const MIN_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+
+/// Bounds the copy made by one [`AsyncWrite::poll_write`] or fixed-body upload
+/// step when peer flow-control capacity is open. Allowing up to 64 KiB reduces
+/// per-poll copy and framing overhead on large uploads while still honoring
+/// smaller `h2::SendStream` flow-control grants.
+const MAX_UPLOAD_DATA_BYTES: usize = 64 * 1024;
+
+fn adaptive_upload_chunk_bytes(remaining: usize, current_capacity: usize) -> usize {
+    let limit = if current_capacity > 0 {
+        current_capacity.clamp(MIN_UPLOAD_DATA_BYTES, MAX_UPLOAD_DATA_BYTES)
+    } else {
+        MAX_UPLOAD_DATA_BYTES
+    };
+    remaining.min(limit)
+}
 
 /// x/net/http2's default `Transport.PingTimeout`.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -673,7 +689,7 @@ impl H2Upload {
                     }
                 }
 
-                let wanted = body.len().min(MAX_UPLOAD_DATA_BYTES);
+                let wanted = adaptive_upload_chunk_bytes(body.len(), state.stream.capacity());
                 state.stream.reserve_capacity(wanted);
                 let granted = match ready!(state.stream.poll_capacity(cx)) {
                     Some(Ok(granted)) => granted.min(wanted),
@@ -756,7 +772,7 @@ impl AsyncWrite for H2Upload {
             }
         }
 
-        let wanted = input.len().min(MAX_UPLOAD_DATA_BYTES);
+        let wanted = adaptive_upload_chunk_bytes(input.len(), state.stream.capacity());
         state.stream.reserve_capacity(wanted);
         let granted = match ready!(state.stream.poll_capacity(cx)) {
             Some(Ok(granted)) => granted.min(wanted),
@@ -1413,5 +1429,172 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn adaptive_upload_chunk_bytes_clamps_within_16kib_to_64kib() {
+        assert_eq!(
+            adaptive_upload_chunk_bytes(128 * 1024, 0),
+            MAX_UPLOAD_DATA_BYTES
+        );
+        assert_eq!(adaptive_upload_chunk_bytes(4 * 1024, 0), 4 * 1024);
+        assert_eq!(
+            adaptive_upload_chunk_bytes(128 * 1024, 4 * 1024),
+            MIN_UPLOAD_DATA_BYTES
+        );
+        assert_eq!(
+            adaptive_upload_chunk_bytes(128 * 1024, 32 * 1024),
+            32 * 1024
+        );
+        assert_eq!(
+            adaptive_upload_chunk_bytes(128 * 1024, 256 * 1024),
+            MAX_UPLOAD_DATA_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_chunking_grants_up_to_64kib_and_respects_flow_control_capacity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Open peer window: a single write of 128 KiB should grant up to 64 KiB.
+        let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+        let (settings_tx, settings_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut server_builder = h2::server::Builder::new();
+            server_builder
+                .initial_window_size(256 * 1024)
+                .initial_connection_window_size(256 * 1024);
+            let mut conn = server_builder.handshake(server_io).await.unwrap();
+            let _ = settings_tx.send(());
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+
+            let drive = tokio::spawn(async move {
+                while let Some(next) = conn.accept().await {
+                    let _ = next;
+                }
+            });
+
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                received.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            send.send_data(Bytes::from(received.len().to_string()), true)
+                .unwrap();
+            let _ = done_rx.await;
+            drive.abort();
+            received
+        });
+
+        let client = connect_h2(Box::new(DuplexTransport(client_io)))
+            .await
+            .unwrap();
+        let _ = settings_rx.await;
+        // Let client driver process peer SETTINGS before measuring first write grant.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/upload-large")
+            .body(())
+            .unwrap();
+        let (mut upload, pending) = client.start_streaming(request).await.unwrap();
+
+        let payload = vec![0x5a_u8; 128 * 1024];
+        let first_written = upload.write(&payload).await.unwrap();
+        assert_eq!(
+            first_written, MAX_UPLOAD_DATA_BYTES,
+            "open window should grant a full 64 KiB upload chunk"
+        );
+        upload.write_all(&payload[first_written..]).await.unwrap();
+        upload.shutdown().await.unwrap();
+
+        let mut response = pending.open().await.unwrap();
+        let mut resp_body = Vec::new();
+        response.read_to_end(&mut resp_body).await.unwrap();
+        assert_eq!(resp_body, payload.len().to_string().as_bytes());
+        let _ = done_tx.send(());
+        let received = server_task.await.unwrap();
+        assert_eq!(received, payload);
+
+        // 2. Constrained peer window (8 KiB): write must respect the smaller grant.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<()>();
+        let constrained_server = tokio::spawn(async move {
+            let mut server_builder = h2::server::Builder::new();
+            server_builder
+                .initial_window_size(8 * 1024)
+                .initial_connection_window_size(8 * 1024);
+            let mut conn = server_builder.handshake(server_io).await.unwrap();
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+
+            let drive = tokio::spawn(async move {
+                while let Some(next) = conn.accept().await {
+                    let _ = next;
+                }
+            });
+
+            let _ = release_rx.await;
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                received.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            send.send_data(Bytes::from_static(b"ok"), true).unwrap();
+            let _ = done2_rx.await;
+            drive.abort();
+            received
+        });
+
+        let client = connect_h2(Box::new(DuplexTransport(client_io)))
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/upload-small-window")
+            .body(())
+            .unwrap();
+        let (mut upload, pending) = client.start_streaming(request).await.unwrap();
+
+        let small_payload = vec![0x3c_u8; 24 * 1024];
+        let first_written = upload.write(&small_payload).await.unwrap();
+        assert!(
+            first_written > 0 && first_written <= 8 * 1024,
+            "constrained 8 KiB peer window must bound the upload grant (got {first_written})"
+        );
+        let _ = release_tx.send(());
+        upload
+            .write_all(&small_payload[first_written..])
+            .await
+            .unwrap();
+        upload.shutdown().await.unwrap();
+
+        let mut response = pending.open().await.unwrap();
+        let mut resp_body = Vec::new();
+        response.read_to_end(&mut resp_body).await.unwrap();
+        assert_eq!(resp_body, b"ok");
+        let _ = done2_tx.send(());
+        assert_eq!(constrained_server.await.unwrap(), small_payload);
     }
 }

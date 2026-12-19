@@ -1,7 +1,10 @@
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use std::{fmt, io, sync::Arc};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -74,9 +77,10 @@ pub use dns::{
 };
 pub use dns_pool::{DnsConnectionKey, DnsConnectionRoute};
 pub use happy_eyeballs::{
-    connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig,
-    RFC8305_CONNECTION_ATTEMPT_DELAY,
+    connect_tcp_dual_stack, HappyEyeballsConfig, RFC8305_CONNECTION_ATTEMPT_DELAY,
 };
+/// RFC 8305 §5 stagger delay (`250ms`) between Happy Eyeballs connection attempts.
+pub const HAPPY_EYEBALLS_DELAY: Duration = RFC8305_CONNECTION_ATTEMPT_DELAY;
 pub use memory_class::{memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{Carrier, PenetratingTlsStream};
@@ -91,6 +95,7 @@ pub use reality_rustls::RustlsRealityTlsSessionProvider;
 pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
 pub use socket_options::{
     CustomSocketOption, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
+    DEFAULT_TCP_KEEPALIVE_IDLE_SECS, DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS,
     DEFAULT_TCP_KEEPALIVE_SECS,
 };
 pub use system_records::{
@@ -440,6 +445,12 @@ pub trait SocketProtector: Send + Sync {
     fn multipath_tcp(&self) -> bool {
         false
     }
+
+    /// Whether this protector already configures or explicitly disables
+    /// OS-level TCP keepalive on TCP sockets passed to [`Self::protect`].
+    fn manages_tcp_keepalive(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -632,6 +643,12 @@ pub async fn connect_tcp_stream(
     // The relay carries many latency-sensitive small frames (VLESS headers,
     // Vision blocks, TLS records); Nagle would delay them behind ACKs.
     stream.set_nodelay(true).map_err(TransportError::Tcp)?;
+    // Apply conservative OS-level TCP keepalive (30s idle / 10s interval)
+    // unless a `SocketOptionsProtector` already applied explicit settings
+    // (including an explicit negative disable).
+    if !socket_protector.is_some_and(SocketProtector::manages_tcp_keepalive) {
+        socket_options::apply_default_tcp_keepalive(&stream);
+    }
     Ok(stream)
 }
 
@@ -652,7 +669,184 @@ async fn connect_multipath_tcp_stream(
     socket_protector.protect(SocketHandle::from_tcp_socket(&socket))?;
     let stream = socket.connect(addr).await?;
     stream.set_nodelay(true)?;
+    if !socket_protector.manages_tcp_keepalive() {
+        socket_options::apply_default_tcp_keepalive(&stream);
+    }
     Ok(stream)
+}
+
+/// Maximum number of entries retained in the fast-address cache.
+const FAST_ADDR_CACHE_MAX_ENTRIES: usize = 128;
+/// TTL for cached fast outbound socket addresses (5 minutes).
+const FAST_ADDR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Default)]
+struct FastAddrCacheState {
+    entries: HashMap<SocketAddr, (Instant, u64)>,
+    next_seq: u64,
+}
+
+/// Bounded in-memory cache of recently-fast outbound TCP addresses used by
+/// Happy Eyeballs (RFC 8305) to prioritize known-good addresses ahead of
+/// slower or unreachable candidates.
+#[derive(Debug, Default)]
+struct FastAddrCache {
+    state: Mutex<FastAddrCacheState>,
+}
+
+impl FastAddrCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FastAddrCacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record_at(&self, addr: SocketAddr, now: Instant) {
+        let addr = canonicalize_socket_addr(addr);
+        let mut state = self.lock();
+        state.entries.retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < FAST_ADDR_CACHE_TTL
+        });
+        if !state.entries.contains_key(&addr) && state.entries.len() >= FAST_ADDR_CACHE_MAX_ENTRIES
+        {
+            if let Some(evict_addr) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, (recorded, seq))| (*recorded, *seq))
+                .map(|(addr, _)| *addr)
+            {
+                state.entries.remove(&evict_addr);
+            }
+        }
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        state.entries.insert(addr, (now, seq));
+    }
+
+    fn evict(&self, addr: SocketAddr) {
+        let addr = canonicalize_socket_addr(addr);
+        self.lock().entries.remove(&addr);
+    }
+
+    fn evict_all(&self, candidates: &[SocketAddr]) {
+        let mut state = self.lock();
+        for candidate in candidates {
+            state.entries.remove(&canonicalize_socket_addr(*candidate));
+        }
+    }
+
+    fn prepare_candidates_at(
+        &self,
+        candidates: &[SocketAddr],
+        config: &HappyEyeballsConfig,
+        now: Instant,
+    ) -> (Vec<SocketAddr>, HappyEyeballsConfig, Option<SocketAddr>) {
+        let mut canonical: Vec<SocketAddr> = candidates
+            .iter()
+            .map(|candidate| canonicalize_socket_addr(*candidate))
+            .collect();
+
+        let cached_winner = {
+            let mut state = self.lock();
+            state.entries.retain(|_, (recorded, _)| {
+                now.saturating_duration_since(*recorded) < FAST_ADDR_CACHE_TTL
+            });
+            canonical
+                .iter()
+                .filter_map(|addr| {
+                    state
+                        .entries
+                        .get(addr)
+                        .map(|(recorded, seq)| (*addr, *recorded, *seq))
+                })
+                .max_by_key(|(_, recorded, seq)| (*recorded, *seq))
+                .map(|(addr, _, _)| addr)
+        };
+
+        let Some(winner) = cached_winner else {
+            return (canonical, *config, None);
+        };
+
+        if let Some(pos) = canonical.iter().position(|addr| *addr == winner) {
+            canonical.remove(pos);
+            canonical.insert(0, winner);
+        }
+        let mut effective = *config;
+        effective.prioritize_ipv6 = winner.is_ipv6();
+        (canonical, effective, Some(winner))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+}
+
+fn fast_addr_cache() -> &'static FastAddrCache {
+    static CACHE: OnceLock<FastAddrCache> = OnceLock::new();
+    CACHE.get_or_init(FastAddrCache::new)
+}
+
+/// Connects to the first successful raw TCP candidate using RFC 8305 Happy
+/// Eyeballs (staggered concurrent attempts with IPv6/IPv4 interleaving) backed
+/// by a bounded fast-address cache (`<= 128` entries, 5-minute TTL).
+///
+/// Recently-fast addresses are prioritized on subsequent dials; losing connect
+/// futures are dropped immediately once the first socket connects.
+pub async fn connect_tcp_happy_eyeballs(
+    candidates: &[SocketAddr],
+    socket_protector: Option<&dyn SocketProtector>,
+    config: &HappyEyeballsConfig,
+) -> Result<TcpStream, TransportError> {
+    connect_tcp_happy_eyeballs_with_cache(candidates, socket_protector, config, fast_addr_cache())
+        .await
+}
+
+/// Connects to resolved TCP candidates using default RFC 8305 Happy Eyeballs
+/// (`250ms` stagger delay, IPv6/IPv4 interleaving, bounded concurrency of 4)
+/// and the bounded fast-address cache.
+pub async fn connect_tcp_candidates(
+    candidates: &[SocketAddr],
+    socket_protector: Option<&dyn SocketProtector>,
+) -> Result<TcpStream, TransportError> {
+    let config = HappyEyeballsConfig::rfc8305();
+    connect_tcp_happy_eyeballs(candidates, socket_protector, &config).await
+}
+
+async fn connect_tcp_happy_eyeballs_with_cache(
+    candidates: &[SocketAddr],
+    socket_protector: Option<&dyn SocketProtector>,
+    config: &HappyEyeballsConfig,
+    cache: &FastAddrCache,
+) -> Result<TcpStream, TransportError> {
+    let now = Instant::now();
+    let (reordered, effective_config, cached_winner) =
+        cache.prepare_candidates_at(candidates, config, now);
+    let result =
+        happy_eyeballs::connect_tcp_happy_eyeballs(&reordered, socket_protector, &effective_config)
+            .await;
+    match result {
+        Ok(stream) => {
+            if let Ok(peer) = stream.peer_addr() {
+                let winner = canonicalize_socket_addr(peer);
+                if let Some(prior) = cached_winner {
+                    if prior != winner {
+                        cache.evict(prior);
+                    }
+                }
+                cache.record_at(winner, Instant::now());
+            }
+            Ok(stream)
+        }
+        Err(error) => {
+            cache.evict_all(&reordered);
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
@@ -698,3 +892,195 @@ pub fn version() -> &'static str {
 mod udp_mask;
 pub use udp_mask::MaskedUdpSocket;
 pub mod udp_noise;
+
+#[cfg(test)]
+mod tcp_dial_tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn fast_addr_cache_bounds_entries_expires_ttl_and_prioritizes_winner() {
+        let cache = FastAddrCache::new();
+        let base = Instant::now();
+
+        for idx in 0..200u16 {
+            let addr = SocketAddr::from((
+                Ipv4Addr::new(10, 0, (idx / 256) as u8, (idx % 256) as u8),
+                443,
+            ));
+            cache.record_at(addr, base + Duration::from_millis(u64::from(idx)));
+        }
+        assert_eq!(cache.len(), FAST_ADDR_CACHE_MAX_ENTRIES);
+
+        let v6_slow = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
+        let v4_fast = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 7), 443));
+        let v4_other = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 8), 443));
+        let rfc = HappyEyeballsConfig::rfc8305();
+
+        // Cold cache preserves RFC 8305 IPv6-first preference.
+        let (ordered, effective, cached) = cache.prepare_candidates_at(
+            &[v4_other, v4_fast, v6_slow],
+            &rfc,
+            base + Duration::from_secs(1),
+        );
+        assert!(cached.is_none());
+        assert!(effective.prioritize_ipv6);
+        assert_eq!(
+            effective.order_candidates(&ordered),
+            [v6_slow, v4_other, v4_fast]
+        );
+
+        // Recording IPv4 winner promotes it to index 0 ahead of IPv6.
+        let recorded_at = base + Duration::from_secs(2);
+        cache.record_at(v4_fast, recorded_at);
+        let (ordered, effective, cached) = cache.prepare_candidates_at(
+            &[v4_other, v4_fast, v6_slow],
+            &rfc,
+            recorded_at + Duration::from_secs(30),
+        );
+        assert_eq!(cached, Some(v4_fast));
+        assert!(!effective.prioritize_ipv6);
+        assert_eq!(
+            effective.order_candidates(&ordered),
+            [v4_fast, v6_slow, v4_other]
+        );
+
+        // Past the 5-minute TTL the entry expires and RFC 8305 IPv6 preference returns.
+        let expired_at = recorded_at + FAST_ADDR_CACHE_TTL + Duration::from_secs(1);
+        let (ordered, effective, cached) =
+            cache.prepare_candidates_at(&[v4_other, v4_fast, v6_slow], &rfc, expired_at);
+        assert!(cached.is_none());
+        assert!(effective.prioritize_ipv6);
+        assert_eq!(
+            effective.order_candidates(&ordered),
+            [v6_slow, v4_other, v4_fast]
+        );
+    }
+
+    struct CountingProtector(AtomicUsize);
+
+    impl SocketProtector for CountingProtector {
+        fn protect(&self, _socket: SocketHandle) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_beats_unreachable_first_candidate_and_caches_fast_loopback() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let fast_addr = listener.local_addr().unwrap();
+
+        // Reserve a closed localhost port (on Windows a SYN to a closed loopback
+        // port stalls ~1-2s before ECONNREFUSED; Happy Eyeballs staggers the
+        // second candidate after 250ms instead of waiting serially).
+        let closed = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("reserve closed port");
+        let slow_or_closed = closed.local_addr().unwrap();
+        drop(closed);
+
+        let accept_task = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept connection");
+                accepted.push(stream);
+            }
+            accepted
+        });
+
+        let cache = FastAddrCache::new();
+        let protector = CountingProtector(AtomicUsize::new(0));
+        let config = HappyEyeballsConfig::rfc8305();
+        let candidates = [slow_or_closed, fast_addr];
+
+        // Dial 1 (cold cache): tries slow_or_closed first, staggers fast_addr at 250ms,
+        // wins quickly and records fast_addr in the cache.
+        let started = Instant::now();
+        let stream1 =
+            connect_tcp_happy_eyeballs_with_cache(&candidates, Some(&protector), &config, &cache)
+                .await
+                .expect("first happy eyeballs dial succeeds");
+        let elapsed1 = started.elapsed();
+        assert_eq!(stream1.peer_addr().unwrap(), fast_addr);
+        assert!(
+            elapsed1 < Duration::from_millis(900),
+            "Happy Eyeballs should beat multi-second sequential timeout (took {elapsed1:?})"
+        );
+        assert_eq!(cache.len(), 1);
+
+        // Dial 2 (warm cache): fast_addr is prioritized first at t=0ms with a single socket.
+        let calls_before_second = protector.0.load(Ordering::SeqCst);
+        let started2 = Instant::now();
+        let stream2 =
+            connect_tcp_happy_eyeballs_with_cache(&candidates, Some(&protector), &config, &cache)
+                .await
+                .expect("cached fast-addr dial succeeds");
+        let elapsed2 = started2.elapsed();
+        assert_eq!(stream2.peer_addr().unwrap(), fast_addr);
+        assert_eq!(
+            protector.0.load(Ordering::SeqCst) - calls_before_second,
+            1,
+            "warm fast-address cache must dial the cached address first without starting the slow candidate"
+        );
+        assert!(
+            elapsed2 < HAPPY_EYEBALLS_DELAY,
+            "cached fast-address dial should complete well before the 250ms stagger (took {elapsed2:?})"
+        );
+
+        drop((stream1, stream2));
+        let _ = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_stream_enables_default_keepalive_and_respects_explicit_disable() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                accepted.push(stream);
+            }
+            accepted
+        });
+
+        // Default outbound TCP stream enables OS-level TCP keepalive.
+        let default_stream = connect_tcp_stream(addr, None)
+            .await
+            .expect("default TCP connect");
+        assert!(
+            socket2::SockRef::from(&default_stream).keepalive().unwrap(),
+            "outbound TCP stream without SocketOptions must enable OS TCP keepalive"
+        );
+
+        // Explicit negative keepalive via SocketOptionsProtector disables keepalive.
+        let disabled = SocketOptionsProtector::new(
+            None,
+            Arc::new(SocketOptions {
+                tcp_keep_alive_idle: -1,
+                ..SocketOptions::default()
+            }),
+            None,
+        );
+        let disabled_stream = connect_tcp_stream(addr, Some(&disabled))
+            .await
+            .expect("TCP connect with disabled keepalive");
+        assert!(
+            !socket2::SockRef::from(&disabled_stream)
+                .keepalive()
+                .unwrap(),
+            "explicit negative tcp_keep_alive_idle must keep OS TCP keepalive disabled"
+        );
+
+        drop((default_stream, disabled_stream));
+        let _ = accept_task.await.unwrap();
+    }
+}
