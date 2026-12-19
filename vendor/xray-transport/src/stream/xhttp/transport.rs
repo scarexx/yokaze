@@ -11,6 +11,7 @@
 //! because Xray's default `maxConnections = 3` bounds the shared HTTP-client
 //! pool while still allowing simultaneous logical flows to reuse connections.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -76,6 +77,201 @@ const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // conservative transport-pool bound trades extra QUIC connections for
 // progress against low-limit peers.
 const H3_REQUESTS_PER_CONNECTION: usize = 1;
+
+/// Delay before launching a parallel HTTP/2 fallback dial while HTTP/3 is still handshaking.
+pub const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(300);
+/// Time-to-live for negative HTTP/3 capability cache entries (5 minutes).
+pub const H3_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Hard upper bound on negatively cached endpoint keys (oldest entry evicted first).
+pub const H3_NEGATIVE_CACHE_MAX_ENTRIES: usize = 128;
+
+/// Bounded negative capability cache tracking endpoints where HTTP/3 (QUIC)
+/// failed or timed out past [`H3_FALLBACK_STAGGER`].
+#[derive(Debug, Default)]
+pub struct H3CapabilityCache {
+    entries: StdMutex<VecDeque<(String, Instant)>>,
+}
+
+impl H3CapabilityCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_h3_negatively_cached(&self, key: &str, now: Instant) -> bool {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let Some(index) = entries.iter().position(|(cached, _)| cached == key) else {
+            return false;
+        };
+        let recorded_at = entries[index].1;
+        let valid = recorded_at
+            .checked_add(H3_NEGATIVE_CACHE_TTL)
+            .is_some_and(|expires_at| now < expires_at);
+        if !valid {
+            entries.remove(index);
+        }
+        valid
+    }
+
+    pub fn record_h3_failure(&self, key: &str, now: Instant) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain(|(cached, recorded_at)| {
+            cached != key
+                && recorded_at
+                    .checked_add(H3_NEGATIVE_CACHE_TTL)
+                    .is_some_and(|expires_at| now < expires_at)
+        });
+        while entries.len() >= H3_NEGATIVE_CACHE_MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back((key.to_owned(), now));
+    }
+
+    pub fn record_h3_success(&self, key: &str) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain(|(cached, _)| cached != key);
+    }
+
+    pub fn len(&self) -> usize {
+        lock_unpoisoned(&self.entries).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        lock_unpoisoned(&self.entries).is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3FallbackOutcome<H3, H2> {
+    Http3(H3),
+    Http2(H2),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3FallbackError<E3, E2> {
+    /// HTTP/3 was skipped via the negative capability cache and HTTP/2 failed.
+    Http2(E2),
+    /// Both HTTP/3 and HTTP/2 dials failed.
+    Both { h3: E3, h2: E2 },
+}
+
+impl<E3: fmt::Display, E2: fmt::Display> fmt::Display for H3FallbackError<E3, E2> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http2(error) => {
+                write!(
+                    formatter,
+                    "HTTP/2 fallback dial failed (HTTP/3 skipped via negative cache): {error}"
+                )
+            }
+            Self::Both { h3, h2 } => {
+                write!(
+                    formatter,
+                    "HTTP/3 and HTTP/2 fallback dials both failed (h3: {h3}, h2: {h2})"
+                )
+            }
+        }
+    }
+}
+
+impl<E3, E2> std::error::Error for H3FallbackError<E3, E2>
+where
+    E3: std::error::Error + 'static,
+    E2: std::error::Error + 'static,
+{
+}
+
+/// Races an HTTP/3 dial against an HTTP/2 fallback with a staggered start and
+/// bounded negative capability cache.
+pub async fn race_h3_with_h2_fallback<H3, H2, E3, E2, F3, Fut3, F2, Fut2>(
+    cache: &H3CapabilityCache,
+    key: &str,
+    clock: impl Fn() -> Instant,
+    dial_h3: F3,
+    dial_h2: F2,
+) -> Result<H3FallbackOutcome<H3, H2>, H3FallbackError<E3, E2>>
+where
+    F3: FnOnce() -> Fut3,
+    Fut3: Future<Output = Result<H3, E3>>,
+    F2: FnOnce() -> Fut2,
+    Fut2: Future<Output = Result<H2, E2>>,
+{
+    if cache.is_h3_negatively_cached(key, clock()) {
+        return dial_h2()
+            .await
+            .map(H3FallbackOutcome::Http2)
+            .map_err(H3FallbackError::Http2);
+    }
+
+    let h3_fut = dial_h3();
+    tokio::pin!(h3_fut);
+    let stagger = tokio::time::sleep(H3_FALLBACK_STAGGER);
+    tokio::pin!(stagger);
+
+    tokio::select! {
+        biased;
+        h3_result = &mut h3_fut => {
+            match h3_result {
+                Ok(h3) => {
+                    cache.record_h3_success(key);
+                    return Ok(H3FallbackOutcome::Http3(h3));
+                }
+                Err(h3_err) => {
+                    return match dial_h2().await {
+                        Ok(h2) => {
+                            cache.record_h3_failure(key, clock());
+                            Ok(H3FallbackOutcome::Http2(h2))
+                        }
+                        Err(h2_err) => Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        }),
+                    };
+                }
+            }
+        }
+        () = &mut stagger => {}
+    }
+
+    let h2_fut = dial_h2();
+    tokio::pin!(h2_fut);
+    let mut h3_failed: Option<E3> = None;
+    let mut h2_failed: Option<E2> = None;
+
+    loop {
+        tokio::select! {
+            h3_result = &mut h3_fut, if h3_failed.is_none() => match h3_result {
+                Ok(h3) => {
+                    cache.record_h3_success(key);
+                    return Ok(H3FallbackOutcome::Http3(h3));
+                }
+                Err(h3_err) => {
+                    if let Some(h2_err) = h2_failed.take() {
+                        return Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        });
+                    }
+                    h3_failed = Some(h3_err);
+                }
+            },
+            h2_result = &mut h2_fut, if h2_failed.is_none() => match h2_result {
+                Ok(h2) => {
+                    cache.record_h3_failure(key, clock());
+                    return Ok(H3FallbackOutcome::Http2(h2));
+                }
+                Err(h2_err) => {
+                    if let Some(h3_err) = h3_failed.take() {
+                        return Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        });
+                    }
+                    h2_failed = Some(h2_err);
+                }
+            },
+        }
+    }
+}
 
 pub type XhttpDialFuture =
     Pin<Box<dyn Future<Output = Result<BoxedTransportStream, TransportError>> + Send + 'static>>;
@@ -332,6 +528,7 @@ pub struct XhttpTransport {
     http_version: XhttpHttpVersion,
     /// Shared: every H3 dial takes its own copy.
     h3_quic: Arc<H3QuicConfig>,
+    h3_capability_cache: Arc<H3CapabilityCache>,
     rng: Arc<StdMutex<Box<dyn RngCore + Send>>>,
     xmux: Arc<XmuxManager>,
 }
@@ -402,6 +599,7 @@ impl XhttpTransport {
             endpoint,
             http_version,
             h3_quic: Arc::new(h3_quic),
+            h3_capability_cache: Arc::new(H3CapabilityCache::new()),
             rng,
             xmux,
         })
@@ -522,6 +720,39 @@ impl XhttpTransport {
     #[doc(hidden)]
     pub fn h3_quic_config(&self) -> &H3QuicConfig {
         &self.h3_quic
+    }
+
+    #[doc(hidden)]
+    pub fn h3_capability_cache(&self) -> &Arc<H3CapabilityCache> {
+        &self.h3_capability_cache
+    }
+
+    #[doc(hidden)]
+    pub fn with_h3_capability_cache(mut self, cache: Arc<H3CapabilityCache>) -> Self {
+        self.h3_capability_cache = cache;
+        self
+    }
+
+    #[doc(hidden)]
+    pub async fn race_h3_with_h2_fallback<H3, H2, E3, E2, F3, Fut3, F2, Fut2>(
+        &self,
+        dial_h3: F3,
+        dial_h2: F2,
+    ) -> Result<H3FallbackOutcome<H3, H2>, H3FallbackError<E3, E2>>
+    where
+        F3: FnOnce() -> Fut3,
+        Fut3: Future<Output = Result<H3, E3>>,
+        F2: FnOnce() -> Fut2,
+        Fut2: Future<Output = Result<H2, E2>>,
+    {
+        race_h3_with_h2_fallback(
+            &self.h3_capability_cache,
+            &self.endpoint.authority,
+            &*self.xmux.clock,
+            dial_h3,
+            dial_h2,
+        )
+        .await
     }
 
     /// Opens a logical flow through the existing protected/resolved dial path.
@@ -4316,5 +4547,327 @@ mod xmux_reservation_tests {
         for task in lock_unpoisoned(&server_tasks).drain(..) {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod h3_fallback_tests {
+    use super::*;
+
+    struct CancelDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for CancelDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_fast_success_clears_negative_cache_and_never_calls_h2() {
+        let cache = H3CapabilityCache::new();
+        let key = "fast.example.test:443";
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls_ref = Arc::clone(&h2_calls);
+
+        // Pre-populate a stale/concurrently recorded negative entry once H3 is in flight
+        // so we prove a fast H3 success clears the cache and never calls H2.
+        let started = Instant::now();
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cache.record_h3_failure(key, Instant::now());
+                assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+                Ok::<&'static str, &'static str>("h3-ok")
+            },
+            || {
+                h2_calls_ref.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-unused") }
+            },
+        )
+        .await
+        .expect("H3 fast success");
+
+        assert_eq!(outcome, H3FallbackOutcome::Http3("h3-ok"));
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < H3_FALLBACK_STAGGER);
+        assert!(
+            !cache.is_h3_negatively_cached(key, Instant::now()),
+            "H3 success must clear negative capability cache"
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_immediate_failure_invokes_h2_immediately_and_caches_for_zero_ms_skip() {
+        let cache = H3CapabilityCache::new();
+        let key = "udp-blocked.example.test:443";
+        let h3_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+
+        let started = Instant::now();
+        let outcome1 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<&'static str, &'static str>("udp blocked") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-first") }
+            },
+        )
+        .await
+        .expect("immediate H2 fallback");
+
+        assert_eq!(outcome1, H3FallbackOutcome::Http2("h2-first"));
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "immediate H3 failure must not wait for 300ms stagger"
+        );
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 1);
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+
+        // Next call skips H3 completely with 0ms delay and dials H2 directly.
+        let started_second = Instant::now();
+        let outcome2 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3-should-not-run") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-cached") }
+            },
+        )
+        .await
+        .expect("negative cache direct H2");
+
+        assert_eq!(outcome2, H3FallbackOutcome::Http2("h2-cached"));
+        assert_eq!(started_second.elapsed(), Duration::ZERO);
+        assert_eq!(
+            h3_calls.load(Ordering::SeqCst),
+            1,
+            "H3 must not be attempted while negatively cached"
+        );
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_hanging_past_stagger_triggers_h2_fallback_cancels_h3_and_caches_negative_entry() {
+        let cache = H3CapabilityCache::new();
+        let key = "blackhole-udp.example.test:443";
+        let h3_dropped = Arc::new(AtomicUsize::new(0));
+        let h2_started_at = Arc::new(StdMutex::new(None::<Duration>));
+
+        let started = Instant::now();
+        let h3_dropped_ref = Arc::clone(&h3_dropped);
+        let h2_started_ref = Arc::clone(&h2_started_at);
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                let probe = CancelDropProbe(h3_dropped_ref);
+                async move {
+                    let _probe = probe;
+                    std::future::pending::<Result<&'static str, &'static str>>().await
+                }
+            },
+            || {
+                *lock_unpoisoned(&h2_started_ref) = Some(started.elapsed());
+                async {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok::<&'static str, &'static str>("h2-won")
+                }
+            },
+        )
+        .await
+        .expect("H2 fallback wins after stagger");
+
+        assert_eq!(outcome, H3FallbackOutcome::Http2("h2-won"));
+        assert_eq!(
+            *lock_unpoisoned(&h2_started_at),
+            Some(H3_FALLBACK_STAGGER),
+            "H2 must launch right at the 300ms stagger boundary"
+        );
+        assert_eq!(
+            started.elapsed(),
+            H3_FALLBACK_STAGGER + Duration::from_millis(25)
+        );
+        assert_eq!(
+            h3_dropped.load(Ordering::SeqCst),
+            1,
+            "losing hanging H3 dial must be cancelled and dropped cleanly"
+        );
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_cache_expires_after_five_minutes_and_reattempts_h3() {
+        let cache = H3CapabilityCache::new();
+        let key = "recovering.example.test:443";
+        let h3_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+
+        // Seed negative cache via H3 failure -> H2 success.
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<&'static str, &'static str>("udp dropped") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, H3FallbackOutcome::Http2("h2"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+
+        // 1 second before TTL expiry: still negatively cached, H3 skipped.
+        tokio::time::advance(H3_NEGATIVE_CACHE_TTL - Duration::from_secs(1)).await;
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+        let still_cached = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-still-cached") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(still_cached, H3FallbackOutcome::Http2("h2-still-cached"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+
+        // Advance past the 5-minute TTL: H3 is re-attempted and succeeds.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!cache.is_h3_negatively_cached(key, Instant::now()));
+        let recovered = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3-recovered") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-unused") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, H3FallbackOutcome::Http3("h3-recovered"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 2);
+        assert!(!cache.is_h3_negatively_cached(key, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_cache_stays_bounded_at_max_entries_with_oldest_eviction() {
+        let cache = H3CapabilityCache::new();
+        let total = H3_NEGATIVE_CACHE_MAX_ENTRIES + 72;
+        for idx in 0..total {
+            let key = format!("ep-{idx}.example.test:443");
+            cache.record_h3_failure(&key, Instant::now());
+            assert!(cache.len() <= H3_NEGATIVE_CACHE_MAX_ENTRIES);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(cache.len(), H3_NEGATIVE_CACHE_MAX_ENTRIES);
+        let now = Instant::now();
+        for idx in 0..72 {
+            let evicted = format!("ep-{idx}.example.test:443");
+            assert!(
+                !cache.is_h3_negatively_cached(&evicted, now),
+                "oldest entry {evicted} should have been evicted"
+            );
+        }
+        for idx in 72..total {
+            let retained = format!("ep-{idx}.example.test:443");
+            assert!(
+                cache.is_h3_negatively_cached(&retained, now),
+                "recent entry {retained} should remain cached"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_handles_both_failing_and_late_h3_win_after_stagger_and_transport_wiring() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput::default())
+            .expect("default config");
+        let endpoint = XhttpEndpoint::new(
+            super::super::config::XhttpScheme::Https,
+            "race.example.test",
+        )
+        .expect("endpoint");
+        let transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http3,
+            XhttpXmuxPolicy::default(),
+        )
+        .expect("transport");
+
+        // 1. Both fail -> returns Both error without negatively caching H3.
+        let both_err = transport
+            .race_h3_with_h2_fallback(
+                || async { Err::<&'static str, &'static str>("h3-down") },
+                || async { Err::<&'static str, &'static str>("h2-down") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            both_err,
+            H3FallbackError::Both {
+                h3: "h3-down",
+                h2: "h2-down"
+            }
+        );
+        assert!(transport.h3_capability_cache().is_empty());
+
+        // 2. H3 finishes slightly after stagger while H2 is slower -> H3 wins and cancels H2.
+        let h2_dropped = Arc::new(AtomicUsize::new(0));
+        let h2_dropped_ref = Arc::clone(&h2_dropped);
+        let late_h3 = transport
+            .race_h3_with_h2_fallback(
+                || async {
+                    tokio::time::sleep(H3_FALLBACK_STAGGER + Duration::from_millis(10)).await;
+                    Ok::<&'static str, &'static str>("h3-late-win")
+                },
+                || {
+                    let probe = CancelDropProbe(h2_dropped_ref);
+                    async move {
+                        let _probe = probe;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok::<&'static str, &'static str>("h2-slower")
+                    }
+                },
+            )
+            .await
+            .expect("late H3 win");
+        assert_eq!(late_h3, H3FallbackOutcome::Http3("h3-late-win"));
+        assert_eq!(h2_dropped.load(Ordering::SeqCst), 1);
+        assert!(transport.h3_capability_cache().is_empty());
     }
 }

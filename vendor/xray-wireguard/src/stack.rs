@@ -19,7 +19,10 @@ use std::{
     future::poll_fn,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{atomic::Ordering, Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     task::{Context, Poll},
     time::{Duration, Instant as Clock},
 };
@@ -240,6 +243,7 @@ pub(crate) struct Stack<P: IpPacket = Packet<Ip>> {
     commands: mpsc::Receiver<Command>,
     incoming: mpsc::Receiver<P>,
     wake: Arc<Notify>,
+    tx_full: Arc<AtomicBool>,
     start: Clock,
     port: u16,
     mtu: usize,
@@ -301,11 +305,16 @@ impl<P: IpPacket> Stack<P> {
             commands,
             incoming,
             wake,
+            tx_full: Arc::new(AtomicBool::new(false)),
             start: Clock::now(),
             port: rand::random::<u16>() | 0xc000,
             mtu: usize::from(mtu),
             tcp_buffer,
         }
+    }
+    pub(crate) fn with_tx_full(mut self, tx_full: Arc<AtomicBool>) -> Self {
+        self.tx_full = tx_full;
+        self
     }
     fn now(&self) -> Instant {
         Instant::from_millis(self.start.elapsed().as_millis().min(i64::MAX as u128) as i64)
@@ -328,6 +337,7 @@ impl<P: IpPacket> Stack<P> {
             // queue unpolled. So the loop waits for a slot itself instead of
             // counting on whoever drains the queue to say so.
             let full = tx.capacity() == 0;
+            self.tx_full.store(full, Ordering::Release);
             let mut delay = if full {
                 None
             } else {
@@ -565,6 +575,8 @@ impl<P: IpPacket> Stack<P> {
             .interface
             .poll(now, &mut self.device, &mut self.sockets)
             != PollResult::None;
+        self.tx_full
+            .store(self.device.tx.capacity() == 0, Ordering::Release);
         progress |= !removed.is_empty();
         for id in removed {
             if let Some(entry) = self.flows.remove(&id) {
@@ -662,6 +674,36 @@ impl<P: IpPacket> Stack<P> {
                 );
                 let _ = reply.send(Ok(()));
             }
+            Command::SendDatagram { id, payload } => {
+                if let Some(Entry::Udp(flow)) = self.flows.get(&id) {
+                    if !flow.flow.closed.load(Ordering::Acquire) {
+                        let handle = flow.handle;
+                        let remote = flow.remote;
+                        let res = self
+                            .sockets
+                            .get_mut::<udp::Socket>(handle)
+                            .send_slice(&payload, remote);
+                        let res = if matches!(res, Err(udp::SendError::BufferFull))
+                            && self.device.tx.capacity() > 0
+                        {
+                            // Flush queued UDP datagrams into the IP egress queue before
+                            // declaring the socket TX ring full during a fire-and-forget burst.
+                            let now = self.now();
+                            self.interface
+                                .poll(now, &mut self.device, &mut self.sockets);
+                            self.tx_full
+                                .store(self.device.tx.capacity() == 0, Ordering::Release);
+                            self.sockets
+                                .get_mut::<udp::Socket>(handle)
+                                .send_slice(&payload, remote)
+                        } else {
+                            res
+                        };
+                        let _ = DROPS.sent(res);
+                    }
+                }
+            }
+            #[cfg(test)]
             Command::Send { id, payload, reply } => {
                 let result = match self.flows.get(&id) {
                     Some(Entry::Udp(flow)) if !flow.flow.closed.load(Ordering::Acquire) => {

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{atomic::AtomicBool, Arc},
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -73,6 +73,7 @@ impl Netstack {
         let weak_tx = outgoing_tx.downgrade();
         let (incoming, incoming_rx) = mpsc::channel(IP_PACKET_QUEUE);
         let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
+        let tx_full = Arc::new(AtomicBool::new(false));
         let stack = stack::Stack::<Bytes>::new(
             &addresses,
             mtu,
@@ -81,7 +82,8 @@ impl Netstack {
             incoming_rx,
             requests,
             wake.clone(),
-        );
+        )
+        .with_tx_full(tx_full.clone());
         let (finished, done) = watch::channel(false);
         let task_stop = stop.clone();
         tokio::spawn(async move {
@@ -99,7 +101,8 @@ impl Netstack {
                     stop,
                     wake,
                     limits,
-                ),
+                )
+                .with_tx_full(tx_full),
                 outgoing: weak_tx,
                 finished: done,
             })),
@@ -157,7 +160,8 @@ impl Netstack {
     /// Experimental direct TX for unicast UDP. Use the same socket for replies.
     pub async fn open_udp_direct_tx(&self, remote: SocketAddr) -> Result<UdpSession, Error> {
         let mut session = self.open_udp(remote).await?;
-        if !remote.ip().is_multicast() && !remote.ip().is_unspecified()
+        if !remote.ip().is_multicast()
+            && !remote.ip().is_unspecified()
             && remote.ip() != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
         {
             session.raw_tx = Some(self.0.outgoing.clone());
@@ -170,27 +174,54 @@ impl Netstack {
     }
 }
 
-pub(crate) fn emit_udp(local: SocketAddr, remote: SocketAddr, payload: &[u8]) -> Result<Bytes, Error> {
+pub(crate) fn emit_udp(
+    local: SocketAddr,
+    remote: SocketAddr,
+    payload: &[u8],
+) -> Result<Bytes, Error> {
     use smoltcp::phy::ChecksumCapabilities;
-    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr};
+    use smoltcp::wire::{
+        IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr,
+    };
     let caps = ChecksumCapabilities::default();
-    let udp = UdpRepr { src_port: local.port(), dst_port: remote.port() };
+    let udp = UdpRepr {
+        src_port: local.port(),
+        dst_port: remote.port(),
+    };
     let payload_len = udp.header_len() + payload.len();
-    let header = if local.is_ipv4() {20} else {40};
+    let header = if local.is_ipv4() { 20 } else { 40 };
     let mut bytes = bytes::BytesMut::zeroed(header + payload_len);
     match (local.ip(), remote.ip()) {
         (IpAddr::V4(src_addr), IpAddr::V4(dst_addr)) => {
-            Ipv4Repr {src_addr, dst_addr, next_header: IpProtocol::Udp, payload_len, hop_limit:64}
-                .emit(&mut Ipv4Packet::new_unchecked(&mut bytes[..]), &caps);
+            Ipv4Repr {
+                src_addr,
+                dst_addr,
+                next_header: IpProtocol::Udp,
+                payload_len,
+                hop_limit: 64,
+            }
+            .emit(&mut Ipv4Packet::new_unchecked(&mut bytes[..]), &caps);
         }
         (IpAddr::V6(src_addr), IpAddr::V6(dst_addr)) => {
-            Ipv6Repr {src_addr, dst_addr, next_header: IpProtocol::Udp, payload_len, hop_limit:64}
-                .emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..]));
+            Ipv6Repr {
+                src_addr,
+                dst_addr,
+                next_header: IpProtocol::Udp,
+                payload_len,
+                hop_limit: 64,
+            }
+            .emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..]));
         }
         _ => return Err(Error::NoRoute),
     }
-    udp.emit(&mut UdpPacket::new_unchecked(&mut bytes[header..]), &local.ip().into(),
-        &remote.ip().into(), payload.len(), |buf| buf.copy_from_slice(payload), &caps);
+    udp.emit(
+        &mut UdpPacket::new_unchecked(&mut bytes[header..]),
+        &local.ip().into(),
+        &remote.ip().into(),
+        payload.len(),
+        |buf| buf.copy_from_slice(payload),
+        &caps,
+    );
     Ok(bytes.freeze())
 }
 
@@ -302,7 +333,10 @@ mod tests {
                 let got = session.recv().await.unwrap();
                 assert_eq!(got.len(), 1200);
                 let seq = u32::from_be_bytes(got[..4].try_into().unwrap()) as usize;
-                assert_eq!(seq, expected, "burst datagram {expected} dropped or reordered");
+                assert_eq!(
+                    seq, expected,
+                    "burst datagram {expected} dropped or reordered"
+                );
             }
             let _packets = sender.await.unwrap();
             drop(session);
@@ -665,6 +699,43 @@ mod tests {
                 echo_and_close(stream, b"again").await;
             }
             stack.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_send_burst_completes_without_oneshot_stalls_and_errors_after_shutdown() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let local4: IpAddr = "10.66.0.2".parse().unwrap();
+            let (stack, mut packets) = Netstack::start(vec![local4], 1400).unwrap();
+            let remote: SocketAddr = "192.0.2.10:19325".parse().unwrap();
+            let session = stack.open_udp(remote).await.unwrap();
+
+            const BURST: usize = 64;
+            for seq in 0..BURST {
+                let mut payload = [0u8; 512];
+                payload[..4].copy_from_slice(&(seq as u32).to_be_bytes());
+                session.send(&payload).await.unwrap();
+            }
+
+            for expected in 0..BURST {
+                let sent = packets.outgoing.recv().await.unwrap();
+                let ip = Ipv4Packet::new_checked(&sent[..]).unwrap();
+                let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+                assert_eq!(udp.payload().len(), 512);
+                let seq = u32::from_be_bytes(udp.payload()[..4].try_into().unwrap()) as usize;
+                assert_eq!(
+                    seq, expected,
+                    "outbound burst datagram {expected} lost or reordered"
+                );
+            }
+
+            stack.shutdown().await;
+            assert!(matches!(
+                session.send(b"after-close").await,
+                Err(Error::Closed)
+            ));
         })
         .await
         .unwrap();
