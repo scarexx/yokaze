@@ -103,6 +103,7 @@ jobs:
       - run: rustup show active-toolchain
       - name: Build yokaze-sign and verify signing key matches trusted pin
         env:
+          YOKAZE_UPDATE_APP_CLIENT_ID: ${{ vars.YOKAZE_UPDATE_APP_CLIENT_ID }}
           YOKAZE_UPDATE_TRUSTED_KEYS: ${{ vars.YOKAZE_UPDATE_TRUSTED_KEYS }}
           YOKAZE_UPDATE_KEY_ID: ${{ vars.YOKAZE_UPDATE_KEY_ID }}
           YOKAZE_SIGNING_KEY_PKCS8_B64: ${{ secrets.YOKAZE_SIGNING_KEY_PKCS8_B64 }}
