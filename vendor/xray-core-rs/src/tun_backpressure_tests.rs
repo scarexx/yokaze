@@ -144,6 +144,12 @@ fn add_flow(
             remote_closed: false,
             remote_aborted: false,
             send_buffer_idle_since: None,
+            recv_buffer_idle_since: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            hot_send_extra: 0,
+            hot_recv_extra: 0,
+            recv_window_limit: 0,
         },
     );
     handle
@@ -864,6 +870,12 @@ fn tun_tcp_socket_buffers_grow_only_when_the_flow_carries_data() {
             remote_closed: false,
             remote_aborted: false,
             send_buffer_idle_since: None,
+            recv_buffer_idle_since: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            hot_send_extra: 0,
+            hot_recv_extra: 0,
+            recv_window_limit: 0,
         },
     )]);
     let mut budget = FlowBudgetState::new(LOW_MEMORY_FLOW_BUDGET_POLICY);
@@ -1674,6 +1686,12 @@ fn read_socket_data_to_remote_prioritizes_interactive_flow_ahead_of_bulk_under_c
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         ),
         (
@@ -1693,6 +1711,12 @@ fn read_socket_data_to_remote_prioritizes_interactive_flow_ahead_of_bulk_under_c
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         ),
     ]);

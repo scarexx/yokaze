@@ -132,11 +132,11 @@ async fn send_with_headers(
         let port = url.port_or_known_default().expect("validated HTTP port");
         let stream: vpn_vless::BoxedTransportStream = match (proxy, protector) {
             (Some(relay), Some(protector)) => relay
-                .connect_host_on(host, port, protector.clone(), bootstrap)
+                .connect_host_on_cold(host, port, protector.clone(), bootstrap)
                 .await
                 .map_err(io::Error::other)?,
             (Some(relay), None) => relay
-                .connect_host(host, port)
+                .connect_host_cold(host, port)
                 .await
                 .map_err(io::Error::other)?,
             (None, Some(protector)) => {

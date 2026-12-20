@@ -7,15 +7,27 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
-use xray_config::{CoreConfig, OutboundSettings, StreamSecurity, StreamTransport, XhttpMode};
+use xray_config::{
+    CoreConfig, OutboundSettings, SocketOptions as ConfigSocketOptions, StreamSecurity,
+    StreamTransport, TproxyMode, XhttpMode,
+};
 use xray_core_rs::{ExternalOutbound, ExternalOutboundHandle, OutboundRouter, TcpOutbound};
 use xray_routing::{Network, Target, TargetAddr};
 use xray_transport::stream::TransportLayer;
 pub use xray_transport::{BoxedTransportStream, SocketHandle, SocketProtector};
-use xray_transport::{DnsResolver, SystemDnsResolver, TransportDialer};
+use xray_transport::{
+    CustomSocketOption, DEFAULT_MAX_WARM_CARRIERS, DEFAULT_WARM_CARRIER_TTL, DnsResolver,
+    RecordingDnsResolver, SocketOptions, SystemDnsResolver, TransportDialer, WarmCarrierPool,
+};
+
+/// Maximum idle pre-warmed transport carriers kept per compiled outbound.
+pub const MAX_WARM_CARRIERS: usize = DEFAULT_MAX_WARM_CARRIERS;
+/// Maximum lifetime of an idle pre-warmed transport carrier before expiry.
+pub const WARM_TTL: Duration = DEFAULT_WARM_CARRIER_TTL;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,12 +45,25 @@ pub enum Error {
     Unprotected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmCarrierKind {
+    Tcp,
+    Reality,
+}
+
+struct WarmCarrierState {
+    pool: WarmCarrierPool,
+    kind: WarmCarrierKind,
+    socket_options: Option<Arc<SocketOptions>>,
+}
+
 /// One compiled outbound selected by Yokaze. Compile once per policy revision.
 pub struct TcpRelay {
     outbound: TcpOutbound,
     dialer: TransportDialer,
     dedicated_tcp: bool,
     isolated_config: Option<Arc<CoreConfig>>,
+    warm_pool: Option<WarmCarrierState>,
     transport: &'static str,
 }
 
@@ -53,6 +78,19 @@ impl TcpRelay {
         let item = &parsed.config.outbounds[0];
         let may_share = item.mux.is_some() || item.proxy_settings.is_some();
         let raw_transport = matches!(item.stream.transport, StreamTransport::Raw);
+        let no_tcp_masks = item.stream.tcp_fragment.is_none()
+            && item.stream.tcp_header_custom.is_none()
+            && item.stream.tcp_sudoku.is_none()
+            && item.stream.tcp_xmc.is_none();
+        let compiled_sockopt = item
+            .stream
+            .socket_options
+            .as_ref()
+            .and_then(compile_socket_options);
+        let warm_kind = match item.stream.security {
+            StreamSecurity::Reality(_) => WarmCarrierKind::Reality,
+            StreamSecurity::Tls(_) | StreamSecurity::None => WarmCarrierKind::Tcp,
+        };
         let transport = transport_label(
             &item.settings,
             &item.stream.transport,
@@ -63,34 +101,44 @@ impl TcpRelay {
         let config = Arc::new(parsed.config);
         let outbound = select_outbound(config.clone())?;
         let dialer = TransportDialer::system().map_err(|_| Error::Initialization)?;
-        let (dedicated_tcp, isolated_config) = match &outbound {
+        let (dedicated_tcp, isolated_config, warm_eligible) = match &outbound {
             TcpOutbound::Vless(vless) => {
                 let eligible = !may_share && vless.user().pre_connections == 0;
                 let dedicated = eligible && matches!(vless.transport_layer(), TransportLayer::Raw);
                 let isolated = (eligible && xhttp_tcp).then_some(config);
-                (dedicated, isolated)
+                (dedicated, isolated, dedicated && no_tcp_masks)
             }
-            TcpOutbound::Trojan(_)
-            | TcpOutbound::Vmess(_)
+            TcpOutbound::Trojan(_) => {
+                let dedicated = !may_share && raw_transport;
+                let isolated = (!may_share && !dedicated && xhttp_tcp).then_some(config);
+                (dedicated, isolated, dedicated && no_tcp_masks)
+            }
+            TcpOutbound::Vmess(_)
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_) => {
                 let dedicated = !may_share && raw_transport;
                 let isolated = (!may_share && !dedicated && xhttp_tcp).then_some(config);
-                (dedicated, isolated)
+                (dedicated, isolated, false)
             }
             TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::Masque(_) => {
-                (false, None)
+                (false, None, false)
             }
             TcpOutbound::Freedom(_) | TcpOutbound::External(_) | TcpOutbound::Chained { .. } => {
                 return Err(Error::Configuration);
             }
         };
+        let warm_pool = warm_eligible.then(|| WarmCarrierState {
+            pool: WarmCarrierPool::with_config(MAX_WARM_CARRIERS, WARM_TTL),
+            kind: warm_kind,
+            socket_options: compiled_sockopt,
+        });
         Ok(Self {
             outbound,
             dialer,
             dedicated_tcp,
             isolated_config,
+            warm_pool,
             transport,
         })
     }
@@ -106,6 +154,7 @@ impl TcpRelay {
             dialer,
             dedicated_tcp: false,
             isolated_config: None,
+            warm_pool: None,
             transport,
         })
     }
@@ -174,6 +223,24 @@ impl TcpRelay {
             .await
     }
 
+    /// One-shot variant of [`Self::connect_host_on`] for latency probes and single fetches:
+    /// never populates or consumes the background pre-warm carrier pool.
+    pub async fn connect_host_on_cold(
+        &self,
+        host: &str,
+        port: u16,
+        protector: Arc<dyn SocketProtector>,
+        bootstrap: Option<&dyn DnsResolver>,
+    ) -> Result<BoxedTransportStream, Error> {
+        if host.is_empty() || host.len() > 255 || !host.is_ascii() || port == 0 {
+            return Err(Error::Destination);
+        }
+        let target = Target::new(TargetAddr::Domain(host.to_owned()), port, Network::Tcp);
+        let dialer = self.dialer.clone().with_socket_protector(protector);
+        self.open_cold(&target, bootstrap.unwrap_or(&SystemDnsResolver), &dialer)
+            .await
+    }
+
     async fn connect_protected(
         &self,
         target: Target,
@@ -219,6 +286,31 @@ impl TcpRelay {
         self.connect(address, port, &SystemDnsResolver).await
     }
 
+    /// One-shot variant of [`Self::connect_host`] for latency probes and single fetches:
+    /// never populates or consumes the background pre-warm carrier pool.
+    pub async fn connect_host_cold(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<BoxedTransportStream, Error> {
+        let address = match host.parse::<IpAddr>() {
+            Ok(ip) => TargetAddr::Ip(ip),
+            Err(_) if !host.is_empty() && host.len() <= 255 && host.is_ascii() => {
+                TargetAddr::Domain(host.to_owned())
+            }
+            Err(_) => return Err(Error::Destination),
+        };
+        if port == 0 {
+            return Err(Error::Destination);
+        }
+        self.open_cold(
+            &Target::new(address, port, Network::Tcp),
+            &SystemDnsResolver,
+            &self.dialer,
+        )
+        .await
+    }
+
     pub async fn connect(
         &self,
         address: TargetAddr,
@@ -236,7 +328,7 @@ impl TcpRelay {
         .await
     }
 
-    async fn open(
+    async fn open_cold(
         &self,
         target: &Target,
         resolver: &dyn DnsResolver,
@@ -251,6 +343,92 @@ impl TcpRelay {
         .await
         .map_err(|_| Error::Open)
     }
+
+    async fn open(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+    ) -> Result<BoxedTransportStream, Error> {
+        let Some(warm) = &self.warm_pool else {
+            return self.open_cold(target, resolver, dialer).await;
+        };
+
+        let base_dialer = match &warm.socket_options {
+            Some(options) => dialer.clone().with_socket_options(Arc::clone(options)),
+            None => dialer.clone(),
+        };
+
+        let stream = match warm.kind {
+            WarmCarrierKind::Tcp => {
+                let warm_dialer = warm.pool.dialer_for_tcp(&base_dialer);
+                xray_core_rs::open_tcp_stream_with_resolver_and_dialer(
+                    &self.outbound,
+                    target,
+                    resolver,
+                    &warm_dialer,
+                )
+                .await
+            }
+            WarmCarrierKind::Reality => {
+                let (recording_resolver, candidates) = RecordingDnsResolver::new(resolver);
+                let warm_dialer = warm.pool.dialer_for_reality(&base_dialer, candidates);
+                xray_core_rs::open_tcp_stream_with_resolver_and_dialer(
+                    &self.outbound,
+                    target,
+                    &recording_resolver,
+                    &warm_dialer,
+                )
+                .await
+            }
+        }
+        .map_err(|_| Error::Open)?;
+
+        warm.pool.on_flow_succeeded();
+        Ok(stream)
+    }
+
+    #[cfg(test)]
+    fn with_warm_pool_config(mut self, max_carriers: usize, ttl: Duration) -> Self {
+        if let Some(warm) = &mut self.warm_pool {
+            warm.pool = WarmCarrierPool::with_config(max_carriers, ttl);
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn warm_pool(&self) -> Option<&WarmCarrierPool> {
+        self.warm_pool.as_ref().map(|warm| &warm.pool)
+    }
+}
+
+fn compile_socket_options(options: &ConfigSocketOptions) -> Option<Arc<SocketOptions>> {
+    let compiled = SocketOptions {
+        mark: options.mark,
+        tcp_fast_open: options.tcp_fast_open,
+        transparent: options.tproxy != TproxyMode::Off,
+        tcp_keep_alive_idle: options.tcp_keep_alive_idle,
+        tcp_keep_alive_interval: options.tcp_keep_alive_interval,
+        tcp_congestion: options.tcp_congestion.clone(),
+        tcp_window_clamp: options.tcp_window_clamp,
+        tcp_max_seg: options.tcp_max_seg,
+        tcp_user_timeout: options.tcp_user_timeout,
+        interface: options.interface.clone(),
+        multipath_tcp: options.tcp_mptcp,
+        custom: options
+            .custom
+            .iter()
+            .map(|custom| CustomSocketOption {
+                system: custom.system.clone(),
+                network: custom.network.clone(),
+                level: custom.level.clone(),
+                opt: custom.opt.clone(),
+                value: custom.value.clone(),
+                kind: custom.kind.clone(),
+            })
+            .collect(),
+    };
+    (compiled != SocketOptions::default()).then(|| Arc::new(compiled))
 }
 
 fn transport_label(
@@ -591,6 +769,414 @@ mod tests {
 
             let _ = client.connect_ip("192.0.2.33:443".parse().unwrap()).await;
             peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn prewarm_pool_applies_only_to_standalone_raw_vless_and_trojan_carriers() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let pbk = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        // VLESS-RAW, VLESS-REALITY-Vision, Trojan-TLS -> eligible for pre-warm pool (lazy, unactivated).
+        let vless_vision_reality = TcpRelay::from_outbound(&json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "node.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "reality",
+                "realitySettings": {
+                    "serverName": "example.com",
+                    "fingerprint": "chrome",
+                    "publicKey": pbk,
+                    "shortId": "01020304"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(vless_vision_reality.transport(), "VLESS REALITY");
+        let pool = vless_vision_reality
+            .warm_pool()
+            .expect("VLESS REALITY Vision must have pre-warm carrier pool");
+        assert!(!pool.is_activated());
+        assert_eq!(pool.warm_count(), 0);
+
+        let trojan_tls = TcpRelay::from_outbound(&json!({
+            "protocol": "trojan",
+            "settings": {
+                "address": "node.example",
+                "port": 443,
+                "password": "fixture-password"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "node.example"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(trojan_tls.transport(), "Trojan TLS");
+        assert!(trojan_tls.warm_pool().is_some());
+
+        // XHTTP, WebSocket, and gRPC must NOT enable standalone pre-warm carrier pool.
+        let vless_xhttp = TcpRelay::from_outbound(&json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "node.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": {"serverName": "node.example"},
+                "xhttpSettings": {"path": "/xhttp", "mode": "stream-one"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(vless_xhttp.transport(), "XHTTP stream-one");
+        assert!(vless_xhttp.warm_pool().is_none());
+
+        let vless_grpc = TcpRelay::from_outbound(&json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "node.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "grpc",
+                "security": "tls",
+                "tlsSettings": {"serverName": "node.example"},
+                "grpcSettings": {"serviceName": "tun"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(vless_grpc.transport(), "VLESS gRPC");
+        assert!(vless_grpc.warm_pool().is_none());
+
+        let trojan_ws = TcpRelay::from_outbound(&json!({
+            "protocol": "trojan",
+            "settings": {
+                "address": "node.example",
+                "port": 8443,
+                "password": "fixture-password"
+            },
+            "streamSettings": {
+                "network": "ws",
+                "security": "tls",
+                "tlsSettings": {"serverName": "node.example", "alpn": ["http/1.1"]},
+                "wsSettings": {"path": "/live", "host": "node.example"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(trojan_ws.transport(), "Trojan WS");
+        assert!(trojan_ws.warm_pool().is_none());
+    }
+
+    #[tokio::test]
+    async fn prewarm_carrier_pool_lazy_activation_warm_hit_ttl_expiry_and_drop_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+
+        timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let id = uuid::Uuid::new_v4();
+            let accepted_count = Arc::new(AtomicUsize::new(0));
+            let active_server_peers = Arc::new(AtomicUsize::new(0));
+
+            let accepted_ref = Arc::clone(&accepted_count);
+            let active_ref = Arc::clone(&active_server_peers);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepted_ref.fetch_add(1, Ordering::SeqCst);
+                    let active_peer = Arc::clone(&active_ref);
+                    active_peer.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 26];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&[0, 0]).await;
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                        active_peer.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+
+            let relay = TcpRelay::from_outbound(&json!({
+                "protocol": "vless",
+                "settings": {
+                    "address": address.ip().to_string(),
+                    "port": address.port(),
+                    "id": id.to_string(),
+                    "encryption": "none"
+                },
+                "streamSettings": {"network": "raw", "security": "none"}
+            }))
+            .unwrap()
+            .with_warm_pool_config(MAX_WARM_CARRIERS, Duration::from_millis(120));
+
+            // 1. Lazy activation: idle outbound must NOT probe or pre-warm before first flow.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let pool = relay.warm_pool().expect("warm pool installed");
+            assert!(!pool.is_activated());
+            assert_eq!(pool.warm_count(), 0);
+            assert_eq!(accepted_count.load(Ordering::SeqCst), 0);
+
+            // 2. First real flow runs cold and triggers lazy background warming up to MAX_WARM_CARRIERS (2).
+            let mut s1 = relay
+                .connect_ip("192.0.2.33:8080".parse().unwrap())
+                .await
+                .unwrap();
+            s1.write_all(b"one!").await.unwrap();
+            let mut out1 = Vec::new();
+            s1.read_to_end(&mut out1).await.unwrap();
+            assert_eq!(out1, b"one!");
+            assert!(pool.is_activated());
+            assert_eq!(pool.cold_dials(), 1);
+            assert_eq!(pool.warm_hits(), 0);
+
+            // Wait briefly for bounded background pre-warm to populate 2 warm carriers.
+            for _ in 0..40 {
+                if pool.warm_count() == MAX_WARM_CARRIERS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                pool.warm_count(),
+                MAX_WARM_CARRIERS,
+                "pool should pre-warm up to MAX_WARM_CARRIERS (2)"
+            );
+            let accepted_before_hit = accepted_count.load(Ordering::SeqCst);
+            assert_eq!(accepted_before_hit, 1 + MAX_WARM_CARRIERS);
+
+            // 3. Second real flow hits a warm carrier immediately with zero cold dial!
+            let mut s2 = relay
+                .connect_ip("192.0.2.33:8080".parse().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(pool.warm_hits(), 1);
+            assert_eq!(pool.cold_dials(), 1);
+            s2.write_all(b"two!").await.unwrap();
+            let mut out2 = Vec::new();
+            s2.read_to_end(&mut out2).await.unwrap();
+            assert_eq!(out2, b"two!");
+
+            // Wait for background replenish to top back up to 2 carriers.
+            for _ in 0..40 {
+                if pool.warm_count() == MAX_WARM_CARRIERS && !pool.is_replenishing() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(pool.warm_count(), MAX_WARM_CARRIERS);
+
+            // 4. TTL expiry: after waiting past 120ms TTL, stale carriers are evicted
+            // and the next flow falls back cleanly to a fresh cold dial.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut s3 = relay
+                .connect_ip("192.0.2.33:8080".parse().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                pool.warm_hits(),
+                1,
+                "expired warm carriers must not be served"
+            );
+            assert_eq!(
+                pool.cold_dials(),
+                2,
+                "expired warm pool must dial a fresh carrier"
+            );
+            s3.write_all(b"thr!").await.unwrap();
+            let mut out3 = Vec::new();
+            s3.read_to_end(&mut out3).await.unwrap();
+            assert_eq!(out3, b"thr!");
+
+            // Let replenish populate carriers again, then drop TcpRelay and verify
+            // every pooled warm socket closes cleanly on server side (zero leak!).
+            for _ in 0..40 {
+                if pool.warm_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(active_server_peers.load(Ordering::SeqCst) > 0);
+            let maybe_in_flight = pool.in_flight_abort_handle();
+
+            drop(relay);
+            for _ in 0..40 {
+                if active_server_peers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                active_server_peers.load(Ordering::SeqCst),
+                0,
+                "dropping TcpRelay must close all pooled warm carriers immediately"
+            );
+            if let Some(handle) = maybe_in_flight {
+                assert!(
+                    handle.is_finished(),
+                    "dropping TcpRelay must cancel any in-flight replenish task"
+                );
+            }
+
+            server_task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prewarm_pool_discards_peer_closed_carriers_and_bypasses_redirected_flows() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingProtector(Arc<AtomicUsize>);
+        impl SocketProtector for RecordingProtector {
+            fn protect(&self, _socket: SocketHandle) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let id = uuid::Uuid::new_v4();
+            let accept_index = Arc::new(AtomicUsize::new(0));
+            let dropped_warm = Arc::new(AtomicBool::new(false));
+
+            let accept_index_ref = Arc::clone(&accept_index);
+            let dropped_ref = Arc::clone(&dropped_warm);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = accept_index_ref.fetch_add(1, Ordering::SeqCst);
+                    if idx == 2 {
+                        // Connection #2 is the background warm carrier after flow 1:
+                        // close it immediately (FIN) to simulate peer idle timeout.
+                        drop(stream);
+                        dropped_ref.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 26];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&[0, 0]).await;
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let relay = TcpRelay::from_outbound(&json!({
+                "protocol": "vless",
+                "settings": {
+                    "address": address.ip().to_string(),
+                    "port": address.port(),
+                    "id": id.to_string(),
+                    "encryption": "none"
+                },
+                "streamSettings": {"network": "raw", "security": "none"}
+            }))
+            .unwrap()
+            .with_warm_pool_config(1, Duration::from_secs(45));
+
+            // 1. Redirected per-app flow (conn #0) must bypass warm pool and invoke its protector.
+            let protected_calls = Arc::new(AtomicUsize::new(0));
+            let mut redirected = relay
+                .connect_protected_ip(
+                    "192.0.2.33:8080".parse().unwrap(),
+                    RecordingProtector(Arc::clone(&protected_calls)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(protected_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                !relay.warm_pool().unwrap().is_activated(),
+                "redirected protected flows must not activate or share the warm pool"
+            );
+            redirected.write_all(b"red!").await.unwrap();
+            let mut red_out = Vec::new();
+            redirected.read_to_end(&mut red_out).await.unwrap();
+            assert_eq!(red_out, b"red!");
+
+            // 2. First normal flow (conn #1) activates pool; conn #2 (warm carrier) is
+            // immediately closed by server (FIN) so it is dead when flow 2 arrives.
+            let mut flow1 = relay
+                .connect_ip("192.0.2.33:8080".parse().unwrap())
+                .await
+                .unwrap();
+            flow1.write_all(b"ok1!").await.unwrap();
+            let mut out1 = Vec::new();
+            flow1.read_to_end(&mut out1).await.unwrap();
+            assert_eq!(out1, b"ok1!");
+
+            let pool = relay.warm_pool().unwrap();
+            for _ in 0..40 {
+                if pool.warm_count() == 1 && dropped_warm.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Give loopback FIN a moment to arrive at the pooled client socket.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Flow 2 must probe & discard the peer-closed warm carrier and dial fresh cleanly.
+            let mut flow2 = relay
+                .connect_ip("192.0.2.33:8080".parse().unwrap())
+                .await
+                .unwrap();
+            flow2.write_all(b"ok2!").await.unwrap();
+            let mut out2 = Vec::new();
+            flow2.read_to_end(&mut out2).await.unwrap();
+            assert_eq!(out2, b"ok2!");
+            assert_eq!(
+                pool.warm_hits(),
+                0,
+                "peer-closed warm carrier must be discarded instead of served"
+            );
+            assert_eq!(pool.cold_dials(), 2);
+
+            // 3. Direct non-blocking liveness probe verification (open, EOF, unexpected bytes).
+            let (a, b) = tokio::io::duplex(64);
+            let mut boxed: BoxedTransportStream = Box::new(a);
+            assert!(xray_transport::probe_warm_stream_alive(&mut boxed));
+            drop(b);
+            assert!(!xray_transport::probe_warm_stream_alive(&mut boxed));
+
+            let (a2, mut b2) = tokio::io::duplex(64);
+            b2.write_all(b"unexpected").await.unwrap();
+            let mut boxed2: BoxedTransportStream = Box::new(a2);
+            assert!(!xray_transport::probe_warm_stream_alive(&mut boxed2));
+
+            drop(relay);
+            server_task.abort();
         })
         .await
         .unwrap();

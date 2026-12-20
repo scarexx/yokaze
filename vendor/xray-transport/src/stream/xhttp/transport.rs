@@ -17,7 +17,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -78,18 +78,44 @@ const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // progress against low-limit peers.
 const H3_REQUESTS_PER_CONNECTION: usize = 1;
 
-/// Delay before launching a parallel HTTP/2 fallback dial while HTTP/3 is still handshaking.
+/// Delay before launching a parallel HTTP/2 fallback dial while HTTP/3 is still
+/// handshaking on a cold (uncached) endpoint.
 pub const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(300);
+/// Extended HTTP/3 preference window before launching a safety HTTP/2 fallback
+/// on an endpoint already proven to support HTTP/3 in the positive cache.
+pub const H3_POSITIVE_FALLBACK_STAGGER: Duration = Duration::from_secs(2);
 /// Time-to-live for negative HTTP/3 capability cache entries (5 minutes).
 pub const H3_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Hard upper bound on negatively cached endpoint keys (oldest entry evicted first).
 pub const H3_NEGATIVE_CACHE_MAX_ENTRIES: usize = 128;
+/// Time-to-live for positive HTTP/3 capability cache entries (5 minutes).
+pub const H3_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Hard upper bound on positively cached endpoint keys (oldest entry evicted first).
+pub const H3_POSITIVE_CACHE_MAX_ENTRIES: usize = 128;
 
-/// Bounded negative capability cache tracking endpoints where HTTP/3 (QUIC)
-/// failed or timed out past [`H3_FALLBACK_STAGGER`].
+/// Transferred byte threshold on an active XMUX client slot above which the
+/// slot is classified as bulk-loaded so interactive flows prefer lighter slots.
+const XMUX_BULK_SLOT_BYTES_THRESHOLD: u64 = 256 * 1024;
+/// Load score penalty added to a bulk-loaded slot when selecting the
+/// least-loaded XMUX slot (isolates interactive streams away from bulk HoL).
+const XMUX_BULK_SLOT_LOAD_PENALTY: i32 = 4;
+
+#[derive(Debug, Default)]
+struct H3CapabilityCacheState {
+    negative: VecDeque<(String, Instant)>,
+    positive: VecDeque<(String, Instant)>,
+}
+
+/// Bounded positive & negative HTTP/3 capability cache.
+///
+/// - Negative entries track endpoints where HTTP/3 (QUIC) failed or timed out
+///   so subsequent dials skip straight to HTTP/2 for [`H3_NEGATIVE_CACHE_TTL`].
+/// - Positive entries track endpoints where HTTP/3 succeeded cleanly so
+///   subsequent dials prefer HTTP/3 immediately without the cold 300 ms HTTP/2
+///   stagger race, while any failure immediately evicts the positive entry.
 #[derive(Debug, Default)]
 pub struct H3CapabilityCache {
-    entries: StdMutex<VecDeque<(String, Instant)>>,
+    state: StdMutex<H3CapabilityCacheState>,
 }
 
 impl H3CapabilityCache {
@@ -98,45 +124,87 @@ impl H3CapabilityCache {
     }
 
     pub fn is_h3_negatively_cached(&self, key: &str, now: Instant) -> bool {
-        let mut entries = lock_unpoisoned(&self.entries);
-        let Some(index) = entries.iter().position(|(cached, _)| cached == key) else {
+        let mut state = lock_unpoisoned(&self.state);
+        let Some(index) = state.negative.iter().position(|(cached, _)| cached == key) else {
             return false;
         };
-        let recorded_at = entries[index].1;
+        let recorded_at = state.negative[index].1;
         let valid = recorded_at
             .checked_add(H3_NEGATIVE_CACHE_TTL)
             .is_some_and(|expires_at| now < expires_at);
         if !valid {
-            entries.remove(index);
+            state.negative.remove(index);
+        }
+        valid
+    }
+
+    pub fn is_h3_positively_cached(&self, key: &str, now: Instant) -> bool {
+        let mut state = lock_unpoisoned(&self.state);
+        let Some(index) = state.positive.iter().position(|(cached, _)| cached == key) else {
+            return false;
+        };
+        let recorded_at = state.positive[index].1;
+        let valid = recorded_at
+            .checked_add(H3_POSITIVE_CACHE_TTL)
+            .is_some_and(|expires_at| now < expires_at);
+        if !valid {
+            state.positive.remove(index);
         }
         valid
     }
 
     pub fn record_h3_failure(&self, key: &str, now: Instant) {
-        let mut entries = lock_unpoisoned(&self.entries);
-        entries.retain(|(cached, recorded_at)| {
+        let mut state = lock_unpoisoned(&self.state);
+        state.positive.retain(|(cached, _)| cached != key);
+        state.negative.retain(|(cached, recorded_at)| {
             cached != key
                 && recorded_at
                     .checked_add(H3_NEGATIVE_CACHE_TTL)
                     .is_some_and(|expires_at| now < expires_at)
         });
-        while entries.len() >= H3_NEGATIVE_CACHE_MAX_ENTRIES {
-            entries.pop_front();
+        while state.negative.len() >= H3_NEGATIVE_CACHE_MAX_ENTRIES {
+            state.negative.pop_front();
         }
-        entries.push_back((key.to_owned(), now));
+        state.negative.push_back((key.to_owned(), now));
+    }
+
+    pub fn evict_h3_positive(&self, key: &str) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.positive.retain(|(cached, _)| cached != key);
     }
 
     pub fn record_h3_success(&self, key: &str) {
-        let mut entries = lock_unpoisoned(&self.entries);
-        entries.retain(|(cached, _)| cached != key);
+        self.record_h3_success_at(key, Instant::now());
     }
 
+    pub fn record_h3_success_at(&self, key: &str, now: Instant) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.negative.retain(|(cached, _)| cached != key);
+        state.positive.retain(|(cached, recorded_at)| {
+            cached != key
+                && recorded_at
+                    .checked_add(H3_POSITIVE_CACHE_TTL)
+                    .is_some_and(|expires_at| now < expires_at)
+        });
+        while state.positive.len() >= H3_POSITIVE_CACHE_MAX_ENTRIES {
+            state.positive.pop_front();
+        }
+        state.positive.push_back((key.to_owned(), now));
+    }
+
+    /// Number of negatively cached endpoints currently held.
     pub fn len(&self) -> usize {
-        lock_unpoisoned(&self.entries).len()
+        lock_unpoisoned(&self.state).negative.len()
     }
 
+    /// Whether no negatively cached endpoints are currently held.
     pub fn is_empty(&self) -> bool {
-        lock_unpoisoned(&self.entries).is_empty()
+        lock_unpoisoned(&self.state).negative.is_empty()
+    }
+
+    /// Number of positively cached endpoints currently held.
+    pub fn positive_len(&self) -> usize {
+        lock_unpoisoned(&self.state).positive.len()
     }
 }
 
@@ -195,16 +263,26 @@ where
     F2: FnOnce() -> Fut2,
     Fut2: Future<Output = Result<H2, E2>>,
 {
-    if cache.is_h3_negatively_cached(key, clock()) {
+    let now = clock();
+    if cache.is_h3_negatively_cached(key, now) {
         return dial_h2()
             .await
             .map(H3FallbackOutcome::Http2)
             .map_err(H3FallbackError::Http2);
     }
 
+    // Positively cached endpoints already proved HTTP/3 connectivity, so prefer
+    // H3 directly without launching a speculative H2 race at 300ms. Keep a
+    // bounded safety fallback window in case UDP becomes blackholed later.
+    let stagger_delay = if cache.is_h3_positively_cached(key, now) {
+        H3_POSITIVE_FALLBACK_STAGGER
+    } else {
+        H3_FALLBACK_STAGGER
+    };
+
     let h3_fut = dial_h3();
     tokio::pin!(h3_fut);
-    let stagger = tokio::time::sleep(H3_FALLBACK_STAGGER);
+    let stagger = tokio::time::sleep(stagger_delay);
     tokio::pin!(stagger);
 
     tokio::select! {
@@ -212,10 +290,11 @@ where
         h3_result = &mut h3_fut => {
             match h3_result {
                 Ok(h3) => {
-                    cache.record_h3_success(key);
+                    cache.record_h3_success_at(key, clock());
                     return Ok(H3FallbackOutcome::Http3(h3));
                 }
                 Err(h3_err) => {
+                    cache.evict_h3_positive(key);
                     return match dial_h2().await {
                         Ok(h2) => {
                             cache.record_h3_failure(key, clock());
@@ -241,10 +320,11 @@ where
         tokio::select! {
             h3_result = &mut h3_fut, if h3_failed.is_none() => match h3_result {
                 Ok(h3) => {
-                    cache.record_h3_success(key);
+                    cache.record_h3_success_at(key, clock());
                     return Ok(H3FallbackOutcome::Http3(h3));
                 }
                 Err(h3_err) => {
+                    cache.evict_h3_positive(key);
                     if let Some(h2_err) = h2_failed.take() {
                         return Err(H3FallbackError::Both {
                             h3: h3_err,
@@ -2669,7 +2749,20 @@ impl AsyncRead for XhttpLogicalStream {
             this.failure.record_io(&error);
             return Poll::Ready(Err(error));
         }
+        let before = output.filled().len();
         match Pin::new(&mut this.downlink).poll_read(cx, output) {
+            Poll::Ready(Ok(())) => {
+                let read = output.filled().len().saturating_sub(before);
+                if read > 0 {
+                    let client = this
+                        ._usage
+                        .download
+                        .as_ref()
+                        .map_or(&this._usage.upload.client, |usage| &usage.client);
+                    client.record_transfer_bytes(read);
+                }
+                Poll::Ready(Ok(()))
+            }
             Poll::Ready(Err(error)) => {
                 if !is_gzip_decode_error(&error) {
                     this.retire_clients();
@@ -2677,7 +2770,7 @@ impl AsyncRead for XhttpLogicalStream {
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2696,12 +2789,18 @@ impl AsyncWrite for XhttpLogicalStream {
             return Poll::Ready(Err(error));
         }
         match Pin::new(&mut this.uplink).poll_write(cx, input) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    this._usage.upload.client.record_transfer_bytes(written);
+                }
+                Poll::Ready(Ok(written))
+            }
             Poll::Ready(Err(error)) => {
                 this.retire_clients();
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -2962,15 +3061,28 @@ impl XmuxManager {
                 drop(clients);
                 Ok((client, usage))
             } else {
-                let selected = if eligible.len() == 1 {
-                    eligible[0]
+                // Prefer the least-loaded healthy slot (idle slots first, then
+                // lowest active stream count while steering new flows away from
+                // bulk-heavy slots to prevent HTTP/2 HoL blocking). Ties among
+                // equally loaded minimum-score slots break uniformly via RNG.
+                let min_load = eligible
+                    .iter()
+                    .map(|&index| clients[index].effective_load())
+                    .min()
+                    .unwrap_or(0);
+                let least_loaded: Vec<usize> = eligible
+                    .into_iter()
+                    .filter(|&index| clients[index].effective_load() == min_load)
+                    .collect();
+                let selected = if least_loaded.len() == 1 {
+                    least_loaded[0]
                 } else {
                     let mut rng = self
                         .rng
                         .lock()
                         .map_err(|_| XhttpTransportError::RandomStatePoisoned)?;
-                    let offset = draw_index(eligible.len(), &mut **rng)?;
-                    eligible[offset]
+                    let offset = draw_index(least_loaded.len(), &mut **rng)?;
+                    least_loaded[offset]
                 };
                 let client = Arc::clone(&clients[selected]);
                 let left_usage = client.left_usage.load(Ordering::Acquire);
@@ -3047,6 +3159,7 @@ impl XmuxManager {
             ),
             h3_pool: H3Pool::new(Arc::clone(&self.clock), self.h2_idle_timeout),
             open_usage: AtomicI32::new(0),
+            active_transfer_bytes: AtomicU64::new(0),
             left_usage: AtomicI32::new(left_usage),
             left_requests: AtomicI32::new(left_requests),
             unreusable_at,
@@ -3064,6 +3177,9 @@ struct XmuxClient {
     h2_pool: H2Pool,
     h3_pool: H3Pool,
     open_usage: AtomicI32,
+    /// Cumulative payload bytes transferred while this slot has active flows;
+    /// reset to zero when `open_usage` returns to zero.
+    active_transfer_bytes: AtomicU64,
     left_usage: AtomicI32,
     left_requests: AtomicI32,
     unreusable_at: Option<Instant>,
@@ -3123,6 +3239,28 @@ impl XmuxClient {
         self.open_usage.load(Ordering::Acquire) > 0
     }
 
+    fn record_transfer_bytes(&self, bytes: usize) {
+        self.active_transfer_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Effective load score used to isolate interactive flows from busy or
+    /// bulk-transferring XMUX slots.
+    fn effective_load(&self) -> i32 {
+        let active = self.open_usage.load(Ordering::Acquire).max(0);
+        if active == 0 {
+            return 0;
+        }
+        let bulk_penalty = if self.active_transfer_bytes.load(Ordering::Acquire)
+            >= XMUX_BULK_SLOT_BYTES_THRESHOLD
+        {
+            XMUX_BULK_SLOT_LOAD_PENALTY
+        } else {
+            0
+        };
+        active.saturating_add(bulk_penalty)
+    }
+
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
         self.abort_network_watcher();
@@ -3166,7 +3304,11 @@ impl XmuxUsageLease {
 
 impl Drop for XmuxUsageLease {
     fn drop(&mut self) {
-        self.client.open_usage.fetch_sub(1, Ordering::AcqRel);
+        if self.client.open_usage.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.client
+                .active_transfer_bytes
+                .store(0, Ordering::Release);
+        }
     }
 }
 
@@ -4548,6 +4690,94 @@ mod xmux_reservation_tests {
             task.abort();
         }
     }
+
+    #[tokio::test]
+    async fn xmux_least_loaded_slot_avoids_busy_and_bulk_slots_while_preserving_limits() {
+        let rng: Arc<StdMutex<Box<dyn RngCore + Send>>> =
+            Arc::new(StdMutex::new(Box::new(StepRng::new(0, 0))));
+        // Default-like max_connections=3, c_max_reuse_times=10.
+        let policy = XhttpXmuxPolicy {
+            max_concurrency: XhttpRange::exact(0),
+            max_connections: XhttpRange::exact(3),
+            c_max_reuse_times: XhttpRange::exact(10),
+            h_max_request_times: XhttpRange::exact(100),
+            h_max_reusable_secs: XhttpRange::exact(0),
+            h_keep_alive_period_secs: 0,
+        };
+        let manager = Arc::new(
+            XmuxManager::new(
+                policy,
+                H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+                MAX_H1_IDLE_UPLOAD_STREAMS,
+                rng,
+                Arc::new(Instant::now),
+                HTTP_MULTIPLEXED_IDLE_TIMEOUT,
+            )
+            .expect("xmux manager"),
+        );
+
+        // First 3 selections create 3 distinct slots (honoring max_connections=3).
+        let (slot0, lease0) = manager.select_client().await.unwrap();
+        let (slot1, lease1) = manager.select_client().await.unwrap();
+        let (slot2, lease2) = manager.select_client().await.unwrap();
+        assert!(!Arc::ptr_eq(&slot0, &slot1));
+        assert!(!Arc::ptr_eq(&slot1, &slot2));
+        assert!(!Arc::ptr_eq(&slot0, &slot2));
+        assert_eq!(manager.clients.lock().await.len(), 3);
+
+        // 1. Busy-slot avoidance: mark slot0 bulk-loaded and give slot1 an extra flow,
+        // release slot2 so slot2 is completely idle -> next selection MUST pick idle slot2!
+        slot0.record_transfer_bytes((XMUX_BULK_SLOT_BYTES_THRESHOLD as usize) + 64 * 1024);
+        let extra_slot1_lease = XmuxUsageLease::new(Arc::clone(&slot1));
+        drop(lease2);
+        assert_eq!(slot0.effective_load(), 1 + XMUX_BULK_SLOT_LOAD_PENALTY);
+        assert_eq!(slot1.effective_load(), 2);
+        assert_eq!(slot2.effective_load(), 0);
+
+        let (picked_idle, picked_idle_lease) = manager.select_client().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&picked_idle, &slot2),
+            "least-loaded selection must pick the idle slot (load 0) over busy/bulk slots"
+        );
+        assert_eq!(manager.clients.lock().await.len(), 3);
+
+        // 2. Interactive-vs-bulk isolation: now slot0 has 1 bulk flow (load 5),
+        // slot1 has 2 interactive flows (load 2), slot2 has 1 interactive flow (load 1).
+        // Next interactive flow MUST pick slot2 (load 1), and the one after picks slot1/slot2
+        // (load 2) — NEVER colliding onto bulk slot0!
+        let (picked_light, picked_light_lease) = manager.select_client().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&picked_light, &slot2),
+            "interactive flow must prefer lighter slot2 (load 1) over slot1 (load 2) and bulk slot0 (load 5)"
+        );
+        let (picked_non_bulk, picked_non_bulk_lease) = manager.select_client().await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&picked_non_bulk, &slot0),
+            "interactive flow must avoid bulk-loaded slot0 (load 5) when interactive slots have load 2"
+        );
+
+        // 3. Once the bulk download finishes and slot0 returns to idle, its bulk
+        // byte counter resets and slot0 re-enters service as an idle (load 0) slot.
+        drop(lease0);
+        assert_eq!(slot0.effective_load(), 0);
+        let (reclaimed_slot0, reclaimed_lease0) = manager.select_client().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&reclaimed_slot0, &slot0),
+            "slot0 should become eligible again as idle load 0 once its bulk lease drops"
+        );
+
+        // 4. Verify c_max_reuse_times accounting is preserved under least-loaded selection.
+        assert_eq!(slot0.left_usage.load(Ordering::Acquire), 8);
+
+        drop((
+            lease1,
+            extra_slot1_lease,
+            picked_idle_lease,
+            picked_light_lease,
+            picked_non_bulk_lease,
+            reclaimed_lease0,
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -4869,5 +5099,105 @@ mod h3_fallback_tests {
         assert_eq!(late_h3, H3FallbackOutcome::Http3("h3-late-win"));
         assert_eq!(h2_dropped.load(Ordering::SeqCst), 1);
         assert!(transport.h3_capability_cache().is_empty());
+        assert!(transport
+            .h3_capability_cache()
+            .is_h3_positively_cached("race.example.test", Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_positive_cache_prefers_h3_without_stagger_evicts_on_failure_and_bounds_entries() {
+        let cache = H3CapabilityCache::new();
+        let key = "positive.example.test:443";
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Cold dial succeeds via H3 -> populates positive cache.
+        let outcome1 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<&'static str, &'static str>("h3-warm")
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-unused") }
+            },
+        )
+        .await
+        .expect("cold H3 succeeds");
+        assert_eq!(outcome1, H3FallbackOutcome::Http3("h3-warm"));
+        assert!(cache.is_h3_positively_cached(key, Instant::now()));
+        assert!(!cache.is_h3_negatively_cached(key, Instant::now()));
+        assert_eq!(cache.positive_len(), 1);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Subsequent dial on positively cached endpoint prefers H3 without
+        // launching H2 at the cold 300ms stagger even when H3 takes 500ms.
+        let outcome2 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok::<&'static str, &'static str>("h3-preferred")
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-should-not-launch") }
+            },
+        )
+        .await
+        .expect("positively cached H3 succeeds without H2 stagger");
+        assert_eq!(outcome2, H3FallbackOutcome::Http3("h3-preferred"));
+        assert_eq!(
+            h2_calls.load(Ordering::SeqCst),
+            0,
+            "positively cached endpoint must not launch speculative H2 at 300ms"
+        );
+        assert!(cache.is_h3_positively_cached(key, Instant::now()));
+
+        // 3. Any H3 failure immediately evicts the positive entry, falls back
+        // to H2 with 0ms delay, and records the negative entry.
+        let started_fail = Instant::now();
+        let outcome3 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || async { Err::<&'static str, &'static str>("udp blocked") },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-fallback") }
+            },
+        )
+        .await
+        .expect("immediate H2 fallback on H3 failure");
+        assert_eq!(outcome3, H3FallbackOutcome::Http2("h2-fallback"));
+        assert_eq!(started_fail.elapsed(), Duration::ZERO);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !cache.is_h3_positively_cached(key, Instant::now()),
+            "H3 failure must immediately evict positive cache entry"
+        );
+        assert!(
+            cache.is_h3_negatively_cached(key, Instant::now()),
+            "H3 failure with H2 fallback must record negative cache entry"
+        );
+
+        // 4. Positive cache expires after 5-minute TTL and stays bounded at 128 entries.
+        let bounded = H3CapabilityCache::new();
+        let total = H3_POSITIVE_CACHE_MAX_ENTRIES + 40;
+        for idx in 0..total {
+            let k = format!("pos-{idx}.example.test:443");
+            bounded.record_h3_success_at(&k, Instant::now());
+            assert!(bounded.positive_len() <= H3_POSITIVE_CACHE_MAX_ENTRIES);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(bounded.positive_len(), H3_POSITIVE_CACHE_MAX_ENTRIES);
+        assert!(!bounded.is_h3_positively_cached("pos-0.example.test:443", Instant::now()));
+        let newest = format!("pos-{}.example.test:443", total - 1);
+        assert!(bounded.is_h3_positively_cached(&newest, Instant::now()));
+        tokio::time::advance(H3_POSITIVE_CACHE_TTL + Duration::from_secs(1)).await;
+        assert!(!bounded.is_h3_positively_cached(&newest, Instant::now()));
     }
 }

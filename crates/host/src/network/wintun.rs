@@ -1,18 +1,24 @@
 use std::{
     fs::OpenOptions,
     io::{self, Read},
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::{
         fs::OpenOptionsExt,
         io::{FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, GetLastError},
     NetworkManagement::{
@@ -44,6 +50,12 @@ const INBOUND_SLAB_CAPACITY: usize = 256 * 1024;
 const INBOUND_DROP_BURST_LIMIT: usize = 1024;
 const OUTBOUND_BATCH_LIMIT: usize = 128;
 const IPPROTO_IGMP: u8 = 2;
+const IPPROTO_UDP: u8 = 17;
+const DNS_PORT: u16 = 53;
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_CLASS_IN: u16 = 1;
+const MAX_DNS_PRE_OFFLOAD_IPS: usize = 16;
 
 struct PacketSlab {
     buf: BytesMut,
@@ -76,7 +88,8 @@ impl PacketSlab {
     }
 }
 
-fn collect_inbound_batch<P, E, F, B>(
+fn collect_inbound_batch_into<P, E, F, B>(
+    batch: &mut Vec<Bytes>,
     first: P,
     mut try_next: F,
     as_bytes: B,
@@ -84,17 +97,19 @@ fn collect_inbound_batch<P, E, F, B>(
     slab: &mut PacketSlab,
     batch_limit: usize,
     drop_burst_limit: usize,
-) -> Result<(Vec<Bytes>, usize), E>
+) -> Result<usize, E>
 where
     F: FnMut() -> Result<Option<P>, E>,
     B: Fn(&P) -> &[u8],
 {
-    let mut batch = Vec::new();
+    batch.clear();
     let mut dropped = 0usize;
     {
         let bytes = as_bytes(&first);
         if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
-            batch.reserve(16);
+            if batch.capacity() == 0 {
+                batch.reserve(16);
+            }
             batch.push(slab.copy_from_slice(bytes));
         } else {
             dropped += 1;
@@ -109,7 +124,7 @@ where
         {
             let bytes = as_bytes(&packet);
             if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
-                if batch.is_empty() {
+                if batch.capacity() == 0 {
                     batch.reserve(16);
                 }
                 batch.push(slab.copy_from_slice(bytes));
@@ -120,6 +135,34 @@ where
         drop(packet);
     }
 
+    Ok(dropped)
+}
+
+#[cfg(test)]
+fn collect_inbound_batch<P, E, F, B>(
+    first: P,
+    try_next: F,
+    as_bytes: B,
+    subnet_broadcasts: &[Ipv4Addr],
+    slab: &mut PacketSlab,
+    batch_limit: usize,
+    drop_burst_limit: usize,
+) -> Result<(Vec<Bytes>, usize), E>
+where
+    F: FnMut() -> Result<Option<P>, E>,
+    B: Fn(&P) -> &[u8],
+{
+    let mut batch = Vec::new();
+    let dropped = collect_inbound_batch_into(
+        &mut batch,
+        first,
+        try_next,
+        as_bytes,
+        subnet_broadcasts,
+        slab,
+        batch_limit,
+        drop_burst_limit,
+    )?;
     Ok((batch, dropped))
 }
 
@@ -737,12 +780,215 @@ pub(super) enum Endpoint {
     Awg(Box<super::awg::Peer>),
 }
 
+fn extract_udp_dns_reply_payload(packet: &[u8]) -> Option<&[u8]> {
+    let first = *packet.first()?;
+    match first >> 4 {
+        4 => {
+            if packet.len() < 40 || packet[9] != IPPROTO_UDP {
+                return None;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 8 + 12 {
+                return None;
+            }
+            // Ignore fragmented IPv4 packets (MF flag or non-zero fragment offset).
+            if (u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff) != 0 {
+                return None;
+            }
+            let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+            if src_port != DNS_PORT {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([packet[ihl + 4], packet[ihl + 5]]));
+            if udp_len < 8 + 12 || ihl + udp_len > packet.len() {
+                return None;
+            }
+            Some(&packet[ihl + 8..ihl + udp_len])
+        }
+        6 => {
+            if packet.len() < 40 + 8 + 12 || packet[6] != IPPROTO_UDP {
+                return None;
+            }
+            let src_port = u16::from_be_bytes([packet[40], packet[41]]);
+            if src_port != DNS_PORT {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([packet[44], packet[45]]));
+            if udp_len < 8 + 12 || 40 + udp_len > packet.len() {
+                return None;
+            }
+            Some(&packet[48..40 + udp_len])
+        }
+        _ => None,
+    }
+}
+
+fn read_dns_name(dns: &[u8], start: usize, out: &mut [u8; 255]) -> Option<(usize, usize)> {
+    let mut pos = start;
+    let mut next_after_name = None;
+    let mut out_len = 0usize;
+    let mut jumps = 0u8;
+    loop {
+        let len = *dns.get(pos)?;
+        if len == 0 {
+            let end = next_after_name.unwrap_or(pos + 1);
+            return (out_len > 0).then_some((out_len, end));
+        }
+        if (len & 0xc0) == 0xc0 {
+            let lo = *dns.get(pos + 1)?;
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(lo);
+            if ptr >= dns.len() || jumps >= 16 {
+                return None;
+            }
+            if next_after_name.is_none() {
+                next_after_name = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xc0) != 0 {
+            return None;
+        }
+        let label_len = usize::from(len);
+        let label_start = pos + 1;
+        let label_end = label_start.checked_add(label_len)?;
+        let label = dns.get(label_start..label_end)?;
+        if out_len > 0 {
+            if out_len >= 253 {
+                return None;
+            }
+            out[out_len] = b'.';
+            out_len += 1;
+        }
+        if out_len + label_len > 253 {
+            return None;
+        }
+        for &b in label {
+            if b.is_ascii_control() || b == b' ' {
+                return None;
+            }
+            out[out_len] = b.to_ascii_lowercase();
+            out_len += 1;
+        }
+        pos = label_end;
+    }
+}
+
+fn skip_dns_name(dns: &[u8], mut pos: usize) -> Option<usize> {
+    let mut labels = 0u8;
+    loop {
+        let len = *dns.get(pos)?;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xc0) == 0xc0 {
+            dns.get(pos + 1)?;
+            return Some(pos + 2);
+        }
+        if (len & 0xc0) != 0 || labels >= 128 {
+            return None;
+        }
+        pos = pos.checked_add(1 + usize::from(len))?;
+        if pos > dns.len() {
+            return None;
+        }
+        labels += 1;
+    }
+}
+
+/// Inspects an outbound Layer-3 packet about to be injected into Windows via Wintun.
+/// If it is a non-truncated NOERROR UDP DNS reply (src port 53) for a dedicated bulk
+/// game-CDN domain, extracts the answer A/AAAA IPs on the stack (zero heap allocation)
+/// and invokes `TunPolicy::on_dns_resolved` BEFORE the reply reaches Windows so even
+/// the very first download SYN bypasses Wintun at 0.0% service CPU.
+pub(super) fn pre_offload_dns_reply(packet: &[u8], policy: &super::tun_policy::TunPolicy) -> usize {
+    let Some(dns) = extract_udp_dns_reply_payload(packet) else {
+        return 0;
+    };
+    let flags = u16::from_be_bytes([dns[2], dns[3]]);
+    // Require QR=1 (response), TC=0 (not truncated), and RCODE=0 (NOERROR).
+    if (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || (flags & 0x000f) != 0 {
+        return 0;
+    }
+    let qdcount = u16::from_be_bytes([dns[4], dns[5]]);
+    let ancount = u16::from_be_bytes([dns[6], dns[7]]);
+    if qdcount != 1 || ancount == 0 {
+        return 0;
+    }
+    let mut name_buf = [0u8; 255];
+    let Some((name_len, after_name)) = read_dns_name(dns, 12, &mut name_buf) else {
+        return 0;
+    };
+    let Ok(qname) = std::str::from_utf8(&name_buf[..name_len]) else {
+        return 0;
+    };
+    if !super::tun_policy::is_bulk_game_cdn_domain(qname) {
+        return 0;
+    }
+    let Some(mut pos) = after_name.checked_add(4) else {
+        return 0;
+    };
+    if pos > dns.len() {
+        return 0;
+    }
+    let mut ips = [IpAddr::V4(Ipv4Addr::UNSPECIFIED); MAX_DNS_PRE_OFFLOAD_IPS];
+    let mut ip_count = 0usize;
+    for _ in 0..ancount.min(32) {
+        let Some(after_rr_name) = skip_dns_name(dns, pos) else {
+            break;
+        };
+        let Some(rdata_start) = after_rr_name.checked_add(10) else {
+            break;
+        };
+        if rdata_start > dns.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([dns[after_rr_name], dns[after_rr_name + 1]]);
+        let rclass = u16::from_be_bytes([dns[after_rr_name + 2], dns[after_rr_name + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([
+            dns[after_rr_name + 8],
+            dns[after_rr_name + 9],
+        ]));
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            break;
+        };
+        if rdata_end > dns.len() {
+            break;
+        }
+        if rclass == DNS_CLASS_IN && ip_count < MAX_DNS_PRE_OFFLOAD_IPS {
+            if rtype == DNS_TYPE_A && rdlen == 4 {
+                ips[ip_count] = IpAddr::V4(Ipv4Addr::new(
+                    dns[rdata_start],
+                    dns[rdata_start + 1],
+                    dns[rdata_start + 2],
+                    dns[rdata_start + 3],
+                ));
+                ip_count += 1;
+            } else if rtype == DNS_TYPE_AAAA
+                && rdlen == 16
+                && let Ok(octets) = <[u8; 16]>::try_from(&dns[rdata_start..rdata_end])
+            {
+                ips[ip_count] = IpAddr::V6(Ipv6Addr::from(octets));
+                ip_count += 1;
+            }
+        }
+        pos = rdata_end;
+    }
+    if ip_count == 0 {
+        return 0;
+    }
+    policy.on_dns_resolved(qname, &ips[..ip_count])
+}
+
 pub struct PacketBridge {
     session: Arc<Session>,
     read: JoinHandle<io::Result<()>>,
     ingest: JoinHandle<()>,
     write: JoinHandle<io::Result<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    exited: Arc<AtomicBool>,
+    exit_notify: Arc<Notify>,
 }
 
 struct AbortOnDrop<T>(JoinHandle<T>);
@@ -753,11 +999,24 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+struct BridgeExitGuard {
+    exited: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for BridgeExitGuard {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 impl PacketBridge {
     pub fn start(
         adapter: &PersistentAdapter,
         endpoint: Endpoint,
         subnet_broadcasts: Vec<Ipv4Addr>,
+        dns_observer: Option<Arc<super::tun_policy::TunPolicy>>,
     ) -> io::Result<Self> {
         let mut session = None;
         let mut last_err = None;
@@ -788,6 +1047,8 @@ impl PacketBridge {
             io::Error::other(last_err.unwrap_or_else(|| "Wintun start_session failed".into()))
         })?;
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let exited = Arc::new(AtomicBool::new(false));
+        let exit_notify = Arc::new(Notify::new());
         let record_failure = |slot: &Arc<Mutex<Option<String>>>, msg: String| {
             if let Ok(mut guard) = slot.lock()
                 && guard.is_none()
@@ -796,10 +1057,17 @@ impl PacketBridge {
             }
         };
         let (sender, mut receiver) = mpsc::channel::<Vec<Bytes>>(INBOUND_BATCH_QUEUE);
+        let (recycle_tx, mut recycle_rx) = mpsc::channel::<Vec<Bytes>>(INBOUND_BATCH_QUEUE + 2);
         let input = session.clone();
         let read_fail = failure.clone();
+        let read_guard = BridgeExitGuard {
+            exited: exited.clone(),
+            notify: exit_notify.clone(),
+        };
         let read = tokio::task::spawn_blocking(move || {
+            let _exit = read_guard;
             let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
+            let mut spare_batch: Option<Vec<Bytes>> = None;
             loop {
                 let packet = match input.receive_blocking() {
                     Ok(packet) => packet,
@@ -809,7 +1077,12 @@ impl PacketBridge {
                         return Err(error.into());
                     }
                 };
-                let (batch, _dropped) = match collect_inbound_batch(
+                let mut batch = spare_batch
+                    .take()
+                    .or_else(|| recycle_rx.try_recv().ok())
+                    .unwrap_or_else(|| Vec::with_capacity(INBOUND_BATCH_LIMIT));
+                let _dropped = match collect_inbound_batch_into(
+                    &mut batch,
                     packet,
                     || input.try_receive(),
                     |packet| packet.bytes(),
@@ -818,7 +1091,7 @@ impl PacketBridge {
                     INBOUND_BATCH_LIMIT,
                     INBOUND_DROP_BURST_LIMIT,
                 ) {
-                    Ok(result) => result,
+                    Ok(dropped) => dropped,
                     Err(wintun_bindings::Error::ShuttingDown) => return Ok(()),
                     Err(error) => {
                         record_failure(&read_fail, format!("read try_receive: {error}"));
@@ -826,6 +1099,7 @@ impl PacketBridge {
                     }
                 };
                 if batch.is_empty() {
+                    spare_batch = Some(batch);
                     continue;
                 }
                 if sender.blocking_send(batch).is_err() {
@@ -835,12 +1109,17 @@ impl PacketBridge {
             }
         });
         let ingest_fail = failure.clone();
+        let ingest_guard = BridgeExitGuard {
+            exited: exited.clone(),
+            notify: exit_notify.clone(),
+        };
         let (ingest, endpoint, awg_rx) = match endpoint {
             Endpoint::Core(endpoint) => {
                 let input = endpoint.clone();
                 let ingest = tokio::spawn(async move {
-                    while let Some(batch) = receiver.recv().await {
-                        for packet in batch {
+                    let _exit = ingest_guard;
+                    while let Some(mut batch) = receiver.recv().await {
+                        for packet in batch.drain(..) {
                             match input.push_inbound(packet).await {
                                 Ok(())
                                 | Err(TunError::QueueFull | TunError::PacketTooLarge { .. }) => {}
@@ -853,6 +1132,7 @@ impl PacketBridge {
                                 }
                             }
                         }
+                        let _ = recycle_tx.try_send(batch);
                     }
                     record_failure(&ingest_fail, "ingest receiver closed".into());
                 });
@@ -863,6 +1143,7 @@ impl PacketBridge {
                 let (tx, rx) = mpsc::channel(PACKET_QUEUE);
                 let mut peer_task = AbortOnDrop(tokio::spawn(peer.run(awg_in_rx, tx)));
                 let ingest = tokio::spawn(async move {
+                    let _exit = ingest_guard;
                     loop {
                         tokio::select! {
                             _ = &mut peer_task.0 => {
@@ -870,11 +1151,11 @@ impl PacketBridge {
                                 break;
                             }
                             batch = receiver.recv() => {
-                                let Some(batch) = batch else {
+                                let Some(mut batch) = batch else {
                                     record_failure(&ingest_fail, "awg ingest receiver closed".into());
                                     break;
                                 };
-                                for packet in batch {
+                                for packet in batch.drain(..) {
                                     match awg_in_tx.try_send(packet) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(packet)) => {
@@ -889,6 +1170,7 @@ impl PacketBridge {
                                         }
                                     }
                                 }
+                                let _ = recycle_tx.try_send(batch);
                             }
                         }
                     }
@@ -898,22 +1180,32 @@ impl PacketBridge {
         };
         let output = session.clone();
         let write_fail = failure.clone();
+        let write_guard = BridgeExitGuard {
+            exited: exited.clone(),
+            notify: exit_notify.clone(),
+        };
         let write = tokio::spawn(async move {
+            let _exit = write_guard;
             let write_batch = |packets: std::vec::Drain<'_, Bytes>| -> io::Result<()> {
                 let result = write_outbound_batch(
                     packets,
-                    |length, packet| match output.allocate_send_packet(length) {
-                        Ok(mut writable) => {
-                            writable.bytes_mut().copy_from_slice(packet);
-                            output.send_packet(writable);
-                            Ok(OutboundPacketOutcome::Sent)
+                    |length, packet| {
+                        if let Some(policy) = &dns_observer {
+                            pre_offload_dns_reply(packet, policy);
                         }
-                        Err(wintun_bindings::Error::Io(error))
-                            if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) =>
-                        {
-                            Ok(OutboundPacketOutcome::BufferOverflow)
+                        match output.allocate_send_packet(length) {
+                            Ok(mut writable) => {
+                                writable.bytes_mut().copy_from_slice(packet);
+                                output.send_packet(writable);
+                                Ok(OutboundPacketOutcome::Sent)
+                            }
+                            Err(wintun_bindings::Error::Io(error))
+                                if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) =>
+                            {
+                                Ok(OutboundPacketOutcome::BufferOverflow)
+                            }
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(error),
                     },
                     |drops| {
                         if let Some(endpoint) = &endpoint {
@@ -934,13 +1226,17 @@ impl PacketBridge {
                 }
             };
             if let Some(endpoint) = &endpoint {
+                let mut core_batch = Vec::with_capacity(OUTBOUND_BATCH_LIMIT);
                 loop {
-                    let Ok(mut batch) = endpoint.poll_outbound_batch(OUTBOUND_BATCH_LIMIT).await
-                    else {
+                    if endpoint
+                        .poll_outbound_batch_into(OUTBOUND_BATCH_LIMIT, &mut core_batch)
+                        .await
+                        .is_err()
+                    {
                         record_failure(&write_fail, "core tun poll_outbound closed".into());
                         break;
-                    };
-                    write_batch(batch.drain(..))?;
+                    }
+                    write_batch(core_batch.drain(..))?;
                 }
             } else if let Some(mut rx) = awg_rx {
                 let mut awg_batch = Vec::with_capacity(OUTBOUND_BATCH_LIMIT);
@@ -966,11 +1262,24 @@ impl PacketBridge {
             ingest,
             write,
             failure,
+            exited,
+            exit_notify,
         })
     }
 
     pub fn failed(&self) -> bool {
-        self.read.is_finished() || self.write.is_finished() || self.ingest.is_finished()
+        self.exited.load(Ordering::Acquire)
+            || self.read.is_finished()
+            || self.write.is_finished()
+            || self.ingest.is_finished()
+    }
+
+    pub async fn wait_failed(&self) {
+        let notified = self.exit_notify.notified();
+        if self.failed() {
+            return;
+        }
+        notified.await;
     }
 
     pub fn failure_reason(&self) -> Option<String> {
@@ -1403,5 +1712,165 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, OutboundBatchError::PacketTooLarge(_)));
         assert_eq!(large_drop_flushes, vec![1]);
+    }
+
+    #[test]
+    fn collect_inbound_batch_into_reuses_caller_vec_allocation() {
+        let tun_src = Ipv4Addr::new(198, 19, 254, 2);
+        let broadcasts = [Ipv4Addr::new(198, 19, 254, 3)];
+        let valid = ipv4_packet(17, tun_src, Ipv4Addr::new(104, 29, 144, 34));
+        let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
+        let mut batch = Vec::with_capacity(INBOUND_BATCH_LIMIT);
+        let base_ptr = batch.as_ptr();
+        let base_cap = batch.capacity();
+
+        for _ in 0..3 {
+            let mut queued = std::collections::VecDeque::from([valid.clone(), valid.clone()]);
+            let dropped = collect_inbound_batch_into::<Vec<u8>, (), _, _>(
+                &mut batch,
+                valid.clone(),
+                || Ok(queued.pop_front()),
+                |pkt| pkt.as_slice(),
+                &broadcasts,
+                &mut slab,
+                INBOUND_BATCH_LIMIT,
+                INBOUND_DROP_BURST_LIMIT,
+            )
+            .unwrap();
+            assert_eq!(dropped, 0);
+            assert_eq!(batch.len(), 3);
+            assert_eq!(batch.as_ptr(), base_ptr);
+            assert_eq!(batch.capacity(), base_cap);
+            let _drained: Vec<Bytes> = batch.drain(..).collect();
+        }
+    }
+
+    #[test]
+    fn pre_offload_dns_reply_parses_ipv4_and_ipv6_udp_answers_and_filters_anycast() {
+        use std::collections::BTreeMap;
+        use vpn_subscription::groups::RoutingSource;
+
+        use crate::{
+            network::{
+                offload::{KernelOffloadManager, MockOffloadBackend},
+                tun_policy::TunPolicy,
+            },
+            policy::LivePolicy,
+        };
+
+        fn encode_dns_name(domain: &str, out: &mut Vec<u8>) {
+            for label in domain.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+        }
+
+        fn build_dns_reply(domain: &str, answers: &[(u16, &[u8])]) -> Vec<u8> {
+            let mut dns = Vec::new();
+            dns.extend_from_slice(&[0x12, 0x34, 0x81, 0x80]); // ID, QR=1 NOERROR
+            dns.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            dns.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
+            dns.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT, ARCOUNT
+            encode_dns_name(domain, &mut dns);
+            dns.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+            for &(rtype, rdata) in answers {
+                dns.extend_from_slice(&[0xc0, 0x0c]); // pointer to QNAME
+                dns.extend_from_slice(&rtype.to_be_bytes());
+                dns.extend_from_slice(&1u16.to_be_bytes()); // IN
+                dns.extend_from_slice(&60u32.to_be_bytes()); // TTL
+                dns.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                dns.extend_from_slice(rdata);
+            }
+            dns
+        }
+
+        fn wrap_ipv4_udp(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+            let udp_len = (8 + payload.len()) as u16;
+            let total_len = 20 + udp_len;
+            let mut pkt = vec![0u8; usize::from(total_len)];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+            pkt[9] = IPPROTO_UDP;
+            pkt[12..16].copy_from_slice(&[198, 19, 254, 1]);
+            pkt[16..20].copy_from_slice(&[198, 19, 254, 2]);
+            pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+            pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+            pkt[28..].copy_from_slice(payload);
+            pkt
+        }
+
+        fn wrap_ipv6_udp(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+            let udp_len = (8 + payload.len()) as u16;
+            let mut pkt = vec![0u8; 40 + usize::from(udp_len)];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            pkt[6] = IPPROTO_UDP;
+            pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+            pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+            pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+            pkt[48..].copy_from_slice(payload);
+            pkt
+        }
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: DirectGroup, type: select, proxies: [DIRECT, node-a]}
+rules:
+  - MATCH,DirectGroup
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock,
+            Some((10, "192.168.1.1".parse().unwrap())),
+            Some((10, "fe80::1".parse().unwrap())),
+            std::collections::HashSet::new(),
+        ));
+        let policy = TunPolicy::new(live).kernel_offload(Some(mgr.clone()));
+
+        let valve_v4: IpAddr = "155.133.248.50".parse().unwrap();
+        let cf_v4: IpAddr = "104.16.132.229".parse().unwrap();
+        let valve_v6_addr: Ipv6Addr = "2a01:bc80:2:100::50".parse().unwrap();
+        let valve_v6 = IpAddr::V6(valve_v6_addr);
+
+        // IPv4 DNS reply with CNAME + Valve A + Cloudflare A: only Valve A is pre-offloaded.
+        let mut cname_target = Vec::new();
+        encode_dns_name("edge.steamcontent.com", &mut cname_target);
+        let dns_v4 = build_dns_reply(
+            "Cache1-AMS1.SteamContent.COM",
+            &[
+                (5, &cname_target),
+                (DNS_TYPE_A, &[155, 133, 248, 50]),
+                (DNS_TYPE_A, &[104, 16, 132, 229]),
+            ],
+        );
+        let pkt_v4 = wrap_ipv4_udp(53, 52000, &dns_v4);
+        assert_eq!(pre_offload_dns_reply(&pkt_v4, &policy), 1);
+        assert!(mgr.contains(valve_v4));
+        assert!(!mgr.contains(cf_v4));
+
+        // IPv6 DNS reply with AAAA record pre-offloads /128 route.
+        let dns_v6 = build_dns_reply("dl.vkplay.ru", &[(DNS_TYPE_AAAA, &valve_v6_addr.octets())]);
+        let pkt_v6 = wrap_ipv6_udp(53, 52001, &dns_v6);
+        assert_eq!(pre_offload_dns_reply(&pkt_v6, &policy), 1);
+        assert!(mgr.contains(valve_v6));
+
+        // Non-DNS UDP port (e.g. 443) or non-CDN domain is ignored safely.
+        let non_dns = wrap_ipv4_udp(443, 52000, &dns_v4);
+        assert_eq!(pre_offload_dns_reply(&non_dns, &policy), 0);
+        let non_cdn = wrap_ipv4_udp(
+            53,
+            52002,
+            &build_dns_reply("example.com", &[(DNS_TYPE_A, &[93, 184, 216, 34])]),
+        );
+        assert_eq!(pre_offload_dns_reply(&non_cdn, &policy), 0);
+        assert!(!mgr.contains("93.184.216.34".parse().unwrap()));
     }
 }

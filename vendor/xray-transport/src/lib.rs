@@ -620,25 +620,28 @@ pub async fn connect_tcp_stream(
             return Ok(stream);
         }
     }
-    let stream = match socket_protector {
-        None => TcpStream::connect(addr)
-            .await
-            .map_err(TransportError::Tcp)?,
-        Some(socket_protector) => {
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            }
-            .map_err(TransportError::Tcp)?;
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .map_err(TransportError::Tcp)?;
 
-            socket_protector
-                .protect(SocketHandle::from_tcp_socket(&socket))
-                .map_err(TransportError::SocketProtection)?;
+    if let Some(socket_protector) = socket_protector {
+        socket_protector
+            .protect(SocketHandle::from_tcp_socket(&socket))
+            .map_err(TransportError::SocketProtection)?;
+    }
 
-            socket.connect(addr).await.map_err(TransportError::Tcp)?
-        }
-    };
+    #[cfg(windows)]
+    {
+        // Best-effort Win32 SIO_TCP_INITIAL_RTO (300 ms / 3 SYN retransmissions)
+        // applied before connect() so a dropped first SYN recovers in < 1s
+        // instead of Windows' 5-21s exponential backoff.
+        let _ = socket_options::apply_windows_tcp_initial_rto(&socket);
+    }
+
+    let stream = socket.connect(addr).await.map_err(TransportError::Tcp)?;
 
     // The relay carries many latency-sensitive small frames (VLESS headers,
     // Vision blocks, TLS records); Nagle would delay them behind ACKs.
@@ -888,6 +891,608 @@ pub fn protect_udp_socket(
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+mod warm_carrier {
+    use std::collections::VecDeque;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, Weak};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use tokio::io::ReadBuf;
+    use tokio::task::AbortHandle;
+    use xray_routing::Target;
+
+    use crate::{
+        canonicalize_socket_addr, BoxedTransportStream, ConnectorConfig, DnsLookup, DnsResolver,
+        HappyEyeballsConfig, RealityClientConfig, RealityTlsEngine, ResolvedTcpConnector,
+        SocketProtector, TransportDialer, TransportError,
+    };
+
+    /// Maximum number of idle pre-warmed transport carriers kept per compiled outbound.
+    pub const DEFAULT_MAX_WARM_CARRIERS: usize = 2;
+    /// Maximum age of an idle pre-warmed transport carrier before expiry.
+    pub const DEFAULT_WARM_CARRIER_TTL: Duration = Duration::from_secs(45);
+
+    fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Probes whether an idle outer carrier (TCP or handshaken TLS/REALITY) is
+    /// still open without consuming any application payload bytes.
+    ///
+    /// Returns `true` only when a non-blocking read reports `Poll::Pending`
+    /// (alive, zero bytes read). Clean EOF, transport errors, or unexpected
+    /// early application bytes before a protocol header has been sent mark the
+    /// carrier unhealthy so it is discarded.
+    pub fn probe_warm_stream_alive(stream: &mut BoxedTransportStream) -> bool {
+        let mut byte = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut byte);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        matches!(
+            Pin::new(&mut **stream).poll_read(&mut cx, &mut buf),
+            Poll::Pending
+        )
+    }
+
+    #[derive(Clone)]
+    struct WarmCarrierScope {
+        protector: Option<Weak<dyn SocketProtector>>,
+        network_id: u64,
+        network_generation: u64,
+        candidates: Vec<SocketAddr>,
+    }
+
+    impl WarmCarrierScope {
+        fn capture(dialer: &TransportDialer, candidates: &[SocketAddr]) -> Self {
+            Self {
+                protector: dialer
+                    .socket_protector_arc()
+                    .map(|arc| Arc::downgrade(&arc)),
+                network_id: dialer.network_changes().id(),
+                network_generation: dialer.network_changes().generation(),
+                candidates: candidates
+                    .iter()
+                    .map(|addr| canonicalize_socket_addr(*addr))
+                    .collect(),
+            }
+        }
+
+        fn matches(&self, other: &Self) -> bool {
+            if self.network_id != other.network_id
+                || self.network_generation != other.network_generation
+                || self.candidates != other.candidates
+            {
+                return false;
+            }
+            match (&self.protector, &other.protector) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.upgrade().is_some() && Weak::ptr_eq(left, right),
+                _ => false,
+            }
+        }
+    }
+
+    struct WarmCarrier {
+        stream: BoxedTransportStream,
+        created_at: Instant,
+        scope: WarmCarrierScope,
+    }
+
+    #[derive(Clone)]
+    enum ReplenishSpec {
+        Tcp {
+            base_dialer: TransportDialer,
+            target: Target,
+            candidates: Vec<SocketAddr>,
+            happy_eyeballs: Option<HappyEyeballsConfig>,
+            scope: WarmCarrierScope,
+        },
+        Reality {
+            base_dialer: TransportDialer,
+            config: RealityClientConfig,
+            target: Target,
+            candidates: Vec<SocketAddr>,
+            scope: WarmCarrierScope,
+        },
+    }
+
+    impl ReplenishSpec {
+        fn scope(&self) -> &WarmCarrierScope {
+            match self {
+                Self::Tcp { scope, .. } | Self::Reality { scope, .. } => scope,
+            }
+        }
+
+        async fn dial(&self) -> Result<BoxedTransportStream, TransportError> {
+            match self {
+                Self::Tcp {
+                    base_dialer,
+                    target,
+                    candidates,
+                    happy_eyeballs,
+                    ..
+                } => {
+                    base_dialer
+                        .connect_resolved(
+                            &ConnectorConfig::Tcp,
+                            target,
+                            candidates,
+                            happy_eyeballs.as_ref(),
+                        )
+                        .await
+                }
+                Self::Reality {
+                    base_dialer,
+                    config,
+                    target,
+                    candidates,
+                    ..
+                } => {
+                    base_dialer
+                        .connect_resolved(
+                            &ConnectorConfig::Reality(config.clone()),
+                            target,
+                            candidates,
+                            None,
+                        )
+                        .await
+                }
+            }
+        }
+    }
+
+    struct WarmCarrierPoolInner {
+        max_carriers: usize,
+        ttl: Duration,
+        carriers: Mutex<VecDeque<WarmCarrier>>,
+        last_spec: Mutex<Option<ReplenishSpec>>,
+        activated: AtomicBool,
+        replenishing: AtomicBool,
+        closed: AtomicBool,
+        in_flight_abort: Mutex<Option<AbortHandle>>,
+        warm_hits: AtomicUsize,
+        cold_dials: AtomicUsize,
+    }
+
+    struct ReplenishGuard {
+        inner: Arc<WarmCarrierPoolInner>,
+    }
+
+    impl Drop for ReplenishGuard {
+        fn drop(&mut self) {
+            let _ = lock_unpoisoned(&self.inner.in_flight_abort).take();
+            self.inner.replenishing.store(false, Ordering::Release);
+        }
+    }
+
+    impl WarmCarrierPoolInner {
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+            if let Some(handle) = lock_unpoisoned(&self.in_flight_abort).take() {
+                handle.abort();
+            }
+            let dropped: Vec<WarmCarrier> = lock_unpoisoned(&self.carriers).drain(..).collect();
+            drop(dropped);
+            *lock_unpoisoned(&self.last_spec) = None;
+        }
+
+        fn record_spec(&self, spec: ReplenishSpec) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let scope_changed = {
+                let mut last = lock_unpoisoned(&self.last_spec);
+                let changed = last
+                    .as_ref()
+                    .is_some_and(|prev| !prev.scope().matches(spec.scope()));
+                *last = Some(spec);
+                changed
+            };
+            if scope_changed {
+                if let Some(handle) = lock_unpoisoned(&self.in_flight_abort).take() {
+                    handle.abort();
+                }
+                let dropped: Vec<WarmCarrier> = lock_unpoisoned(&self.carriers).drain(..).collect();
+                drop(dropped);
+            }
+        }
+
+        fn pop_live_warm(&self, scope: &WarmCarrierScope) -> Option<BoxedTransportStream> {
+            if self.closed.load(Ordering::Acquire) || self.max_carriers == 0 {
+                return None;
+            }
+            loop {
+                let mut discarded = Vec::new();
+                let popped = {
+                    let mut carriers = lock_unpoisoned(&self.carriers);
+                    if carriers.iter().any(|entry| !entry.scope.matches(scope)) {
+                        discarded.extend(carriers.drain(..));
+                        None
+                    } else {
+                        let now = Instant::now();
+                        let mut found = None;
+                        while let Some(entry) = carriers.pop_back() {
+                            if now.saturating_duration_since(entry.created_at) < self.ttl {
+                                found = Some(entry);
+                                break;
+                            }
+                            discarded.push(entry);
+                        }
+                        while let Some(front) = carriers.front() {
+                            if now.saturating_duration_since(front.created_at) >= self.ttl {
+                                if let Some(expired) = carriers.pop_front() {
+                                    discarded.push(expired);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        found
+                    }
+                };
+                drop(discarded);
+
+                let mut entry = popped?;
+                if probe_warm_stream_alive(&mut entry.stream) {
+                    self.warm_hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(entry.stream);
+                }
+                drop(entry);
+            }
+        }
+
+        fn live_unexpired_count(&self, scope: &WarmCarrierScope) -> usize {
+            let now = Instant::now();
+            let mut discarded = Vec::new();
+            let count = {
+                let mut carriers = lock_unpoisoned(&self.carriers);
+                if carriers.iter().any(|entry| !entry.scope.matches(scope)) {
+                    discarded.extend(carriers.drain(..));
+                    0
+                } else {
+                    while let Some(front) = carriers.front() {
+                        if now.saturating_duration_since(front.created_at) >= self.ttl {
+                            if let Some(expired) = carriers.pop_front() {
+                                discarded.push(expired);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    carriers.len()
+                }
+            };
+            drop(discarded);
+            count
+        }
+
+        fn maybe_spawn_replenish(self: &Arc<Self>) -> bool {
+            if self.max_carriers == 0
+                || self.closed.load(Ordering::Acquire)
+                || !self.activated.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            let Some(spec) = lock_unpoisoned(&self.last_spec).clone() else {
+                return false;
+            };
+            if self.live_unexpired_count(spec.scope()) >= self.max_carriers {
+                return false;
+            }
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return false;
+            };
+            if self
+                .replenishing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            let mut abort_slot = lock_unpoisoned(&self.in_flight_abort);
+            if self.closed.load(Ordering::Acquire) {
+                self.replenishing.store(false, Ordering::Release);
+                return false;
+            }
+            let inner = Arc::clone(self);
+            let task = handle.spawn(async move {
+                let _guard = ReplenishGuard {
+                    inner: Arc::clone(&inner),
+                };
+                for _ in 0..inner.max_carriers {
+                    if inner.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(spec) = lock_unpoisoned(&inner.last_spec).clone() else {
+                        return;
+                    };
+                    if inner.live_unexpired_count(spec.scope()) >= inner.max_carriers {
+                        return;
+                    }
+                    let Ok(stream) = spec.dial().await else {
+                        // Stop replenishing on dial failure; wait for a future real flow.
+                        return;
+                    };
+                    if inner.closed.load(Ordering::Acquire) {
+                        drop(stream);
+                        return;
+                    }
+                    let scope_still_current = lock_unpoisoned(&inner.last_spec)
+                        .as_ref()
+                        .is_some_and(|current| current.scope().matches(spec.scope()));
+                    if !scope_still_current {
+                        drop(stream);
+                        return;
+                    }
+                    let mut dropped = None;
+                    {
+                        let mut carriers = lock_unpoisoned(&inner.carriers);
+                        if inner.closed.load(Ordering::Acquire)
+                            || carriers.len() >= inner.max_carriers
+                        {
+                            dropped = Some(stream);
+                        } else {
+                            carriers.push_back(WarmCarrier {
+                                stream,
+                                created_at: Instant::now(),
+                                scope: spec.scope().clone(),
+                            });
+                        }
+                    }
+                    drop(dropped);
+                }
+            });
+            *abort_slot = Some(task.abort_handle());
+            true
+        }
+    }
+
+    /// Bounded, lazily-activated pre-warm carrier pool for standalone raw
+    /// TCP / TLS / REALITY outbounds.
+    ///
+    /// Dropping this handle immediately cancels any in-flight warm dial task
+    /// and closes every pooled carrier socket so proxy switches, disconnects,
+    /// and config reloads leak zero tasks and zero sockets.
+    pub struct WarmCarrierPool {
+        inner: Arc<WarmCarrierPoolInner>,
+    }
+
+    impl std::fmt::Debug for WarmCarrierPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WarmCarrierPool")
+                .field("max_carriers", &self.inner.max_carriers)
+                .field("ttl", &self.inner.ttl)
+                .field("activated", &self.inner.activated.load(Ordering::Relaxed))
+                .field("warm_count", &self.warm_count())
+                .finish()
+        }
+    }
+
+    impl Default for WarmCarrierPool {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl WarmCarrierPool {
+        pub fn new() -> Self {
+            Self::with_config(DEFAULT_MAX_WARM_CARRIERS, DEFAULT_WARM_CARRIER_TTL)
+        }
+
+        pub fn with_config(max_carriers: usize, ttl: Duration) -> Self {
+            Self {
+                inner: Arc::new(WarmCarrierPoolInner {
+                    max_carriers,
+                    ttl,
+                    carriers: Mutex::new(VecDeque::with_capacity(max_carriers)),
+                    last_spec: Mutex::new(None),
+                    activated: AtomicBool::new(false),
+                    replenishing: AtomicBool::new(false),
+                    closed: AtomicBool::new(false),
+                    in_flight_abort: Mutex::new(None),
+                    warm_hits: AtomicUsize::new(0),
+                    cold_dials: AtomicUsize::new(0),
+                }),
+            }
+        }
+
+        /// Returns a derived dialer backed by this pool for raw TCP / TLS
+        /// carriers without mutating `base_dialer`.
+        pub fn dialer_for_tcp(&self, base_dialer: &TransportDialer) -> TransportDialer {
+            let connector = Arc::new(PreWarmTcpConnector {
+                pool: Arc::clone(&self.inner),
+                base_dialer: base_dialer.clone().without_resolved_tcp_connector(),
+            });
+            base_dialer.clone().with_resolved_tcp_connector(connector)
+        }
+
+        /// Returns a derived dialer backed by this pool for standalone REALITY
+        /// carriers, preserving multi-address Happy Eyeballs via `candidates`.
+        pub fn dialer_for_reality(
+            &self,
+            base_dialer: &TransportDialer,
+            candidates: Arc<Mutex<Vec<SocketAddr>>>,
+        ) -> TransportDialer {
+            let engine = Arc::new(PreWarmRealityEngine {
+                pool: Arc::clone(&self.inner),
+                base_dialer: base_dialer.clone(),
+                candidates,
+            });
+            base_dialer.clone().with_reality_engine(engine)
+        }
+
+        /// Lazily activates background pre-warming after a real flow succeeds
+        /// and triggers at most one bounded background replenish task.
+        pub fn on_flow_succeeded(&self) {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+            self.inner.activated.store(true, Ordering::Release);
+            self.inner.maybe_spawn_replenish();
+        }
+
+        /// Immediately cancels any in-flight warm dial task and drops all
+        /// pooled carriers.
+        pub fn close(&self) {
+            self.inner.close();
+        }
+
+        pub fn is_activated(&self) -> bool {
+            self.inner.activated.load(Ordering::Acquire)
+        }
+
+        pub fn warm_count(&self) -> usize {
+            lock_unpoisoned(&self.inner.carriers).len()
+        }
+
+        pub fn warm_hits(&self) -> usize {
+            self.inner.warm_hits.load(Ordering::Relaxed)
+        }
+
+        pub fn cold_dials(&self) -> usize {
+            self.inner.cold_dials.load(Ordering::Relaxed)
+        }
+
+        pub fn is_replenishing(&self) -> bool {
+            self.inner.replenishing.load(Ordering::Acquire)
+        }
+
+        pub fn in_flight_abort_handle(&self) -> Option<AbortHandle> {
+            lock_unpoisoned(&self.inner.in_flight_abort).clone()
+        }
+    }
+
+    impl Drop for WarmCarrierPool {
+        fn drop(&mut self) {
+            self.inner.close();
+        }
+    }
+
+    struct PreWarmTcpConnector {
+        pool: Arc<WarmCarrierPoolInner>,
+        base_dialer: TransportDialer,
+    }
+
+    #[async_trait]
+    impl ResolvedTcpConnector for PreWarmTcpConnector {
+        async fn connect_resolved(
+            &self,
+            original_target: &Target,
+            candidates: &[SocketAddr],
+            happy_eyeballs: Option<&HappyEyeballsConfig>,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            let scope = WarmCarrierScope::capture(&self.base_dialer, candidates);
+            let spec = ReplenishSpec::Tcp {
+                base_dialer: self.base_dialer.clone(),
+                target: original_target.clone(),
+                candidates: candidates.to_vec(),
+                happy_eyeballs: happy_eyeballs.copied(),
+                scope: scope.clone(),
+            };
+            self.pool.record_spec(spec.clone());
+            if let Some(stream) = self.pool.pop_live_warm(&scope) {
+                return Ok(stream);
+            }
+            self.pool.cold_dials.fetch_add(1, Ordering::Relaxed);
+            spec.dial().await
+        }
+    }
+
+    struct PreWarmRealityEngine {
+        pool: Arc<WarmCarrierPoolInner>,
+        base_dialer: TransportDialer,
+        candidates: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    #[async_trait]
+    impl RealityTlsEngine for PreWarmRealityEngine {
+        async fn connect(
+            &self,
+            config: &RealityClientConfig,
+            target: &Target,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            self.base_dialer
+                .connect(&ConnectorConfig::Reality(config.clone()), target)
+                .await
+        }
+
+        async fn connect_socket_addr(
+            &self,
+            config: &RealityClientConfig,
+            original_target: &Target,
+            candidate: SocketAddr,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            let recorded = lock_unpoisoned(&self.candidates).clone();
+            let candidates = if recorded.is_empty() {
+                vec![candidate]
+            } else {
+                recorded
+            };
+            let scope = WarmCarrierScope::capture(&self.base_dialer, &candidates);
+            let spec = ReplenishSpec::Reality {
+                base_dialer: self.base_dialer.clone(),
+                config: config.clone(),
+                target: original_target.clone(),
+                candidates,
+                scope: scope.clone(),
+            };
+            self.pool.record_spec(spec.clone());
+            if let Some(stream) = self.pool.pop_live_warm(&scope) {
+                return Ok(stream);
+            }
+            self.pool.cold_dials.fetch_add(1, Ordering::Relaxed);
+            spec.dial().await
+        }
+    }
+
+    /// Pass-through [`DnsResolver`] wrapper that captures the resolved server
+    /// candidates for [`WarmCarrierPool::dialer_for_reality`] without issuing
+    /// duplicate DNS queries.
+    pub struct RecordingDnsResolver<'a> {
+        inner: &'a dyn DnsResolver,
+        recorded: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    impl<'a> RecordingDnsResolver<'a> {
+        pub fn new(inner: &'a dyn DnsResolver) -> (Self, Arc<Mutex<Vec<SocketAddr>>>) {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    recorded: Arc::clone(&recorded),
+                },
+                recorded,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl DnsResolver for RecordingDnsResolver<'_> {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            let addr = self.inner.resolve(domain, port).await?;
+            *lock_unpoisoned(&self.recorded) = vec![addr];
+            Ok(addr)
+        }
+
+        async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
+            let lookup = self.inner.resolve_all(domain, port).await?;
+            *lock_unpoisoned(&self.recorded) = lookup.socket_addrs().to_vec();
+            Ok(lookup)
+        }
+    }
+}
+
+pub use warm_carrier::{
+    probe_warm_stream_alive, RecordingDnsResolver, WarmCarrierPool, DEFAULT_MAX_WARM_CARRIERS,
+    DEFAULT_WARM_CARRIER_TTL,
+};
 
 mod udp_mask;
 pub use udp_mask::MaskedUdpSocket;
