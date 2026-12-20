@@ -58,6 +58,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
 const SERVICE_NAME: &str = "yokaze";
+const SERVICE_IPC_HEALTH_TIMEOUT: Duration = Duration::from_secs(12);
+const SERVICE_IPC_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const INSTALL_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const MSI_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 const MAX_MSI_BYTES: u64 = 512 * 1024 * 1024;
@@ -318,36 +320,147 @@ fn query_live_link_state() -> LinkState {
     })
 }
 
+fn scm_service_binary_dir() -> Option<PathBuf> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let svc = mgr
+        .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)
+        .ok()?;
+    let cfg = svc.query_config().ok()?;
+    cfg.executable_path.parent().map(Path::to_path_buf)
+}
+
+fn normalized_dir_key(dir: &Path) -> String {
+    dir.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn installed_service_stamp_path() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Yokaze")
+        .join("installed-service.sha256")
+}
+
+/// When the installed Windows service binary lives in a separate directory from a
+/// portable GUI checkout (e.g. `C:\Program Files\Yokaze Alpha`), update its
+/// `yokaze-service.exe`, `wintun.dll`, and SHA-256 stamp during the SAME UAC
+/// elevation (with backup for atomic rollback).
+fn sync_separate_scm_service_dir(
+    extracted_dir: &Path,
+    install_dir: &Path,
+    scm_dir: &Path,
+    scm_backup_dir: &Path,
+    stamp_path: &Path,
+) -> io::Result<()> {
+    if normalized_dir_key(install_dir) == normalized_dir_key(scm_dir) {
+        return Ok(());
+    }
+    if is_reparse_point(scm_dir)? || !scm_dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(scm_backup_dir)?;
+    for name in ["yokaze-service.exe", "wintun.dll"] {
+        let existing = scm_dir.join(name);
+        if existing.is_file() && !is_reparse_point(&existing)? {
+            fs::copy(&existing, scm_backup_dir.join(name))?;
+        }
+    }
+    if stamp_path.is_file() && !is_reparse_point(stamp_path)? {
+        fs::copy(stamp_path, scm_backup_dir.join("installed-service.sha256"))?;
+    }
+    let new_svc = extracted_dir.join("yokaze-service.exe");
+    let new_wintun = extracted_dir.join("wintun.dll");
+    let new_svc_sha = sha256_hex(&fs::read(&new_svc)?);
+    atomic_replace_file(&new_svc, &scm_dir.join("yokaze-service.exe"))?;
+    if new_wintun.is_file() {
+        atomic_replace_file(&new_wintun, &scm_dir.join("wintun.dll"))?;
+    }
+    if let Some(parent) = stamp_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(stamp_path, new_svc_sha.as_bytes());
+    Ok(())
+}
+
+fn restore_separate_scm_service_dir(
+    scm_dir: &Path,
+    scm_backup_dir: &Path,
+    stamp_path: &Path,
+) -> io::Result<()> {
+    if !scm_backup_dir.is_dir() || is_reparse_point(scm_dir).unwrap_or(true) {
+        return Ok(());
+    }
+    for name in ["yokaze-service.exe", "wintun.dll"] {
+        let backup = scm_backup_dir.join(name);
+        if backup.is_file() {
+            atomic_replace_file(&backup, &scm_dir.join(name))?;
+        }
+    }
+    let stamp_backup = scm_backup_dir.join("installed-service.sha256");
+    if stamp_backup.is_file() {
+        let _ = fs::copy(&stamp_backup, stamp_path);
+    }
+    Ok(())
+}
+
+fn is_healthy_service_post_update(
+    v1_network: NetworkState,
+    v2_network: NetworkState,
+    rollback_pending: bool,
+) -> bool {
+    v1_network != NetworkState::Unavailable
+        && v2_network != NetworkState::Unavailable
+        && !rollback_pending
+}
+
 /// Verifies live service responds to BOTH IPC v1 (GetStatus) and IPC v2 (Diagnostics)
-/// in a confirmed disconnected, non-recovery-pending state.
+/// without pending rollback. Retries up to [`SERVICE_IPC_HEALTH_TIMEOUT`] so a freshly
+/// restarted Windows service has time to create its named pipe, and accepts
+/// `Connecting`/`Connected` states when auto-connect is active on service boot.
 fn verify_service_ipc_health() -> bool {
-    let Some(pid) = crate::setup::pid() else {
-        return false;
-    };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return false;
     };
-    rt.block_on(async move {
-        let Ok(mut v1) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
-            return false;
-        };
-        let Ok(snap) = v1.request(IpcCommand::GetStatus).await else {
-            return false;
-        };
-        if snap.network != NetworkState::Disconnected {
+    let deadline = Instant::now() + SERVICE_IPC_HEALTH_TIMEOUT;
+    loop {
+        if let Some(pid) = crate::setup::pid() {
+            let healthy = rt.block_on(async move {
+                let Ok(mut v1) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+                    return false;
+                };
+                let Ok(snap) = v1.request(IpcCommand::GetStatus).await else {
+                    return false;
+                };
+                let Ok(mut v2) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+                    return false;
+                };
+                let Ok(status) = v2.control(Control::Diagnostics).await else {
+                    return false;
+                };
+                is_healthy_service_post_update(
+                    snap.network,
+                    status.network,
+                    status.rollback_pending,
+                )
+            });
+            if healthy {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
             return false;
         }
-        let Ok(mut v2) = Client::connect_verified(DEFAULT_PIPE, pid).await else {
+        if scm_service_state() == Some(ServiceState::Stopped) {
             return false;
-        };
-        let Ok(status) = v2.control(Control::Diagnostics).await else {
-            return false;
-        };
-        status.network == NetworkState::Disconnected && !status.rollback_pending
-    })
+        }
+        std::thread::sleep(SERVICE_IPC_HEALTH_POLL_INTERVAL);
+    }
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -571,6 +684,17 @@ fn restore_dir_from_verified_backup(
             &backup_dir.join(&entry.name),
             &install_dir.join(&entry.name),
         )?;
+    }
+    // Remove any optional bundle files added by the new release that were not present
+    // before replacement (e.g. license/docs files in a dev directory) so the readback
+    // escrow matches the original pre-update snapshot byte-for-byte.
+    for name in BUNDLE_FILES {
+        if !descriptor.files.iter().any(|entry| entry.name == name) {
+            let extra = install_dir.join(name);
+            if extra.is_file() && !is_reparse_point(&extra).unwrap_or(true) {
+                let _ = fs::remove_file(&extra);
+            }
+        }
     }
     Ok(())
 }
@@ -894,6 +1018,15 @@ pub(crate) fn run_elevated_update_helper(tx_dir: &Path) -> io::Result<()> {
                     match kind {
                         JournalKind::Portable => {
                             replace_portable_dir(&tx_dir.join("extracted"), &install_dir)?;
+                            if let Some(scm_dir) = scm_service_binary_dir() {
+                                sync_separate_scm_service_dir(
+                                    &tx_dir.join("extracted"),
+                                    &install_dir,
+                                    &scm_dir,
+                                    &tx_dir.join("scm-backup"),
+                                    &installed_service_stamp_path(),
+                                )?;
+                            }
                         }
                         JournalKind::Msi => {
                             run_msiexec_install(
@@ -927,6 +1060,13 @@ pub(crate) fn run_elevated_update_helper(tx_dir: &Path) -> io::Result<()> {
                     let desc: EscrowDescriptor = serde_json::from_slice(&raw)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     restore_dir_from_verified_backup(&tx_dir.join("backup"), &install_dir, &desc)?;
+                    if let Some(scm_dir) = scm_service_binary_dir() {
+                        let _ = restore_separate_scm_service_dir(
+                            &scm_dir,
+                            &tx_dir.join("scm-backup"),
+                            &installed_service_stamp_path(),
+                        );
+                    }
                     if service_was_running {
                         scm_start_service_and_wait()?;
                     }
@@ -1291,6 +1431,17 @@ impl ApplyBackend for WindowsUpdateApplier {
                 PackageKind::Portable => {
                     replace_portable_dir(&tx.tx_dir.join("extracted"), &self.install_dir)
                         .map_err(|_| HelperError::Interrupted)?;
+                    #[cfg(not(test))]
+                    if let Some(scm_dir) = scm_service_binary_dir() {
+                        sync_separate_scm_service_dir(
+                            &tx.tx_dir.join("extracted"),
+                            &self.install_dir,
+                            &scm_dir,
+                            &tx.tx_dir.join("scm-backup"),
+                            &installed_service_stamp_path(),
+                        )
+                        .map_err(|_| HelperError::Interrupted)?;
+                    }
                 }
                 PackageKind::Msi => {
                     run_msiexec_install(
@@ -1367,6 +1518,14 @@ impl ApplyBackend for WindowsUpdateApplier {
                 &tx.escrow,
             )
             .map_err(|_| HelperError::Interrupted)?;
+            #[cfg(not(test))]
+            if let Some(scm_dir) = scm_service_binary_dir() {
+                let _ = restore_separate_scm_service_dir(
+                    &scm_dir,
+                    &tx.tx_dir.join("scm-backup"),
+                    &installed_service_stamp_path(),
+                );
+            }
             if tx.service_was_running {
                 let _ = scm_start_service_and_wait();
             }
@@ -1860,6 +2019,132 @@ mod tests {
         // Second pass is a clean no-op, and missing dirs safely return 0.
         assert_eq!(cleanup_stale_old_binaries(&root), 0);
         assert_eq!(cleanup_stale_old_binaries(&root.join("missing")), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_update_health_accepts_autoconnect_and_rejects_unavailable_or_rollback() {
+        assert!(is_healthy_service_post_update(
+            NetworkState::Disconnected,
+            NetworkState::Disconnected,
+            false
+        ));
+        assert!(is_healthy_service_post_update(
+            NetworkState::Connecting,
+            NetworkState::Connected,
+            false
+        ));
+        assert!(is_healthy_service_post_update(
+            NetworkState::Connected,
+            NetworkState::Connected,
+            false
+        ));
+        assert!(!is_healthy_service_post_update(
+            NetworkState::Unavailable,
+            NetworkState::Disconnected,
+            false
+        ));
+        assert!(!is_healthy_service_post_update(
+            NetworkState::Disconnected,
+            NetworkState::Unavailable,
+            false
+        ));
+        assert!(!is_healthy_service_post_update(
+            NetworkState::Disconnected,
+            NetworkState::Disconnected,
+            true
+        ));
+    }
+
+    #[test]
+    fn restore_removes_newly_added_optional_bundle_files_and_matches_original_escrow() {
+        let root = std::env::temp_dir().join(format!(
+            "yokaze-restore-extra-files-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let install_dir = root.join("install");
+        let backup_dir = root.join("backup");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        // Simulate a dev/portable install dir that initially has only the 4 binaries.
+        for name in [
+            "yokaze.exe",
+            "yokaze-service.exe",
+            "yokaze-cli.exe",
+            "wintun.dll",
+        ] {
+            let data = format!("old-{name}");
+            fs::write(install_dir.join(name), &data).unwrap();
+            fs::write(backup_dir.join(name), &data).unwrap();
+        }
+        let (desc, escrow_bytes) =
+            build_escrow_descriptor(&install_dir, PackageKind::Portable, "0.2.0-rc.2").unwrap();
+        assert_eq!(desc.files.len(), 4);
+
+        // Simulate replacement adding the 2 extra license/docs files from portable ZIP.
+        for name in BUNDLE_FILES {
+            fs::write(install_dir.join(name), format!("new-{name}")).unwrap();
+        }
+
+        restore_dir_from_verified_backup(&backup_dir, &install_dir, &desc).unwrap();
+        assert!(!install_dir.join("THIRD_PARTY.md").exists());
+        assert!(!install_dir.join("WINTUN-LICENSE.txt").exists());
+        let (_, readback) =
+            build_escrow_descriptor(&install_dir, PackageKind::Portable, "0.2.0-rc.2").unwrap();
+        assert_eq!(readback, escrow_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_and_restore_separate_scm_service_dir_updates_binaries_and_stamp() {
+        let root =
+            std::env::temp_dir().join(format!("yokaze-scm-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install_dir = root.join("portable");
+        let extracted_dir = root.join("extracted");
+        let scm_dir = root.join("program-files-yokaze");
+        let scm_backup = root.join("scm-backup");
+        let stamp_path = root.join("ProgramData").join("installed-service.sha256");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&extracted_dir).unwrap();
+        fs::create_dir_all(&scm_dir).unwrap();
+        fs::create_dir_all(stamp_path.parent().unwrap()).unwrap();
+
+        fs::write(scm_dir.join("yokaze-service.exe"), b"old-service-bin").unwrap();
+        fs::write(scm_dir.join("wintun.dll"), b"old-wintun").unwrap();
+        let old_sha = sha256_hex(b"old-service-bin");
+        fs::write(&stamp_path, &old_sha).unwrap();
+
+        fs::write(extracted_dir.join("yokaze-service.exe"), b"new-service-bin").unwrap();
+        fs::write(extracted_dir.join("wintun.dll"), b"new-wintun").unwrap();
+        let new_sha = sha256_hex(b"new-service-bin");
+
+        sync_separate_scm_service_dir(
+            &extracted_dir,
+            &install_dir,
+            &scm_dir,
+            &scm_backup,
+            &stamp_path,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(scm_dir.join("yokaze-service.exe")).unwrap(),
+            b"new-service-bin"
+        );
+        assert_eq!(fs::read(scm_dir.join("wintun.dll")).unwrap(), b"new-wintun");
+        assert_eq!(fs::read_to_string(&stamp_path).unwrap(), new_sha);
+
+        restore_separate_scm_service_dir(&scm_dir, &scm_backup, &stamp_path).unwrap();
+        assert_eq!(
+            fs::read(scm_dir.join("yokaze-service.exe")).unwrap(),
+            b"old-service-bin"
+        );
+        assert_eq!(fs::read(scm_dir.join("wintun.dll")).unwrap(), b"old-wintun");
+        assert_eq!(fs::read_to_string(&stamp_path).unwrap(), old_sha);
 
         let _ = fs::remove_dir_all(&root);
     }
