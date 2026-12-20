@@ -3446,7 +3446,7 @@ fn try_apply_stack_event(
             payload,
         } => {
             if let Some(packet) = build_udp_packet(source, client, &payload) {
-                device.push_outbound(packet);
+                device.push_priority_outbound(packet);
             }
         }
         StackEvent::UdpClosed { key, generation } => {
@@ -8216,6 +8216,7 @@ pub(crate) struct PacketDevice {
     mtu: usize,
     mss_clamp: Arc<TunMssClamp>,
     inbound: VecDeque<Bytes>,
+    priority_outbound: VecDeque<Bytes>,
     outbound: VecDeque<Bytes>,
     tx_arena: BytesMut,
 }
@@ -8366,6 +8367,7 @@ impl PacketDevice {
             mtu,
             mss_clamp,
             inbound: VecDeque::new(),
+            priority_outbound: VecDeque::new(),
             outbound: VecDeque::new(),
             tx_arena: BytesMut::new(),
         }
@@ -8379,20 +8381,31 @@ impl PacketDevice {
         self.inbound.push_back(packet);
     }
 
+    /// Queues a non-TCP latency-sensitive reply (UDP/ICMP) ahead of bulk TCP
+    /// download segments without reordering packets within any TCP flow.
+    pub(crate) fn push_priority_outbound(&mut self, packet: Bytes) {
+        self.priority_outbound.push_back(packet);
+    }
+
+    #[cfg(test)]
     pub(crate) fn push_outbound(&mut self, packet: Bytes) {
         self.outbound.push_back(packet);
     }
 
     fn front_outbound(&self) -> Option<&Bytes> {
-        self.outbound.front()
+        self.priority_outbound
+            .front()
+            .or_else(|| self.outbound.front())
     }
 
     fn has_pending_outbound(&self) -> bool {
-        !self.outbound.is_empty()
+        !self.priority_outbound.is_empty() || !self.outbound.is_empty()
     }
 
     pub(crate) fn pop_outbound(&mut self) -> Option<Bytes> {
-        self.outbound.pop_front()
+        self.priority_outbound
+            .pop_front()
+            .or_else(|| self.outbound.pop_front())
     }
 }
 
