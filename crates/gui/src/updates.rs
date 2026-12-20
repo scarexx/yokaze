@@ -2,8 +2,9 @@
 //! Never infer trust, GitHub authorization or progress from UI state.
 use super::*;
 use vpn_updater::{
-    Channel, DeviceAuthorization, UpdateCommand, UpdatePort, UpdateRequest, UpdateSettings,
-    UpdateSnapshot, UpdateState, release_update_port,
+    Channel, DeviceAuthorization, Provisioning, UpdateCommand, UpdatePort, UpdateRequest,
+    UpdateSettings, UpdateSnapshot, UpdateState, release_update_port,
+    release_update_port_with_config,
 };
 
 pub(crate) type UpdateSender = std::sync::mpsc::SyncSender<UpdateRequest>;
@@ -35,6 +36,10 @@ fn installable(s: &UpdateSnapshot) -> bool {
         && s.target_version.as_ref().is_some_and(|v| !v.is_empty())
 }
 
+fn can_restart_after_update(state: UpdateState, readonly: bool) -> bool {
+    state == UpdateState::Installed && !readonly
+}
+
 fn poll(s: &UpdateSnapshot) -> bool {
     matches!(
         s.state,
@@ -46,16 +51,29 @@ fn poll(s: &UpdateSnapshot) -> bool {
     )
 }
 
-// No ordinary IPC commands are accepted here. The concrete production port is
-// offline/fail-closed. A backend must make dispatch nonblocking w.r.t. long jobs
-// so cancellation and authoritative state sampling can continue on this worker.
+// No ordinary IPC commands are accepted here. When unprovisioned, the concrete
+// production port is offline/fail-closed. When provisioned, the backend makes
+// dispatch nonblocking w.r.t. long jobs so cancellation and authoritative state
+// sampling continue smoothly on this worker.
+#[cfg(test)]
 fn run_worker(
     port: &mut dyn UpdatePort,
     requests: std::sync::mpsc::Receiver<UpdateRequest>,
     events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) {
+    run_worker_with(port, requests, events, |_| {});
+}
+
+fn run_worker_with(
+    port: &mut dyn UpdatePort,
+    requests: std::sync::mpsc::Receiver<UpdateRequest>,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    mut on_settings: impl FnMut(&UpdateSettings),
+) {
     use std::{sync::mpsc::RecvTimeoutError, time::Duration};
     let mut previous = port.snapshot();
+    let mut saved_settings = previous.settings.clone();
+    let mut fast_poll_until: Option<Instant> = None;
     if events
         .send(Event::Update(UpdateEvent::Snapshot(previous.clone())))
         .is_err()
@@ -63,16 +81,24 @@ fn run_worker(
         return;
     }
     loop {
-        let request = if poll(&previous) {
-            requests.recv_timeout(Duration::from_millis(500))
-        } else {
+        let request = if previous.state == UpdateState::Unavailable {
             requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else if poll(&previous) || fast_poll_until.is_some_and(|until| Instant::now() < until) {
+            requests.recv_timeout(Duration::from_millis(200))
+        } else {
+            requests.recv_timeout(Duration::from_millis(1000))
         };
         match request {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
                 let snapshot = port.snapshot();
                 if snapshot != previous {
+                    if snapshot.state != UpdateState::Unavailable
+                        && snapshot.settings != saved_settings
+                    {
+                        saved_settings = snapshot.settings.clone();
+                        on_settings(&saved_settings);
+                    }
                     if events
                         .send(Event::Update(UpdateEvent::Snapshot(snapshot.clone())))
                         .is_err()
@@ -85,11 +111,20 @@ fn run_worker(
             Ok(request) => {
                 let id = request.operation_id;
                 let current = port.snapshot();
-                let snapshot = if still_allowed(&current, &request) {
+                let allowed = still_allowed(&current, &request);
+                let snapshot = if allowed {
                     port.dispatch(request)
                 } else {
                     current
                 };
+                if allowed && snapshot.state != UpdateState::Unavailable {
+                    fast_poll_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+                if snapshot.state != UpdateState::Unavailable && snapshot.settings != saved_settings
+                {
+                    saved_settings = snapshot.settings.clone();
+                    on_settings(&saved_settings);
+                }
                 previous = snapshot.clone();
                 if events
                     .send(Event::Update(UpdateEvent::Reply(id, snapshot)))
@@ -109,8 +144,22 @@ pub(super) fn start_worker(
     std::thread::Builder::new()
         .name("yokaze-updater".into())
         .spawn(move || {
-            let mut port = release_update_port();
-            run_worker(port.as_mut(), receiver, events);
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let _ = crate::update_apply::cleanup_stale_old_binaries(dir);
+            }
+            let mut port = if Provisioning::release().is_some() {
+                crate::update_apply::reconcile_incomplete_transactions();
+                release_update_port_with_config(Some(
+                    crate::update_host::build_release_port_config(),
+                ))
+            } else {
+                release_update_port()
+            };
+            run_worker_with(port.as_mut(), receiver, events, |settings| {
+                let _ = crate::update_host::save_update_settings(settings);
+            });
         })
         .ok()?;
     Some(sender)
@@ -411,6 +460,30 @@ impl Ui {
         }
     }
 
+    fn relaunch_after_update(&mut self, cx: &mut Context<Self>) {
+        if !can_restart_after_update(self.update_view.snapshot.state, self.readonly) {
+            return;
+        }
+        self.release_single_instance();
+        match crate::update_apply::relaunch_current_exe() {
+            Ok(()) => {
+                self.tray = None;
+                cx.quit();
+            }
+            Err(_) => {
+                self.reacquire_single_instance();
+                self.failed = true;
+                self.feedback = Instant::now();
+                self.message = self
+                    .t(
+                        "Не удалось перезапустить yokaze автоматически. Закройте и откройте приложение вручную.",
+                        "Could not restart yokaze automatically. Close and reopen the app manually.",
+                    )
+                    .into();
+            }
+        }
+    }
+
     fn updater_card_actions(&self, cx: &Context<Self>) -> Option<Div> {
         let s = &self.update_view.snapshot;
         let mut actions = row().gap_2().flex_wrap();
@@ -460,6 +533,16 @@ impl Ui {
                 self.t("Установить…", "Install…"),
                 true,
                 |ui, _| ui.updater_confirm(),
+            ));
+        }
+        if can_restart_after_update(s.state, self.readonly) {
+            present = true;
+            actions = actions.child(button(
+                cx,
+                "update-restart",
+                self.t("Перезапустить yokaze", "Restart yokaze"),
+                true,
+                |ui, cx| ui.relaunch_after_update(cx),
             ));
         }
         present.then_some(actions.py_2())
@@ -649,6 +732,15 @@ impl Ui {
                     c.child(caption(self.t(
                 "Источник обновлений не настроен. Установка и вход выключены.",
                 "No update source is configured. Installation and sign-in are disabled.")).pb_2())
+                })
+                .when(s.state == Installed, |c| {
+                    c.child(
+                        caption(self.t(
+                            "Перезапустите приложение, чтобы применить новую версию.",
+                            "Restart the app to apply the new version.",
+                        ))
+                        .pb_2(),
+                    )
                 })
                 .when(view.action_rejected, |c| {
                     c.child(
@@ -872,14 +964,14 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, copy, progress, run_worker,
-        still_allowed, valid_device_code, version_label,
+        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, can_restart_after_update, copy,
+        progress, run_worker, run_worker_with, still_allowed, valid_device_code, version_label,
     };
     use crate::worker::Event;
     use std::time::Instant;
     use vpn_updater::{
-        DeviceAuthorization, UpdateActions, UpdateCommand, UpdatePort, UpdateRequest,
-        UpdateSnapshot, UpdateState,
+        Channel, DeviceAuthorization, UpdateActions, UpdateCommand, UpdatePort, UpdateRequest,
+        UpdateSettings, UpdateSnapshot, UpdateState,
     };
 
     #[test]
@@ -915,7 +1007,6 @@ mod tests {
         s.state = UpdateState::Verifying;
         assert_eq!(progress(&s), None);
     }
-    #[test]
     #[test]
     fn disabled_and_stale_requests_never_pass_worker_gate() {
         let mut snapshot = UpdateSnapshot::default();
@@ -1075,5 +1166,123 @@ mod tests {
             assert!(ru.insert(copy(state, false).0));
             assert!(en.insert(copy(state, true).0));
         }
+    }
+
+    #[test]
+    fn live_worker_polls_async_transitions_and_persists_confirmed_settings() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct AsyncPort {
+            state: Arc<Mutex<UpdateSnapshot>>,
+        }
+        impl UpdatePort for AsyncPort {
+            fn snapshot(&self) -> UpdateSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+            fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot {
+                let mut s = self.state.lock().unwrap();
+                s.operation_id = request.operation_id;
+                let reply = s.clone();
+                let shared = Arc::clone(&self.state);
+                match request.command {
+                    UpdateCommand::Check => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let mut s = shared.lock().unwrap();
+                            s.state = UpdateState::Available;
+                            s.target_version = Some("0.2.0-rc.3".into());
+                        });
+                    }
+                    UpdateCommand::Configure(next) => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let mut s = shared.lock().unwrap();
+                            s.settings = next;
+                        });
+                    }
+                    _ => {}
+                }
+                reply
+            }
+        }
+
+        let initial = UpdateSnapshot {
+            state: UpdateState::NeverChecked,
+            actions: UpdateActions {
+                check: true,
+                configure: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut port = AsyncPort {
+            state: Arc::new(Mutex::new(initial)),
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let saved = Arc::new(Mutex::new(Vec::<UpdateSettings>::new()));
+        let saved_cb = Arc::clone(&saved);
+        let handle = std::thread::spawn(move || {
+            run_worker_with(&mut port, receiver, events, move |s| {
+                saved_cb.lock().unwrap().push(s.clone());
+            });
+        });
+
+        // Initial snapshot
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.state == UpdateState::NeverChecked
+        ));
+
+        // Non-blocking Check returns NeverChecked ack, then async thread publishes Available.
+        sender
+            .send(UpdateRequest {
+                operation_id: 1,
+                command: UpdateCommand::Check,
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Reply(1, s)) if s.state == UpdateState::NeverChecked
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.state == UpdateState::Available
+        ));
+
+        // Async Configure persists settings once confirmed in snapshot.
+        let desired = UpdateSettings {
+            auto_check: false,
+            background_download: false,
+            install_on_startup: true,
+            channel: Channel::Stable,
+        };
+        sender
+            .send(UpdateRequest {
+                operation_id: 2,
+                command: UpdateCommand::Configure(desired.clone()),
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Reply(2, _))
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            Event::Update(UpdateEvent::Snapshot(s)) if s.settings == desired
+        ));
+
+        drop(sender);
+        handle.join().unwrap();
+        assert_eq!(saved.lock().unwrap().as_slice(), &[desired]);
+    }
+
+    #[test]
+    fn restart_action_only_enabled_after_install_in_interactive_mode() {
+        assert!(can_restart_after_update(UpdateState::Installed, false));
+        assert!(!can_restart_after_update(UpdateState::Installed, true));
+        assert!(!can_restart_after_update(UpdateState::Ready, false));
+        assert!(!can_restart_after_update(UpdateState::UpToDate, false));
     }
 }

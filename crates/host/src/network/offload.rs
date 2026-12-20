@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
@@ -35,7 +36,7 @@ use windows_sys::Win32::{
 };
 
 pub const OFFLOAD_METRIC: u32 = 3;
-pub const MAX_OFFLOAD_ROUTES: usize = 256;
+pub const MAX_OFFLOAD_ROUTES: usize = 512;
 
 /// Returns `true` strictly for public/global unicast WAN addresses safe for `/32` or `/128`
 /// physical gateway offload.
@@ -249,6 +250,7 @@ struct ActiveRoute {
     seq: u64,
     luid: u64,
     next_hop: IpAddr,
+    last_used: Instant,
 }
 
 struct OffloadState {
@@ -290,7 +292,7 @@ fn sanitize_uplink(uplink: Option<(u64, IpAddr)>, expect_ipv4: bool) -> Option<(
     uplink.filter(|(luid, hop)| *luid != 0 && hop.is_ipv4() == expect_ipv4)
 }
 
-/// Bounded (`<= 256` entries) LRU manager for `/32` and `/128` physical-gateway kernel routes.
+/// Bounded (`<= 512` entries) LRU manager for `/32` and `/128` physical-gateway kernel routes.
 /// Automatically removes every owned host route when cleared or dropped.
 pub struct KernelOffloadManager {
     backend: Arc<dyn OffloadBackend>,
@@ -331,6 +333,10 @@ impl KernelOffloadManager {
 
     /// Installs or refreshes LRU host routes for eligible public WAN addresses in `ips`.
     pub fn offload_ips(&self, ips: &[IpAddr]) -> usize {
+        self.offload_ips_at(ips, Instant::now())
+    }
+
+    fn offload_ips_at(&self, ips: &[IpAddr], now: Instant) -> usize {
         if ips.is_empty() {
             return 0;
         }
@@ -349,6 +355,7 @@ impl KernelOffloadManager {
                 let seq = guard.bump_seq();
                 if let Some(slot) = guard.active.get_mut(&ip) {
                     slot.seq = seq;
+                    slot.last_used = now;
                 }
                 guard.lru.insert(seq, ip);
                 offloaded += 1;
@@ -381,6 +388,7 @@ impl KernelOffloadManager {
                         seq,
                         luid,
                         next_hop,
+                        last_used: now,
                     },
                 );
                 guard.lru.insert(seq, ip);
@@ -391,6 +399,37 @@ impl KernelOffloadManager {
         self.active_count
             .store(guard.active.len(), Ordering::Release);
         offloaded
+    }
+
+    /// Removes host routes that have been idle for at least `max_idle`.
+    pub fn prune_stale(&self, max_idle: Duration) -> usize {
+        self.prune_stale_at(Instant::now(), max_idle)
+    }
+
+    /// Deterministic variant of [`Self::prune_stale`] using a caller-supplied timestamp.
+    pub fn prune_stale_at(&self, now: Instant, max_idle: Duration) -> usize {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<(IpAddr, ActiveRoute)> = guard
+            .active
+            .iter()
+            .filter(|(_, route)| now.saturating_duration_since(route.last_used) >= max_idle)
+            .map(|(&ip, &route)| (ip, route))
+            .collect();
+        if stale.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for (ip, route) in stale {
+            guard.active.remove(&ip);
+            guard.lru.remove(&route.seq);
+            let _ = self
+                .backend
+                .remove_host_route(ip, route.luid, route.next_hop);
+            removed += 1;
+        }
+        self.active_count
+            .store(guard.active.len(), Ordering::Release);
+        removed
     }
 
     pub fn count(&self) -> usize {
@@ -598,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_256_lru_rebinds_uplink_and_cleans_on_drop() {
+    fn enforces_512_lru_rebinds_uplink_and_cleans_on_drop() {
         let mock = Arc::new(MockOffloadBackend::new());
         let gw_eth: IpAddr = "192.168.1.1".parse().unwrap();
         let gw_wifi: IpAddr = "192.168.88.1".parse().unwrap();
@@ -613,9 +652,10 @@ mod tests {
             assert_eq!(mgr.offload_ips(&[ip_for(i)]), 1);
         }
         assert_eq!(mgr.offload_ips(&[ip_for(1)]), 1);
-        assert_eq!(mgr.offload_ips(&[ip_for(500)]), 1);
+        assert_eq!(mgr.offload_ips(&[ip_for(MAX_OFFLOAD_ROUTES + 1)]), 1);
         assert!(mgr.contains(ip_for(1)));
         assert!(!mgr.contains(ip_for(2)));
+        assert!(mgr.contains(ip_for(MAX_OFFLOAD_ROUTES + 1)));
         assert_eq!(mgr.count(), MAX_OFFLOAD_ROUTES);
 
         mgr.rebind_uplink(Some((200, gw_wifi)), None);
@@ -625,6 +665,47 @@ mod tests {
                 .all(|&(luid, hop)| luid == 200 && hop == gw_wifi)
         );
         drop(mgr);
+        assert!(mock.snapshot().is_empty());
+    }
+
+    #[test]
+    fn prune_stale_removes_idle_routes_and_keeps_recently_refreshed_ones() {
+        let mock = Arc::new(MockOffloadBackend::new());
+        let gw: IpAddr = "192.168.1.1".parse().unwrap();
+        let mgr =
+            KernelOffloadManager::with_backend(mock.clone(), Some((100, gw)), None, HashSet::new());
+        let ip1: IpAddr = "155.133.1.1".parse().unwrap();
+        let ip2: IpAddr = "155.133.1.2".parse().unwrap();
+        let ip3: IpAddr = "155.133.1.3".parse().unwrap();
+        let ttl = Duration::from_secs(900);
+        let t0 = Instant::now();
+
+        assert_eq!(mgr.offload_ips_at(&[ip1, ip2, ip3], t0), 3);
+        assert_eq!(mgr.count(), 3);
+
+        // Refresh ip2 at t0 + 600s; ip1 and ip3 remain idle since t0.
+        assert_eq!(mgr.offload_ips_at(&[ip2], t0 + Duration::from_secs(600)), 1);
+
+        // At t0 + 900s, ip1 and ip3 hit the 900s idle TTL while ip2 is only 300s idle.
+        assert_eq!(mgr.prune_stale_at(t0 + Duration::from_secs(900), ttl), 2);
+        assert!(!mgr.contains(ip1));
+        assert!(mgr.contains(ip2));
+        assert!(!mgr.contains(ip3));
+        assert_eq!(mgr.count(), 1);
+        assert_eq!(mock.removals.load(Ordering::Relaxed), 2);
+        assert_eq!(mock.snapshot().len(), 1);
+        assert!(mock.snapshot().contains_key(&ip2));
+
+        // Just before ip2 expires (t0 + 1499s), nothing is pruned.
+        assert_eq!(mgr.prune_stale_at(t0 + Duration::from_secs(1499), ttl), 0);
+        assert!(mgr.contains(ip2));
+        assert_eq!(mgr.count(), 1);
+
+        // At t0 + 1500s, ip2 has been idle for 900s and is pruned cleanly.
+        assert_eq!(mgr.prune_stale_at(t0 + Duration::from_secs(1500), ttl), 1);
+        assert!(!mgr.contains(ip2));
+        assert_eq!(mgr.count(), 0);
+        assert_eq!(mock.removals.load(Ordering::Relaxed), 3);
         assert!(mock.snapshot().is_empty());
     }
 }

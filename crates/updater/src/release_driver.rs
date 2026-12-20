@@ -1,8 +1,8 @@
 use crate::{
-    AssetReply, AuthError, BackgroundPolicy, CatalogReply, DeviceCodeReply, DeviceTransport,
-    DriverReply, PackageKind, Provisioning, ReleaseTransport, SourceError, TokenReply, TokenVault,
-    UpdateCommand, UpdateDriver, UpdateSession, UpdateSettings, UpdateSnapshot, UpdateState, Work,
-    WorkControl,
+    ApplyResult, AssetReply, AuthError, BackgroundPolicy, CatalogReply, DeviceCodeReply,
+    DeviceTransport, DriverReply, HelperError, PackageKind, Provisioning, ReleaseTransport,
+    SourceError, TokenReply, TokenVault, UpdateActions, UpdateApplier, UpdateCommand, UpdateDriver,
+    UpdateSession, UpdateSettings, UpdateSnapshot, UpdateState, Work, WorkControl,
 };
 use semver::Version;
 use std::io;
@@ -28,6 +28,7 @@ pub struct ReleasePortConfig {
     pub background: BackgroundPolicy,
     pub package_kind: PackageKind,
     pub staging: Option<Box<dyn ProtectedStaging>>,
+    pub apply: Option<Box<dyn UpdateApplier>>,
 }
 
 impl ReleasePortConfig {
@@ -37,6 +38,7 @@ impl ReleasePortConfig {
             package_kind,
             background: BackgroundPolicy::default(),
             staging: None,
+            apply: None,
         }
     }
 }
@@ -94,14 +96,16 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
         if self.config.staging.is_none() {
             s.actions.download = false;
         }
-        // This driver is intentionally not an ApplyBackend.
-        s.actions.install = false;
+        if self.config.apply.is_none() {
+            s.actions.install = false;
+        }
         if self.manual_download_required {
             s.actions.download = false;
+            s.actions.install = false;
             s.notes =
                 Some("The release changed. Check again before confirming the new download.".into());
         }
-        if s.state == UpdateState::Ready {
+        if s.state == UpdateState::Ready && self.config.apply.is_none() {
             s.notes =
                 Some("Verified download; installation remains a separate manual action.".into());
         }
@@ -307,7 +311,25 @@ impl<
                 self.download(provision.client_id(), control, publish)
             }
             Work::BackgroundDownload => {}
-            // Never install, even if a stale GUI instance requests it.
+            Work::Foreground(UpdateCommand::Install) if !self.manual_download_required => {
+                if self.config.apply.is_some() {
+                    let mut installing = self.capture();
+                    installing.state = UpdateState::Installing;
+                    installing.actions = UpdateActions::default();
+                    publish(installing);
+                    let id = self.next_id();
+                    if let Some(applier) = self.config.apply.as_mut()
+                        && let Some(result) = self.session.install_with(id, applier.as_mut())
+                        && matches!(
+                            result,
+                            ApplyResult::ManualRecovery
+                                | ApplyResult::FailedBeforeReplacement(HelperError::Journal)
+                        )
+                    {
+                        self.last_source_error = None;
+                    }
+                }
+            }
             Work::Foreground(UpdateCommand::Install) => {}
         }
         let mut snapshot = self.capture();

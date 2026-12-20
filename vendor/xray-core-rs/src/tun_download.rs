@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoteReadEnd {
     Closed,
-    Failed,
+    Failed(&'static str),
 }
 
 /// Coalesce only immediately available data, up to `limit` bytes (at most
@@ -30,8 +30,10 @@ pub(super) async fn read_remote_batch<R: AsyncRead + Unpin>(
             match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut buffer) {
                 std::task::Poll::Pending if before == 0 => return std::task::Poll::Pending,
                 std::task::Poll::Pending => break,
-                std::task::Poll::Ready(Err(_)) => {
-                    end = Some(RemoteReadEnd::Failed);
+                std::task::Poll::Ready(Err(err)) => {
+                    end = Some(RemoteReadEnd::Failed(crate::connection::classify_io_error(
+                        &err,
+                    )));
                     break;
                 }
                 std::task::Poll::Ready(Ok(())) if buffer.filled().len() == before => {
@@ -75,10 +77,11 @@ impl DownloadDelivery {
 /// Serializes complete writes (including DNS frames) within one TCP flow.
 /// An acknowledgement permits another chunk only when the stack has room in
 /// its bounded prefetch queue. There is at most one unacknowledged 64 KiB chunk
-/// per flow, including deferred data; admitted chunks cannot fill the previous
-/// multi-megabyte queues or stop the shared control/UDP channel.
+/// per flow, including deferred data; bulk TCP download data is sent over the
+/// dedicated `bulk_data_tx` channel so admitted chunks cannot fill multi-megabyte
+/// queues or stall the priority control/UDP/DNS channel.
 pub(super) async fn send_remote_data(
-    stack_tx: &mpsc::Sender<StackEvent>,
+    bulk_data_tx: &mpsc::Sender<StackEvent>,
     serial: &Arc<tokio::sync::Mutex<()>>,
     handle: SocketHandle,
     generation: u64,
@@ -97,7 +100,7 @@ pub(super) async fn send_remote_data(
             chunk
         };
         let (accepted, delivered) = tokio::sync::oneshot::channel();
-        stack_tx
+        bulk_data_tx
             .send(StackEvent::RemoteData {
                 handle,
                 generation,

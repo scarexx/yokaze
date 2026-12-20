@@ -35,6 +35,13 @@ pub(crate) struct FakeIpMapper {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeIpSnapshotEntry {
+    pub domain: String,
+    pub ip: Ipv4Addr,
+    pub remaining_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FakeIpLookup {
     Mapped(Arc<str>),
     InPoolUnmapped,
@@ -468,6 +475,76 @@ impl FakeIpMapper {
         imported
     }
 
+    /// Exports active unexpired mappings with positive remaining TTL in whole
+    /// seconds, bounded strictly to `self.max_mappings`.
+    pub(crate) fn export_snapshot(&self, now: Instant) -> Vec<FakeIpSnapshotEntry> {
+        let mut exported = Vec::with_capacity(self.by_domain.len().min(self.max_mappings));
+        for entry in self.entries.iter().flatten() {
+            if exported.len() >= self.max_mappings {
+                break;
+            }
+            let Some(remaining) = entry.reusable_after.checked_duration_since(now) else {
+                continue;
+            };
+            let remaining_ttl_secs = remaining.as_secs();
+            if remaining_ttl_secs == 0 {
+                continue;
+            }
+            exported.push(FakeIpSnapshotEntry {
+                domain: entry.domain.to_string(),
+                ip: entry.ip,
+                remaining_ttl_secs,
+            });
+        }
+        exported
+    }
+
+    /// Imports persisted `(domain, ip, remaining_ttl_secs)` snapshot entries,
+    /// validating domain length (`1..=253`), allocatable non-reserved pool IP,
+    /// uniqueness (skipping domain or IP collisions), clamping TTL to
+    /// `1..=self.ttl`, and bounding total mappings to `self.max_mappings`.
+    pub(crate) fn import_snapshot(
+        &mut self,
+        entries: &[FakeIpSnapshotEntry],
+        now: Instant,
+    ) -> usize {
+        let max_ttl = u64::from(self.ttl);
+        let mut imported = 0;
+        for entry in entries {
+            if self.by_domain.len() >= self.max_mappings {
+                break;
+            }
+            let Some(domain) = normalize_dns_domain(&entry.domain) else {
+                continue;
+            };
+            if domain.len() > 253 {
+                continue;
+            }
+            if !self.is_allocatable(entry.ip)
+                || self.by_ipv4.contains_key(&entry.ip)
+                || self.by_domain.contains_key(domain.as_str())
+            {
+                continue;
+            }
+            let ttl_secs = entry.remaining_ttl_secs.clamp(1, max_ttl);
+            let Some(reusable_after) = now.checked_add(Duration::from_secs(ttl_secs)) else {
+                continue;
+            };
+            if self
+                .insert_mapping(
+                    self.entries.len(),
+                    Arc::from(domain),
+                    entry.ip,
+                    reusable_after,
+                )
+                .is_some()
+            {
+                imported += 1;
+            }
+        }
+        imported
+    }
+
     /// Adopts the mappings of a stopped mapper with the same pool, returning
     /// how many. A lease still running is extended to at least a full TTL
     /// from `now`, since applications keep addresses past it; one already
@@ -571,6 +648,33 @@ impl FakeIpStore {
                 .iter()
                 .map(|(domain, ip, _)| (domain.as_ref(), *ip)),
         )
+    }
+
+    pub(crate) fn export_snapshot(&self, now: Instant) -> Vec<FakeIpSnapshotEntry> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(snapshot) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut exported =
+            Vec::with_capacity(snapshot.entries.len().min(snapshot.pool.max_mappings));
+        for (domain, ip, reusable_after) in &snapshot.entries {
+            if exported.len() >= snapshot.pool.max_mappings {
+                break;
+            }
+            let Some(remaining) = reusable_after.checked_duration_since(now) else {
+                continue;
+            };
+            let remaining_ttl_secs = remaining.as_secs();
+            if remaining_ttl_secs == 0 {
+                continue;
+            }
+            exported.push(FakeIpSnapshotEntry {
+                domain: domain.to_string(),
+                ip: *ip,
+                remaining_ttl_secs,
+            });
+        }
+        exported
     }
 
     /// How many mappings the store holds.
@@ -1006,5 +1110,189 @@ mod tests {
         let mapper = FakeIpMapper::from_config(&config, DnsQueryStrategy::UseIp, &[]);
 
         assert!(mapper.is_none());
+    }
+
+    #[test]
+    fn snapshot_export_and_import_round_trip_preserves_active_entries_and_skips_expired() {
+        let cfg = config(Ipv4Addr::new(198, 18, 0, 0), 15, 8, 120);
+        let reserved = [Ipv4Addr::new(198, 18, 0, 1)];
+        let start = Instant::now();
+        let mut source =
+            FakeIpMapper::from_config_with_start(&cfg, DnsQueryStrategy::UseIp, &reserved, 0)
+                .unwrap();
+        let expired_ip = source.allocate_ipv4_at("expired.example", start).unwrap();
+        let active_a = source
+            .allocate_ipv4_at("alpha.example", start + Duration::from_secs(70))
+            .unwrap();
+        let active_b = source
+            .allocate_ipv4_at("beta.example", start + Duration::from_secs(100))
+            .unwrap();
+
+        let export_now = start + Duration::from_secs(130);
+        let snapshot = source.export_snapshot(export_now);
+        assert_eq!(snapshot.len(), 2);
+        assert!(!snapshot.iter().any(|e| e.ip == expired_ip));
+        assert!(snapshot.contains(&FakeIpSnapshotEntry {
+            domain: "alpha.example".to_owned(),
+            ip: active_a,
+            remaining_ttl_secs: 60,
+        }));
+        assert!(snapshot.contains(&FakeIpSnapshotEntry {
+            domain: "beta.example".to_owned(),
+            ip: active_b,
+            remaining_ttl_secs: 90,
+        }));
+
+        let mut target =
+            FakeIpMapper::from_config_with_start(&cfg, DnsQueryStrategy::UseIp, &reserved, 5)
+                .unwrap();
+        let import_now = export_now + Duration::from_secs(5);
+        assert_eq!(target.import_snapshot(&snapshot, import_now), 2);
+        assert_eq!(
+            target.domain_for_ipv4(active_a).as_deref(),
+            Some("alpha.example")
+        );
+        assert_eq!(
+            target.domain_for_ipv4(active_b).as_deref(),
+            Some("beta.example")
+        );
+        let reexported = target.export_snapshot(import_now);
+        assert_eq!(reexported, snapshot);
+    }
+
+    #[test]
+    fn snapshot_import_rejects_invalid_domains_out_of_pool_reserved_and_collisions() {
+        let cfg = config(Ipv4Addr::new(192, 0, 2, 0), 29, 4, 60);
+        let reserved = [Ipv4Addr::new(192, 0, 2, 1)];
+        let mut mapper =
+            FakeIpMapper::from_config_with_start(&cfg, DnsQueryStrategy::UseIp, &reserved, 0)
+                .unwrap();
+        let now = Instant::now();
+        let overlong = format!("{}.example", "a".repeat(250));
+        assert!(overlong.len() > 253);
+
+        let entries = vec![
+            // Valid (normalized from uppercase + trailing dot)
+            FakeIpSnapshotEntry {
+                domain: "One.Example.".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 2),
+                remaining_ttl_secs: 30,
+            },
+            // Empty domain
+            FakeIpSnapshotEntry {
+                domain: ".".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 3),
+                remaining_ttl_secs: 30,
+            },
+            // Domain > 253 bytes
+            FakeIpSnapshotEntry {
+                domain: overlong,
+                ip: Ipv4Addr::new(192, 0, 2, 3),
+                remaining_ttl_secs: 30,
+            },
+            // Out of pool
+            FakeIpSnapshotEntry {
+                domain: "outside.example".to_owned(),
+                ip: Ipv4Addr::new(8, 8, 8, 8),
+                remaining_ttl_secs: 30,
+            },
+            // Network address (not allocatable)
+            FakeIpSnapshotEntry {
+                domain: "network.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 0),
+                remaining_ttl_secs: 30,
+            },
+            // Broadcast address (not allocatable)
+            FakeIpSnapshotEntry {
+                domain: "broadcast.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 7),
+                remaining_ttl_secs: 30,
+            },
+            // Reserved IP
+            FakeIpSnapshotEntry {
+                domain: "reserved.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 1),
+                remaining_ttl_secs: 30,
+            },
+            // Duplicate domain with different IP
+            FakeIpSnapshotEntry {
+                domain: "one.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 3),
+                remaining_ttl_secs: 30,
+            },
+            // Duplicate IP with different domain
+            FakeIpSnapshotEntry {
+                domain: "collision.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 2),
+                remaining_ttl_secs: 30,
+            },
+            // Valid second entry
+            FakeIpSnapshotEntry {
+                domain: "two.example".to_owned(),
+                ip: Ipv4Addr::new(192, 0, 2, 4),
+                remaining_ttl_secs: 45,
+            },
+        ];
+
+        assert_eq!(mapper.import_snapshot(&entries, now), 2);
+        assert_eq!(mapper.mapping_count(), 2);
+        assert_eq!(
+            mapper
+                .domain_for_ipv4(Ipv4Addr::new(192, 0, 2, 2))
+                .as_deref(),
+            Some("one.example")
+        );
+        assert_eq!(
+            mapper
+                .domain_for_ipv4(Ipv4Addr::new(192, 0, 2, 4))
+                .as_deref(),
+            Some("two.example")
+        );
+    }
+
+    #[test]
+    fn snapshot_import_clamps_ttl_and_enforces_max_mappings() {
+        let cfg = config(Ipv4Addr::new(198, 18, 0, 0), 15, 2, 60);
+        let mut mapper =
+            FakeIpMapper::from_config_with_start(&cfg, DnsQueryStrategy::UseIp, &[], 0).unwrap();
+        let now = Instant::now();
+
+        let entries = vec![
+            FakeIpSnapshotEntry {
+                domain: "zero-ttl.example".to_owned(),
+                ip: Ipv4Addr::new(198, 18, 0, 10),
+                remaining_ttl_secs: 0,
+            },
+            FakeIpSnapshotEntry {
+                domain: "huge-ttl.example".to_owned(),
+                ip: Ipv4Addr::new(198, 18, 0, 11),
+                remaining_ttl_secs: 99_999,
+            },
+            FakeIpSnapshotEntry {
+                domain: "over-capacity.example".to_owned(),
+                ip: Ipv4Addr::new(198, 18, 0, 12),
+                remaining_ttl_secs: 30,
+            },
+        ];
+
+        assert_eq!(mapper.import_snapshot(&entries, now), 2);
+        assert_eq!(mapper.mapping_count(), 2);
+        assert_eq!(
+            mapper.lookup_ipv4(Ipv4Addr::new(198, 18, 0, 12)),
+            FakeIpLookup::InPoolUnmapped
+        );
+
+        let exported = mapper.export_snapshot(now);
+        assert_eq!(exported.len(), 2);
+        assert!(exported.contains(&FakeIpSnapshotEntry {
+            domain: "zero-ttl.example".to_owned(),
+            ip: Ipv4Addr::new(198, 18, 0, 10),
+            remaining_ttl_secs: 1,
+        }));
+        assert!(exported.contains(&FakeIpSnapshotEntry {
+            domain: "huge-ttl.example".to_owned(),
+            ip: Ipv4Addr::new(198, 18, 0, 11),
+            remaining_ttl_secs: 60,
+        }));
     }
 }

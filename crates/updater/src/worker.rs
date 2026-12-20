@@ -7,7 +7,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const APP_CLIENT_ID: Option<&str> = None;
+const APP_CLIENT_ID: Option<&str> = crate::provisioning::COMPILED_APP_CLIENT_ID;
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const MAX_DELAY: Duration = Duration::from_secs(7 * 24 * 3600);
 

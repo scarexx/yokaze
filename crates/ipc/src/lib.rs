@@ -119,11 +119,22 @@ pub struct AppRule {
 
 /// Independent next-connect options for inline AWG. Plain RC1 retains its
 /// old profile schema; the service persists these in a separate sidecar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Promoted to enabled-by-default after RC2 soak; users can still toggle
+/// either bit off for rollback/troubleshooting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwgExperiments {
     pub tx: bool,
     pub fair: bool,
+}
+
+impl Default for AwgExperiments {
+    fn default() -> Self {
+        Self {
+            tx: true,
+            fair: true,
+        }
+    }
 }
 
 /// Presence is the capability advertisement. Absence does not mean "off".
@@ -317,12 +328,26 @@ pub struct DiagnosticEvent {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowFailure {
+    pub unix_seconds: u64,
+    pub tcp: bool,
+    pub stage: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Details {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awg_experiments: Option<AwgExperimentStatus>,
     #[serde(default)]
     pub events: Vec<DiagnosticEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_failures: Vec<FlowFailure>,
     pub session: u64,
     /// Elapsed time in the confirmed session, including time with the GUI closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -645,20 +670,20 @@ mod tests {
 mod awg_runtime_tests {
     use super::*;
     #[test]
-    fn awg_experiments_are_default_off_and_require_both_bits() {
-        let off = AwgExperiments::default();
-        assert!(!off.tx && !off.fair);
+    fn awg_experiments_are_default_on_and_require_both_bits() {
+        let defaults = AwgExperiments::default();
+        assert!(defaults.tx && defaults.fair);
         for tx in [false, true] {
             for fair in [false, true] {
                 let desired = AwgExperiments { tx, fair };
                 let cmd = Control::SetAwgExperiments {
                     session: 7,
-                    expected: off,
+                    expected: defaults,
                     desired,
                 };
                 let wire = serde_json::to_vec(&cmd).unwrap();
                 assert!(matches!(serde_json::from_slice::<Control>(&wire).unwrap(),
-                    Control::SetAwgExperiments {session:7, expected, desired: flags} if expected==off && flags==desired));
+                    Control::SetAwgExperiments {session:7, expected, desired: flags} if expected==defaults && flags==desired));
             }
         }
         assert!(serde_json::from_str::<AwgExperiments>(r#"{"tx":true}"#).is_err());
@@ -666,5 +691,20 @@ mod awg_runtime_tests {
             serde_json::from_str::<AwgExperiments>(r#"{"tx":true,"fair":true,"hidden":true}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn flow_failure_round_trips_and_defaults_empty() {
+        let item = FlowFailure {
+            unix_seconds: 1_797_700_000,
+            tcp: true,
+            stage: "relay".into(),
+            reason: "xhttp_eof".into(),
+            outbound: Some("NL-01".into()),
+            port: Some(443),
+        };
+        let wire = serde_json::to_vec(&item).unwrap();
+        let decoded: FlowFailure = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded, item);
     }
 }

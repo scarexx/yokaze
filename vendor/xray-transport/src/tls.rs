@@ -1087,6 +1087,10 @@ fn shaped_client_config(
     Ok(config)
 }
 
+/// Bounded in-memory TLS session ticket/ID cache size for standard non-REALITY
+/// client configs. Shared per cached [`rustls::ClientConfig`] shape.
+const STANDARD_TLS_SESSION_CACHE_CAPACITY: usize = 256;
+
 fn client_config_with_provider(
     provider: Arc<crypto::CryptoProvider>,
     allow_insecure: bool,
@@ -1102,23 +1106,33 @@ fn client_config_with_provider(
                 .to_owned(),
         ));
     }
-    if allow_insecure {
-        return insecure_rustls_client_config(provider, versions);
-    }
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    let mut client_config = if allow_insecure {
+        insecure_rustls_client_config(provider, versions)?
+    } else {
+        let root_store = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        if !pinned_peer_cert_sha256.is_empty() || !verify_peer_cert_by_name.is_empty() {
+            custom_verification_rustls_client_config(
+                provider,
+                root_store,
+                pinned_peer_cert_sha256,
+                verify_peer_cert_by_name,
+                versions,
+            )?
+        } else {
+            rustls_client_config(provider, root_store, versions)?
+        }
     };
-    if !pinned_peer_cert_sha256.is_empty() || !verify_peer_cert_by_name.is_empty() {
-        return custom_verification_rustls_client_config(
-            provider,
-            root_store,
-            pinned_peer_cert_sha256,
-            verify_peer_cert_by_name,
-            versions,
-        );
-    }
-
-    rustls_client_config(provider, root_store, versions)
+    // Enable bounded in-memory session resumption for standard non-REALITY TLS
+    // while keeping 0-RTT early data disabled to avoid replay hazards.
+    // Shaped uTLS, ChromeParrot QUIC, WARP, and preflight probe configs
+    // explicitly override resumption to disabled where byte-exactness or
+    // client-auth policy requires it.
+    client_config.resumption =
+        rustls::client::Resumption::in_memory_sessions(STANDARD_TLS_SESSION_CACHE_CAPACITY);
+    client_config.enable_early_data = false;
+    Ok(client_config)
 }
 
 fn custom_verification_rustls_client_config(
@@ -1417,5 +1431,83 @@ mod http3_tests {
             connector.http3_client_config_for(&input(false, &[], None)),
             Err(TransportError::TlsConfig(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod resumption_tests {
+    use super::*;
+
+    fn tls_config(allow_insecure: bool, fingerprint: Option<&str>) -> TlsClientConfig {
+        TlsClientConfig {
+            server_name: "example.com".to_owned(),
+            allow_insecure,
+            pinned_peer_cert_sha256: Vec::new(),
+            verify_peer_cert_by_name: Vec::new(),
+            alpn: Vec::new(),
+            fingerprint: fingerprint.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn standard_non_reality_tls_enables_bounded_resumption_without_early_data() {
+        let connector = TlsConnector::system().expect("system TLS connector");
+
+        for (allow_insecure, fingerprint) in [(false, None), (true, None), (false, Some("unsafe"))]
+        {
+            let cfg = tls_config(allow_insecure, fingerprint);
+            let first = connector
+                .client_config_for(&cfg)
+                .expect("standard TLS client config");
+            assert!(
+                !first.enable_early_data,
+                "0-RTT early data must stay disabled to prevent replay hazards"
+            );
+            let resumption_debug = format!("{:?}", first.resumption);
+            assert!(
+                resumption_debug.contains("ClientSessionMemoryCache"),
+                "standard TLS must enable bounded in-memory session resumption, got: {resumption_debug}"
+            );
+
+            // Cloned connector shares the exact ClientConfig (and thus session cache).
+            let second = connector
+                .clone()
+                .client_config_for(&cfg)
+                .expect("cached standard TLS client config");
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+
+        // Standard (non-ChromeParrot) QUIC/HTTP3 config also retains bounded resumption
+        // without 0-RTT early data.
+        let quic = connector
+            .quic_client_config_for(&tls_config(false, None), b"h3")
+            .expect("standard QUIC config");
+        assert!(!quic.enable_early_data);
+        assert!(format!("{:?}", quic.resumption).contains("ClientSessionMemoryCache"));
+    }
+
+    #[test]
+    fn shaped_utls_and_chrome_quic_preserve_disabled_resumption() {
+        let connector = TlsConnector::system().expect("system TLS connector");
+
+        let shaped = connector
+            .client_config_for(&tls_config(false, Some("chrome")))
+            .expect("shaped chrome TLS config");
+        assert!(!shaped.enable_early_data);
+        let shaped_debug = format!("{:?}", shaped.resumption);
+        assert!(
+            shaped_debug.contains("NoClientSessionStorage"),
+            "uTLS shaped fingerprint must keep resumption disabled, got: {shaped_debug}"
+        );
+
+        let chrome_quic = connector
+            .chrome_quic_client_config_for(&tls_config(false, None), b"h3")
+            .expect("ChromeParrot QUIC config");
+        assert!(!chrome_quic.enable_early_data);
+        let chrome_quic_debug = format!("{:?}", chrome_quic.resumption);
+        assert!(
+            chrome_quic_debug.contains("NoClientSessionStorage"),
+            "ChromeParrot QUIC must keep resumption disabled, got: {chrome_quic_debug}"
+        );
     }
 }

@@ -121,6 +121,7 @@ pub(crate) struct Flows {
     pub(crate) mtu: u16,
     pub(crate) routes: Routes,
     pub(crate) commands: mpsc::Sender<Command>,
+    pub(crate) tx_full: Arc<AtomicBool>,
     pub(crate) stop: Stop,
     pub(crate) wake: Arc<Notify>,
     /// Places for open TCP flows. Tokio hands a released place to the
@@ -200,6 +201,7 @@ impl Client {
         let (to_engine, ip_rx) = mpsc::channel(IP_PACKET_QUEUE);
         let (ip_tx, from_engine) = mpsc::channel(IP_PACKET_QUEUE);
         let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
+        let tx_full = Arc::new(AtomicBool::new(false));
         let stack = stack::Stack::new(
             &config.addresses,
             config.mtu,
@@ -208,7 +210,8 @@ impl Client {
             from_engine,
             requests,
             wake.clone(),
-        );
+        )
+        .with_tx_full(tx_full.clone());
         let protection_failed = Arc::new(AtomicBool::new(false));
         let peers = config.peers.iter().map(|settings| {
             let mut peer = gotatun::device::Peer::new(x25519_dalek::PublicKey::from(
@@ -323,7 +326,8 @@ impl Client {
                 stop,
                 wake,
                 limits,
-            ),
+            )
+            .with_tx_full(tx_full),
             finished: done,
             rebind,
         })))
@@ -412,6 +416,7 @@ impl Flows {
             mtu,
             routes,
             commands,
+            tx_full: Arc::new(AtomicBool::new(false)),
             stop,
             wake,
             tcp: Arc::new(Semaphore::new(limits.tcp())),
@@ -421,6 +426,10 @@ impl Flows {
             udp: Arc::new(Semaphore::new(UDP_LIMIT)),
             next: AtomicU64::new(1),
         }
+    }
+    pub(crate) fn with_tx_full(mut self, tx_full: Arc<AtomicBool>) -> Self {
+        self.tx_full = tx_full;
+        self
     }
     pub(crate) fn waiting_tcp_flows(&self) -> usize {
         self.tcp_waiting_limit - self.tcp_waiting.available_permits()
@@ -581,6 +590,7 @@ impl Flows {
             flow,
             _guard: guard,
             commands: self.commands.clone(),
+            tx_full: self.tx_full.clone(),
             incoming: Mutex::new(packets),
             stop: self.stop.clone(),
             max_payload: usize::from(self.mtu) - if remote.is_ipv4() { 28 } else { 48 },
@@ -627,6 +637,11 @@ pub(crate) enum Command {
         flow: Arc<Flow>,
         permit: OwnedSemaphorePermit,
     },
+    SendDatagram {
+        id: u64,
+        payload: Bytes,
+    },
+    #[cfg(test)]
     Send {
         id: u64,
         payload: Bytes,
@@ -699,6 +714,7 @@ pub struct UdpSession {
     flow: Arc<Flow>,
     _guard: FlowGuard,
     commands: mpsc::Sender<Command>,
+    tx_full: Arc<AtomicBool>,
     incoming: Mutex<mpsc::Receiver<Bytes>>,
     stop: Stop,
     max_payload: usize,
@@ -716,15 +732,17 @@ impl UdpSession {
         if payload.len() > self.max_payload {
             return Err(Error::PacketTooLarge);
         }
-        if self.stop.is_closed() {
+        if self.stop.is_closed() || self.flow.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let port = self.flow.udp_port.load(Ordering::Acquire);
+        if port == 0 {
             return Err(Error::Closed);
         }
         // Opt-in raw netstack only. TCP, DNS, receive demux and unsupported
         // destinations retain the socket stack. Reserve before allocating.
         if let Some(tx) = &self.raw_tx {
             let tx = tx.upgrade().ok_or(Error::Closed)?;
-            let port = self.flow.udp_port.load(Ordering::Acquire);
-            if port == 0 { return Err(Error::Closed); }
             return tokio::select! { biased;
                 _ = self.stop.cancelled() => Err(Error::Closed),
                 slot = tokio::time::timeout(OPEN_TIMEOUT, tx.reserve()) => {
@@ -734,14 +752,29 @@ impl UdpSession {
                 }
             };
         }
+        // Fire-and-forget datagram submission: reserve before allocating the
+        // payload and avoid per-packet oneshot channel allocation and actor
+        // round-trip stalls. Full smoltcp TX rings are best-effort UDP drops.
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(Error::Closed),
-            result = tokio::time::timeout(OPEN_TIMEOUT, async {
-                let permit = self.commands.reserve().await.map_err(|_| Error::Closed)?;
-                let (reply, ready) = oneshot::channel();
-                permit.send(Command::Send { id: self.flow.id, payload: Bytes::copy_from_slice(payload), reply });
-                ready.await.map_err(|_| Error::Closed)?
-            }) => result.map_err(|_| Error::Timeout)?,
+            slot = tokio::time::timeout(OPEN_TIMEOUT, self.commands.reserve()) => {
+                let permit = slot.map_err(|_| Error::Timeout)?.map_err(|_| Error::Closed)?;
+                if self.stop.is_closed() || self.flow.closed.load(Ordering::Acquire) {
+                    return Err(Error::Closed);
+                }
+                permit.send(Command::SendDatagram {
+                    id: self.flow.id,
+                    payload: Bytes::copy_from_slice(payload),
+                });
+                let queued = self
+                    .commands
+                    .max_capacity()
+                    .saturating_sub(self.commands.capacity());
+                if queued >= UDP_TX_PACKET_QUEUE || self.tx_full.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            }
         }
     }
     pub async fn recv(&self) -> Result<Bytes, Error> {
@@ -808,6 +841,66 @@ mod stop_tests {
                 waiter.await.unwrap();
                 stop.cancelled().await;
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_session_send_burst_is_fire_and_forget_and_errors_after_stop() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let stop = Stop::new();
+            let (commands, mut requests) = mpsc::channel(COMMAND_QUEUE);
+            let (_incoming_tx, incoming_rx) = mpsc::channel(PACKET_QUEUE);
+            let flow = Arc::new(Flow {
+                udp_port: std::sync::atomic::AtomicU16::new(49152),
+                id: 7,
+                closed: AtomicBool::new(false),
+                reset: AtomicBool::new(false),
+                wake: Arc::new(Notify::new()),
+            });
+            let session = UdpSession {
+                local: "10.44.0.2".parse().unwrap(),
+                raw_tx: None,
+                remote: "198.51.100.7:5353".parse().unwrap(),
+                flow: flow.clone(),
+                _guard: FlowGuard(flow.clone()),
+                commands,
+                tx_full: Arc::new(AtomicBool::new(false)),
+                incoming: Mutex::new(incoming_rx),
+                stop: stop.clone(),
+                max_payload: 1200,
+            };
+
+            // Oversized payload is rejected before reserving a command slot.
+            assert!(matches!(
+                session.send(&vec![0u8; 1201]).await,
+                Err(Error::PacketTooLarge)
+            ));
+
+            // Enqueue a full COMMAND_QUEUE burst with nobody reading or replying:
+            // fire-and-forget must return immediately without oneshot stalls.
+            for seq in 0..COMMAND_QUEUE {
+                let payload = (seq as u32).to_be_bytes();
+                session.send(&payload).await.unwrap();
+            }
+
+            for seq in 0..COMMAND_QUEUE {
+                match requests.try_recv().unwrap() {
+                    Command::SendDatagram { id, payload } => {
+                        assert_eq!(id, 7);
+                        assert_eq!(payload.as_ref(), &(seq as u32).to_be_bytes());
+                    }
+                    _ => panic!("expected Command::SendDatagram"),
+                }
+            }
+
+            // Stopping the stack makes subsequent sends fail cleanly.
+            stop.close();
+            assert!(matches!(
+                session.send(b"after-stop").await,
+                Err(Error::Closed)
+            ));
         })
         .await
         .unwrap();

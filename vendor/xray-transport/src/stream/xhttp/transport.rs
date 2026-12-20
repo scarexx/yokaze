@@ -11,6 +11,7 @@
 //! because Xray's default `maxConnections = 3` bounds the shared HTTP-client
 //! pool while still allowing simultaneous logical flows to reuse connections.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -36,7 +37,10 @@ use xray_routing::Target;
 use super::super::http_headers::HeaderMap as XhttpHeaderMap;
 use super::config::{XhttpConfig, XhttpEndpoint, XhttpMode, XhttpRange};
 use super::h1::{start_chunked_request, start_fixed_request, H1Error, H1Request, H1ResponseBody};
-use super::h2::{connect_h2_with_window, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
+use super::h2::{
+    connect_h2_with_window, H2Client, H2Error, H2PendingResponse, H2ReceiveWindow, H2ResponseBody,
+    H2Upload,
+};
 use super::h3::{
     connect_h3_candidates, H3Client, H3ConnectConfig, H3Error, H3QuicConfig, H3ResponseBody,
 };
@@ -58,6 +62,11 @@ const PACKET_RESPONSE_CAP_FALLBACK: usize = 1;
 const H1_PACKET_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_PACKET_RESPONSE_TASKS: usize = 256;
 const MAX_H1_IDLE_UPLOAD_STREAMS: usize = 256;
+/// Default HTTP/2 read-idle PING cadence when `xmux.hKeepAlivePeriod` is zero.
+/// Many NAT gateways, CDNs, and reverse proxies cut idle HTTP/2 streams after
+/// 30-45 seconds; probing at 30 seconds keeps long-lived SSE/gRPC flows alive
+/// while still retiring dead peers after `PING_TIMEOUT` (15s).
+const DEFAULT_H2_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(30);
 const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // Quinn 0.11 exposes a blocking `open_bi` future but no public getter or
 // non-consuming probe for the peer's remaining outbound stream budget. Until
@@ -68,6 +77,201 @@ const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // conservative transport-pool bound trades extra QUIC connections for
 // progress against low-limit peers.
 const H3_REQUESTS_PER_CONNECTION: usize = 1;
+
+/// Delay before launching a parallel HTTP/2 fallback dial while HTTP/3 is still handshaking.
+pub const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(300);
+/// Time-to-live for negative HTTP/3 capability cache entries (5 minutes).
+pub const H3_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Hard upper bound on negatively cached endpoint keys (oldest entry evicted first).
+pub const H3_NEGATIVE_CACHE_MAX_ENTRIES: usize = 128;
+
+/// Bounded negative capability cache tracking endpoints where HTTP/3 (QUIC)
+/// failed or timed out past [`H3_FALLBACK_STAGGER`].
+#[derive(Debug, Default)]
+pub struct H3CapabilityCache {
+    entries: StdMutex<VecDeque<(String, Instant)>>,
+}
+
+impl H3CapabilityCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_h3_negatively_cached(&self, key: &str, now: Instant) -> bool {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let Some(index) = entries.iter().position(|(cached, _)| cached == key) else {
+            return false;
+        };
+        let recorded_at = entries[index].1;
+        let valid = recorded_at
+            .checked_add(H3_NEGATIVE_CACHE_TTL)
+            .is_some_and(|expires_at| now < expires_at);
+        if !valid {
+            entries.remove(index);
+        }
+        valid
+    }
+
+    pub fn record_h3_failure(&self, key: &str, now: Instant) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain(|(cached, recorded_at)| {
+            cached != key
+                && recorded_at
+                    .checked_add(H3_NEGATIVE_CACHE_TTL)
+                    .is_some_and(|expires_at| now < expires_at)
+        });
+        while entries.len() >= H3_NEGATIVE_CACHE_MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back((key.to_owned(), now));
+    }
+
+    pub fn record_h3_success(&self, key: &str) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain(|(cached, _)| cached != key);
+    }
+
+    pub fn len(&self) -> usize {
+        lock_unpoisoned(&self.entries).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        lock_unpoisoned(&self.entries).is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3FallbackOutcome<H3, H2> {
+    Http3(H3),
+    Http2(H2),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3FallbackError<E3, E2> {
+    /// HTTP/3 was skipped via the negative capability cache and HTTP/2 failed.
+    Http2(E2),
+    /// Both HTTP/3 and HTTP/2 dials failed.
+    Both { h3: E3, h2: E2 },
+}
+
+impl<E3: fmt::Display, E2: fmt::Display> fmt::Display for H3FallbackError<E3, E2> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http2(error) => {
+                write!(
+                    formatter,
+                    "HTTP/2 fallback dial failed (HTTP/3 skipped via negative cache): {error}"
+                )
+            }
+            Self::Both { h3, h2 } => {
+                write!(
+                    formatter,
+                    "HTTP/3 and HTTP/2 fallback dials both failed (h3: {h3}, h2: {h2})"
+                )
+            }
+        }
+    }
+}
+
+impl<E3, E2> std::error::Error for H3FallbackError<E3, E2>
+where
+    E3: std::error::Error + 'static,
+    E2: std::error::Error + 'static,
+{
+}
+
+/// Races an HTTP/3 dial against an HTTP/2 fallback with a staggered start and
+/// bounded negative capability cache.
+pub async fn race_h3_with_h2_fallback<H3, H2, E3, E2, F3, Fut3, F2, Fut2>(
+    cache: &H3CapabilityCache,
+    key: &str,
+    clock: impl Fn() -> Instant,
+    dial_h3: F3,
+    dial_h2: F2,
+) -> Result<H3FallbackOutcome<H3, H2>, H3FallbackError<E3, E2>>
+where
+    F3: FnOnce() -> Fut3,
+    Fut3: Future<Output = Result<H3, E3>>,
+    F2: FnOnce() -> Fut2,
+    Fut2: Future<Output = Result<H2, E2>>,
+{
+    if cache.is_h3_negatively_cached(key, clock()) {
+        return dial_h2()
+            .await
+            .map(H3FallbackOutcome::Http2)
+            .map_err(H3FallbackError::Http2);
+    }
+
+    let h3_fut = dial_h3();
+    tokio::pin!(h3_fut);
+    let stagger = tokio::time::sleep(H3_FALLBACK_STAGGER);
+    tokio::pin!(stagger);
+
+    tokio::select! {
+        biased;
+        h3_result = &mut h3_fut => {
+            match h3_result {
+                Ok(h3) => {
+                    cache.record_h3_success(key);
+                    return Ok(H3FallbackOutcome::Http3(h3));
+                }
+                Err(h3_err) => {
+                    return match dial_h2().await {
+                        Ok(h2) => {
+                            cache.record_h3_failure(key, clock());
+                            Ok(H3FallbackOutcome::Http2(h2))
+                        }
+                        Err(h2_err) => Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        }),
+                    };
+                }
+            }
+        }
+        () = &mut stagger => {}
+    }
+
+    let h2_fut = dial_h2();
+    tokio::pin!(h2_fut);
+    let mut h3_failed: Option<E3> = None;
+    let mut h2_failed: Option<E2> = None;
+
+    loop {
+        tokio::select! {
+            h3_result = &mut h3_fut, if h3_failed.is_none() => match h3_result {
+                Ok(h3) => {
+                    cache.record_h3_success(key);
+                    return Ok(H3FallbackOutcome::Http3(h3));
+                }
+                Err(h3_err) => {
+                    if let Some(h2_err) = h2_failed.take() {
+                        return Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        });
+                    }
+                    h3_failed = Some(h3_err);
+                }
+            },
+            h2_result = &mut h2_fut, if h2_failed.is_none() => match h2_result {
+                Ok(h2) => {
+                    cache.record_h3_failure(key, clock());
+                    return Ok(H3FallbackOutcome::Http2(h2));
+                }
+                Err(h2_err) => {
+                    if let Some(h3_err) = h3_failed.take() {
+                        return Err(H3FallbackError::Both {
+                            h3: h3_err,
+                            h2: h2_err,
+                        });
+                    }
+                    h2_failed = Some(h2_err);
+                }
+            },
+        }
+    }
+}
 
 pub type XhttpDialFuture =
     Pin<Box<dyn Future<Output = Result<BoxedTransportStream, TransportError>> + Send + 'static>>;
@@ -324,6 +528,7 @@ pub struct XhttpTransport {
     http_version: XhttpHttpVersion,
     /// Shared: every H3 dial takes its own copy.
     h3_quic: Arc<H3QuicConfig>,
+    h3_capability_cache: Arc<H3CapabilityCache>,
     rng: Arc<StdMutex<Box<dyn RngCore + Send>>>,
     xmux: Arc<XmuxManager>,
 }
@@ -394,6 +599,7 @@ impl XhttpTransport {
             endpoint,
             http_version,
             h3_quic: Arc::new(h3_quic),
+            h3_capability_cache: Arc::new(H3CapabilityCache::new()),
             rng,
             xmux,
         })
@@ -505,7 +711,7 @@ impl XhttpTransport {
 
     /// Effective HTTP/2 read-idle/PING cadence retained for the H2 lifecycle
     /// layer. `None` is the explicit negative-value disable sentinel; zero in
-    /// config becomes Xray's Chrome-like 45-second default.
+    /// config becomes the 30-second default.
     #[doc(hidden)]
     pub fn h2_keep_alive_period(&self) -> Option<Duration> {
         self.xmux.h2_keep_alive_period
@@ -514,6 +720,39 @@ impl XhttpTransport {
     #[doc(hidden)]
     pub fn h3_quic_config(&self) -> &H3QuicConfig {
         &self.h3_quic
+    }
+
+    #[doc(hidden)]
+    pub fn h3_capability_cache(&self) -> &Arc<H3CapabilityCache> {
+        &self.h3_capability_cache
+    }
+
+    #[doc(hidden)]
+    pub fn with_h3_capability_cache(mut self, cache: Arc<H3CapabilityCache>) -> Self {
+        self.h3_capability_cache = cache;
+        self
+    }
+
+    #[doc(hidden)]
+    pub async fn race_h3_with_h2_fallback<H3, H2, E3, E2, F3, Fut3, F2, Fut2>(
+        &self,
+        dial_h3: F3,
+        dial_h2: F2,
+    ) -> Result<H3FallbackOutcome<H3, H2>, H3FallbackError<E3, E2>>
+    where
+        F3: FnOnce() -> Fut3,
+        Fut3: Future<Output = Result<H3, E3>>,
+        F2: FnOnce() -> Fut2,
+        Fut2: Future<Output = Result<H2, E2>>,
+    {
+        race_h3_with_h2_fallback(
+            &self.h3_capability_cache,
+            &self.endpoint.authority,
+            &*self.xmux.clock,
+            dial_h3,
+            dial_h2,
+        )
+        .await
     }
 
     /// Opens a logical flow through the existing protected/resolved dial path.
@@ -777,9 +1016,9 @@ impl XhttpTransport {
                 (Box::new(upload) as BoxedWrite, opening, Vec::new())
             }
             XhttpHttpVersion::Http2 => {
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let (upload, pending) = checkout.client.start_streaming(request).await?;
+                let (checkout, upload, pending) = self
+                    .start_h2_streaming_with_retry(&client, dial.stream()?, &prepared)
+                    .await?;
                 let opening: OpenReadFuture = Box::pin(async move {
                     let response = pending.open().await?;
                     Ok(h2_response_reader(response, auto_gzip))
@@ -865,9 +1104,11 @@ impl XhttpTransport {
             }
             XhttpHttpVersion::Http2 => {
                 let monitor_client = Arc::clone(&client);
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let (upload, pending) = checkout.client.start_streaming(request).await?;
+                let h2_dial = dial.stream()?;
+                let (checkout, upload, pending) = self
+                    .start_h2_streaming_with_retry(&client, Arc::clone(&h2_dial), &prepared)
+                    .await?;
+                let monitor_h2 = checkout.client.clone();
                 let monitor_failure = Arc::clone(&failure);
                 let monitor = tokio::spawn(async move {
                     let _activity = checkout.activity;
@@ -877,11 +1118,21 @@ impl XhttpTransport {
                         Ok::<(), XhttpTransportError>(())
                     }
                     .await;
-                    if let Err(error) = result {
-                        if error.retires_client() {
-                            monitor_client.mark_closed();
+                    match result {
+                        Ok(()) => {
+                            if !monitor_h2.is_live()
+                                && !monitor_client.is_closed()
+                                && monitor_client.has_active_usage()
+                            {
+                                let _ = monitor_client.prewarm_h2(h2_dial).await;
+                            }
                         }
-                        monitor_failure.record_error(&error);
+                        Err(error) => {
+                            if error.retires_client() {
+                                monitor_client.mark_closed();
+                            }
+                            monitor_failure.record_error(&error);
+                        }
                     }
                 });
                 (Box::new(upload), monitor)
@@ -1013,9 +1264,9 @@ impl XhttpTransport {
                 (opening, Vec::new())
             }
             XhttpHttpVersion::Http2 => {
-                let checkout = client.h2_client(dial.stream()?).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, None)?;
-                let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
+                let (checkout, pending) = self
+                    .start_h2_download_with_retry(client, dial.stream()?, &prepared)
+                    .await?;
                 let opening: OpenReadFuture = Box::pin(async move {
                     let response = pending.open().await?;
                     Ok(h2_response_reader(response, auto_gzip))
@@ -1323,13 +1574,9 @@ impl XhttpTransport {
         let body = Bytes::copy_from_slice(fixed_packet_body(&prepared.request)?);
         let auto_gzip = prepared.auto_gzip;
         let exchange = async {
-            let mut force_fresh = false;
+            let mut retried_goaway = false;
             loop {
-                let checkout = if force_fresh {
-                    client.fresh_h2_client(Arc::clone(&dial)).await?
-                } else {
-                    client.h2_client(Arc::clone(&dial)).await?
-                };
+                let checkout = client.h2_client(Arc::clone(&dial)).await?;
                 let request = h2_request(&prepared.request, &self.endpoint, Some(body.len()))?;
                 let opened = if body.is_empty() {
                     checkout
@@ -1347,12 +1594,14 @@ impl XhttpTransport {
                 match opened {
                     Ok((upload, pending)) => return Ok((checkout, upload, pending)),
                     Err(error)
-                        if !force_fresh
+                        if !retried_goaway
                             && checkout.was_pooled
                             && error.is_remote_goaway_before_request_commit() =>
                     {
-                        checkout.retire();
-                        force_fresh = true;
+                        client
+                            .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
+                            .await;
+                        retried_goaway = true;
                     }
                     Err(error) => return Err(XhttpTransportError::Http2(error)),
                 }
@@ -1366,11 +1615,20 @@ impl XhttpTransport {
                 return Err(error);
             }
         };
+        let h2_client = checkout.client.clone();
         let _activity = checkout.activity;
         let Some(mut upload) = upload else {
             let _ = uploaded.send(Ok(()));
             let response = pending.open().await?;
-            return drain_h2_response(response, auto_gzip).await;
+            let result = drain_h2_response(response, auto_gzip).await;
+            if result.is_ok()
+                && !h2_client.is_live()
+                && !client.is_closed()
+                && client.has_active_usage()
+            {
+                let _ = client.prewarm_h2(dial).await;
+            }
+            return result;
         };
 
         let mut uploaded = Some(uploaded);
@@ -1420,7 +1678,15 @@ impl XhttpTransport {
             Some(response) => response,
             None => response_future.await?,
         };
-        drain_h2_response(response, auto_gzip).await
+        let result = drain_h2_response(response, auto_gzip).await;
+        if result.is_ok()
+            && !h2_client.is_live()
+            && !client.is_closed()
+            && client.has_active_usage()
+        {
+            let _ = client.prewarm_h2(dial).await;
+        }
+        result
     }
 
     async fn send_h3_packet(
@@ -1523,6 +1789,60 @@ impl XhttpTransport {
             None => response_future.await?,
         };
         drain_h3_response(response, auto_gzip).await
+    }
+
+    async fn start_h2_streaming_with_retry(
+        &self,
+        client: &XmuxClient,
+        dial: XhttpDial,
+        prepared: &PreparedRequest,
+    ) -> Result<(H2Checkout, H2Upload, H2PendingResponse), XhttpTransportError> {
+        let mut retried_goaway = false;
+        loop {
+            let checkout = client.h2_client(Arc::clone(&dial)).await?;
+            let request = h2_request(&prepared.request, &self.endpoint, None)?;
+            match checkout.client.start_streaming(request).await {
+                Ok((upload, pending)) => return Ok((checkout, upload, pending)),
+                Err(error)
+                    if !retried_goaway
+                        && checkout.was_pooled
+                        && error.is_remote_goaway_before_request_commit() =>
+                {
+                    client
+                        .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
+                        .await;
+                    retried_goaway = true;
+                }
+                Err(error) => return Err(XhttpTransportError::Http2(error)),
+            }
+        }
+    }
+
+    async fn start_h2_download_with_retry(
+        &self,
+        client: &XmuxClient,
+        dial: XhttpDial,
+        prepared: &PreparedRequest,
+    ) -> Result<(H2Checkout, H2PendingResponse), XhttpTransportError> {
+        let mut retried_goaway = false;
+        loop {
+            let checkout = client.h2_client(Arc::clone(&dial)).await?;
+            let request = h2_request(&prepared.request, &self.endpoint, None)?;
+            match checkout.client.start_fixed(request, Bytes::new()).await {
+                Ok(pending) => return Ok((checkout, pending)),
+                Err(error)
+                    if !retried_goaway
+                        && checkout.was_pooled
+                        && error.is_remote_goaway_before_request_commit() =>
+                {
+                    client
+                        .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
+                        .await;
+                    retried_goaway = true;
+                }
+                Err(error) => return Err(XhttpTransportError::Http2(error)),
+            }
+        }
     }
 
     fn compose_stream(
@@ -2544,7 +2864,7 @@ impl XmuxManager {
         };
         let h2_keep_alive_period = match policy.h_keep_alive_period_secs {
             value if value < 0 => None,
-            0 => Some(Duration::from_secs(45)),
+            0 => Some(DEFAULT_H2_KEEP_ALIVE_PERIOD),
             value => Some(Duration::from_secs(value as u64)),
         };
         Ok(Self {
@@ -2795,17 +3115,37 @@ impl XmuxClient {
         }
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn has_active_usage(&self) -> bool {
+        self.open_usage.load(Ordering::Acquire) > 0
+    }
+
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
         self.abort_network_watcher();
+        self.h2_pool.close();
     }
 
     async fn h2_client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
         self.h2_pool.client(dial).await
     }
 
-    async fn fresh_h2_client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
-        self.h2_pool.fresh_client(dial).await
+    async fn prewarm_h2(&self, dial: XhttpDial) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.h2_pool.prewarm(dial).await
+    }
+
+    async fn retire_h2_and_prewarm(&self, checkout: &H2Checkout, dial: XhttpDial) -> bool {
+        checkout.retire();
+        if self.is_closed() {
+            return false;
+        }
+        self.h2_pool.prewarm(dial).await
     }
 
     async fn h3_client(&self, dial: XhttpH3Dial) -> Result<H3Checkout, XhttpTransportError> {
@@ -2906,6 +3246,19 @@ struct H2Pool {
     window: H2ReceiveWindow,
     clock: XhttpClock,
     idle_timeout: Duration,
+    /// Set on `close()` / `Drop` to prevent background pre-warm tasks from
+    /// starting or inserting new connections after teardown.
+    closed: Arc<AtomicBool>,
+    /// Bounded 1-slot abort handle for the single in-flight shared/pre-warm
+    /// dial task, kept behind a non-async mutex so `Drop` and `close()` can
+    /// cancel immediately without awaiting.
+    in_flight_abort: Arc<StdMutex<Option<AbortHandle>>>,
+}
+
+impl Drop for H2Pool {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[derive(Default)]
@@ -3003,7 +3356,45 @@ impl H2Pool {
             window,
             clock,
             idle_timeout,
+            closed: Arc::new(AtomicBool::new(false)),
+            in_flight_abort: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    fn cancel_in_flight(&self) {
+        if let Some(handle) = lock_unpoisoned(&self.in_flight_abort).take() {
+            handle.abort();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel_in_flight();
+    }
+
+    /// Triggers at most one bounded, deduplicated background warm dial when no
+    /// live non-retired H2 connection with spare stream capacity is available
+    /// and no dial is already in flight.
+    async fn prewarm(&self, dial: XhttpDial) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut state = self.state.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let has_healthy_spare = state.connections.iter().any(|connection| {
+            !connection.lifecycle.is_retired()
+                && connection.client.is_live()
+                && connection.lifecycle.active() < connection.client.current_max_send_streams()
+        });
+        if has_healthy_spare || state.dialing.is_some() {
+            return false;
+        }
+        let attempt = Arc::new(H2DialAttempt::new());
+        state.dialing = Some(Arc::clone(&attempt));
+        self.spawn_dial(dial, attempt);
+        true
     }
 
     async fn client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
@@ -3045,31 +3436,15 @@ impl H2Pool {
         }
     }
 
-    async fn fresh_client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
-        let io = dial().await.map_err(XhttpTransportError::Dial)?;
-        let client = connect_h2_with_window(io, self.keep_alive_period, self.window)
-            .await
-            .map_err(XhttpTransportError::Http2)?;
-        let lifecycle = Arc::new(ConnectionLifecycle::new(Arc::clone(&self.clock)));
-        let activity = lifecycle.checkout();
-        self.state.lock().await.connections.push(H2PoolConnection {
-            client: client.clone(),
-            lifecycle,
-            fresh: false,
-        });
-        Ok(H2Checkout {
-            client,
-            activity,
-            was_pooled: false,
-        })
-    }
-
     fn spawn_dial(&self, dial: XhttpDial, attempt: Arc<H2DialAttempt>) {
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
         let keep_alive_period = self.keep_alive_period;
         let window = self.window;
-        tokio::spawn(async move {
+        let closed = Arc::clone(&self.closed);
+        let in_flight_abort = Arc::clone(&self.in_flight_abort);
+        let task = tokio::spawn(async move {
+            let mut guard = H2DialTaskGuard::new(Arc::clone(&attempt));
             let result = async {
                 let io = dial().await.map_err(XhttpTransportError::Dial)?;
                 connect_h2_with_window(io, keep_alive_period, window)
@@ -3087,6 +3462,11 @@ impl H2Pool {
                 return;
             }
             pool_state.dialing = None;
+            let _ = lock_unpoisoned(&in_flight_abort).take();
+            if closed.load(Ordering::Acquire) {
+                guard.finish(H2DialOutcome::Failed(Arc::from("HTTP/2 pool closed")));
+                return;
+            }
             match result {
                 Ok(client) => {
                     pool_state.connections.push(H2PoolConnection {
@@ -3094,13 +3474,23 @@ impl H2Pool {
                         lifecycle: Arc::new(ConnectionLifecycle::new(clock)),
                         fresh: true,
                     });
-                    attempt.complete(H2DialOutcome::Ready);
+                    guard.finish(H2DialOutcome::Ready);
                 }
                 Err(error) => {
-                    attempt.complete(H2DialOutcome::Failed(Arc::from(error.to_string())));
+                    guard.finish(H2DialOutcome::Failed(Arc::from(error.to_string())));
                 }
             }
         });
+        let abort_handle = task.abort_handle();
+        let mut slot = lock_unpoisoned(&self.in_flight_abort);
+        if let Some(previous) = slot.replace(abort_handle.clone()) {
+            previous.abort();
+        }
+        if self.closed.load(Ordering::Acquire) {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
     }
 
     async fn connection_activity_counts(&self) -> Vec<usize> {
@@ -3114,13 +3504,49 @@ impl H2Pool {
     }
 
     async fn evict_idle(&self) {
+        self.cancel_in_flight();
         let mut state = self.state.lock().await;
+        if let Some(attempt) = state.dialing.take() {
+            attempt.complete(H2DialOutcome::Failed(Arc::from(
+                "HTTP/2 dial evicted on network change",
+            )));
+        }
         for connection in &state.connections {
             connection.lifecycle.retire();
         }
         state
             .connections
             .retain(|connection| connection.lifecycle.is_active());
+    }
+}
+
+/// Ensures an aborted background H2 dial always resolves its `H2DialAttempt`
+/// so any concurrent waiter wakes immediately instead of hanging.
+struct H2DialTaskGuard {
+    attempt: Arc<H2DialAttempt>,
+    finished: bool,
+}
+
+impl H2DialTaskGuard {
+    fn new(attempt: Arc<H2DialAttempt>) -> Self {
+        Self {
+            attempt,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, outcome: H2DialOutcome) {
+        self.finished = true;
+        self.attempt.complete(outcome);
+    }
+}
+
+impl Drop for H2DialTaskGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.attempt
+                .complete(H2DialOutcome::Failed(Arc::from("HTTP/2 dial cancelled")));
+        }
     }
 }
 
@@ -3789,5 +4215,659 @@ mod xmux_reservation_tests {
             second_watcher.is_finished(),
             "dropping XmuxClient/XmuxManager must abort its network watcher task"
         );
+    }
+
+    #[test]
+    fn h2_keepalive_defaults_to_30s_and_honors_explicit_overrides() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput::default())
+            .expect("default config");
+        let endpoint = XhttpEndpoint::new(super::super::config::XhttpScheme::Https, "example.test")
+            .expect("endpoint");
+
+        let default_transport = XhttpTransport::new(
+            config.clone(),
+            endpoint.clone(),
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy::default(),
+        )
+        .expect("default transport");
+        assert_eq!(
+            default_transport.h2_keep_alive_period(),
+            Some(Duration::from_secs(30))
+        );
+
+        let custom_transport = XhttpTransport::new(
+            config.clone(),
+            endpoint.clone(),
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                h_keep_alive_period_secs: 60,
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("custom transport");
+        assert_eq!(
+            custom_transport.h2_keep_alive_period(),
+            Some(Duration::from_secs(60))
+        );
+
+        let disabled_transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                h_keep_alive_period_secs: -1,
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("disabled transport");
+        assert_eq!(disabled_transport.h2_keep_alive_period(), None);
+    }
+
+    struct PrewarmDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for PrewarmDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_pool_prewarm_deduplicates_and_serves_warm_connection() {
+        let pool = H2Pool::new(
+            None,
+            H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+            Arc::new(Instant::now),
+            HTTP_MULTIPLEXED_IDLE_TIMEOUT,
+        );
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let server_tasks = Arc::new(StdMutex::new(Vec::<JoinHandle<()>>::new()));
+
+        let dial_calls_ref = Arc::clone(&dial_calls);
+        let gate_ref = Arc::clone(&gate);
+        let server_tasks_ref = Arc::clone(&server_tasks);
+        let dial: XhttpDial = Arc::new(move || {
+            let dial_calls = Arc::clone(&dial_calls_ref);
+            let gate = Arc::clone(&gate_ref);
+            let server_tasks = Arc::clone(&server_tasks_ref);
+            Box::pin(async move {
+                dial_calls.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let task = tokio::spawn(async move {
+                    let mut conn = h2::server::handshake(server_io).await.unwrap();
+                    while let Some(next) = conn.accept().await {
+                        let _ = next;
+                    }
+                });
+                lock_unpoisoned(&server_tasks).push(task);
+                Ok(Box::new(client_io) as BoxedTransportStream)
+            })
+        });
+
+        // Multiple concurrent pre-warms must collapse to at most 1 in-flight dial.
+        let started_first = pool.prewarm(Arc::clone(&dial)).await;
+        let started_second = pool.prewarm(Arc::clone(&dial)).await;
+        let started_third = pool.prewarm(Arc::clone(&dial)).await;
+        assert!(
+            started_first,
+            "first prewarm should spawn a bounded warm dial"
+        );
+        assert!(!started_second, "second prewarm must be deduplicated");
+        assert!(!started_third, "third prewarm must be deduplicated");
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 1);
+
+        // Complete the warm dial, then verify the next checkout hits the warm connection
+        // without opening a second connection.
+        gate.notify_one();
+        let checkout = pool
+            .client(Arc::clone(&dial))
+            .await
+            .expect("warm H2 checkout");
+        assert!(checkout.client.is_live());
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 1);
+
+        // Prewarm while a healthy spare connection exists is a no-op.
+        assert!(!pool.prewarm(Arc::clone(&dial)).await);
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 1);
+
+        drop(checkout);
+        for task in lock_unpoisoned(&server_tasks).drain(..) {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_pool_prewarm_cancels_cleanly_on_drop_and_close() {
+        // 1. Cancellation on Drop (no leaked background task).
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(StdMutex::new(Some(started_tx)));
+        let dropped_ref = Arc::clone(&dropped);
+        let dial: XhttpDial = Arc::new(move || {
+            let probe = PrewarmDropProbe(Arc::clone(&dropped_ref));
+            let started_tx = Arc::clone(&started_tx);
+            Box::pin(async move {
+                let _probe = probe;
+                if let Some(tx) = lock_unpoisoned(&started_tx).take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<Result<BoxedTransportStream, TransportError>>().await
+            })
+        });
+
+        let pool = H2Pool::new(
+            None,
+            H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+            Arc::new(Instant::now),
+            HTTP_MULTIPLEXED_IDLE_TIMEOUT,
+        );
+        assert!(pool.prewarm(Arc::clone(&dial)).await);
+        started_rx.await.unwrap();
+        let abort_handle = lock_unpoisoned(&pool.in_flight_abort)
+            .clone()
+            .expect("in-flight prewarm handle must be tracked");
+        assert!(!abort_handle.is_finished());
+
+        drop(pool);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            abort_handle.is_finished(),
+            "dropping H2Pool must abort its in-flight prewarm task"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "aborted prewarm future must drop cleanly without leaking"
+        );
+
+        // 2. Cancellation on explicit close() + rejection of subsequent prewarms.
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (started_tx2, started_rx2) = oneshot::channel::<()>();
+        let started_tx2 = Arc::new(StdMutex::new(Some(started_tx2)));
+        let dropped2_ref = Arc::clone(&dropped2);
+        let dial2: XhttpDial = Arc::new(move || {
+            let probe = PrewarmDropProbe(Arc::clone(&dropped2_ref));
+            let started_tx2 = Arc::clone(&started_tx2);
+            Box::pin(async move {
+                let _probe = probe;
+                if let Some(tx) = lock_unpoisoned(&started_tx2).take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<Result<BoxedTransportStream, TransportError>>().await
+            })
+        });
+
+        let pool2 = H2Pool::new(
+            None,
+            H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+            Arc::new(Instant::now),
+            HTTP_MULTIPLEXED_IDLE_TIMEOUT,
+        );
+        assert!(pool2.prewarm(Arc::clone(&dial2)).await);
+        started_rx2.await.unwrap();
+        let abort_handle2 = lock_unpoisoned(&pool2.in_flight_abort)
+            .clone()
+            .expect("tracked prewarm handle");
+        pool2.close();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(abort_handle2.is_finished());
+        assert_eq!(dropped2.load(Ordering::SeqCst), 1);
+        assert!(
+            !pool2.prewarm(dial2).await,
+            "closed H2Pool must not spawn new prewarm dials"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_goaway_drains_existing_stream_and_switches_next_stream_to_replacement() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput {
+            mode: super::super::config::XhttpModeSelection::StreamOne,
+            ..super::super::config::XhttpConfigInput::default()
+        })
+        .expect("stream-one config");
+        let endpoint = XhttpEndpoint::new(super::super::config::XhttpScheme::Https, "example.test")
+            .expect("endpoint");
+        let transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                max_connections: XhttpRange::exact(1),
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("transport");
+
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let (goaway_tx, goaway_rx) = oneshot::channel::<()>();
+        let goaway_rx = Arc::new(AsyncMutex::new(Some(goaway_rx)));
+        let (drain_tx, drain_rx) = oneshot::channel::<()>();
+        let drain_rx = Arc::new(AsyncMutex::new(Some(drain_rx)));
+        let server_tasks = Arc::new(StdMutex::new(Vec::<JoinHandle<()>>::new()));
+
+        let dial_count_ref = Arc::clone(&dial_count);
+        let goaway_rx_ref = Arc::clone(&goaway_rx);
+        let drain_rx_ref = Arc::clone(&drain_rx);
+        let server_tasks_ref = Arc::clone(&server_tasks);
+        let dial: XhttpDial = Arc::new(move || {
+            let n = dial_count_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let goaway_rx = Arc::clone(&goaway_rx_ref);
+            let drain_rx = Arc::clone(&drain_rx_ref);
+            let server_tasks = Arc::clone(&server_tasks_ref);
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let task = tokio::spawn(async move {
+                    let mut conn = h2::server::handshake(server_io).await.unwrap();
+                    if n == 1 {
+                        // Connection 1 accepts stream 1, sends GOAWAY, and keeps draining stream 1.
+                        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(Bytes::from_static(b"part1-"), false)
+                            .unwrap();
+
+                        let rx = goaway_rx.lock().await.take().unwrap();
+                        let drain = drain_rx.lock().await.take().unwrap();
+                        let server_stream = tokio::spawn(async move {
+                            let _ = drain.await;
+                            let _ = send.send_data(Bytes::from_static(b"part2"), true);
+                        });
+                        tokio::select! {
+                            _ = rx => {
+                                conn.graceful_shutdown();
+                            }
+                            _ = async { while conn.accept().await.is_some() {} } => {}
+                        }
+                        // Keep driving connection 1 so stream 1 drains to EOF cleanly.
+                        while conn.accept().await.is_some() {}
+                        let _ = server_stream.await;
+                    } else {
+                        // Connection 2 serves the replacement stream cleanly.
+                        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(Bytes::from_static(b"fresh-conn"), true)
+                            .unwrap();
+                        while conn.accept().await.is_some() {}
+                    }
+                });
+                lock_unpoisoned(&server_tasks).push(task);
+                Ok(Box::new(client_io) as BoxedTransportStream)
+            })
+        });
+
+        let mut stream1 = transport
+            .open_stream_with_dial(Arc::clone(&dial))
+            .await
+            .expect("open stream 1 on conn 1");
+        let mut head = [0u8; 6];
+        stream1.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"part1-");
+        assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+        // Trigger remote GOAWAY on connection 1 while stream 1 is still active.
+        let _ = goaway_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Stream 2 hits GOAWAY on conn 1, retires conn 1 gracefully, pre-warms & uses conn 2.
+        let mut stream2 = transport
+            .open_stream_with_dial(Arc::clone(&dial))
+            .await
+            .expect("open stream 2 on replacement conn 2");
+        let mut body2 = Vec::new();
+        stream2.read_to_end(&mut body2).await.unwrap();
+        assert_eq!(body2, b"fresh-conn");
+        assert_eq!(dial_count.load(Ordering::SeqCst), 2);
+
+        // Stream 1 on retired conn 1 still drains cleanly to EOF!
+        let _ = drain_tx.send(());
+        let mut tail = Vec::new();
+        stream1.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"part2");
+
+        drop((stream1, stream2));
+        for task in lock_unpoisoned(&server_tasks).drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod h3_fallback_tests {
+    use super::*;
+
+    struct CancelDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for CancelDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_fast_success_clears_negative_cache_and_never_calls_h2() {
+        let cache = H3CapabilityCache::new();
+        let key = "fast.example.test:443";
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls_ref = Arc::clone(&h2_calls);
+
+        // Pre-populate a stale/concurrently recorded negative entry once H3 is in flight
+        // so we prove a fast H3 success clears the cache and never calls H2.
+        let started = Instant::now();
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cache.record_h3_failure(key, Instant::now());
+                assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+                Ok::<&'static str, &'static str>("h3-ok")
+            },
+            || {
+                h2_calls_ref.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-unused") }
+            },
+        )
+        .await
+        .expect("H3 fast success");
+
+        assert_eq!(outcome, H3FallbackOutcome::Http3("h3-ok"));
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < H3_FALLBACK_STAGGER);
+        assert!(
+            !cache.is_h3_negatively_cached(key, Instant::now()),
+            "H3 success must clear negative capability cache"
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_immediate_failure_invokes_h2_immediately_and_caches_for_zero_ms_skip() {
+        let cache = H3CapabilityCache::new();
+        let key = "udp-blocked.example.test:443";
+        let h3_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+
+        let started = Instant::now();
+        let outcome1 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<&'static str, &'static str>("udp blocked") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-first") }
+            },
+        )
+        .await
+        .expect("immediate H2 fallback");
+
+        assert_eq!(outcome1, H3FallbackOutcome::Http2("h2-first"));
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "immediate H3 failure must not wait for 300ms stagger"
+        );
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 1);
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+
+        // Next call skips H3 completely with 0ms delay and dials H2 directly.
+        let started_second = Instant::now();
+        let outcome2 = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3-should-not-run") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-cached") }
+            },
+        )
+        .await
+        .expect("negative cache direct H2");
+
+        assert_eq!(outcome2, H3FallbackOutcome::Http2("h2-cached"));
+        assert_eq!(started_second.elapsed(), Duration::ZERO);
+        assert_eq!(
+            h3_calls.load(Ordering::SeqCst),
+            1,
+            "H3 must not be attempted while negatively cached"
+        );
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_hanging_past_stagger_triggers_h2_fallback_cancels_h3_and_caches_negative_entry() {
+        let cache = H3CapabilityCache::new();
+        let key = "blackhole-udp.example.test:443";
+        let h3_dropped = Arc::new(AtomicUsize::new(0));
+        let h2_started_at = Arc::new(StdMutex::new(None::<Duration>));
+
+        let started = Instant::now();
+        let h3_dropped_ref = Arc::clone(&h3_dropped);
+        let h2_started_ref = Arc::clone(&h2_started_at);
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                let probe = CancelDropProbe(h3_dropped_ref);
+                async move {
+                    let _probe = probe;
+                    std::future::pending::<Result<&'static str, &'static str>>().await
+                }
+            },
+            || {
+                *lock_unpoisoned(&h2_started_ref) = Some(started.elapsed());
+                async {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok::<&'static str, &'static str>("h2-won")
+                }
+            },
+        )
+        .await
+        .expect("H2 fallback wins after stagger");
+
+        assert_eq!(outcome, H3FallbackOutcome::Http2("h2-won"));
+        assert_eq!(
+            *lock_unpoisoned(&h2_started_at),
+            Some(H3_FALLBACK_STAGGER),
+            "H2 must launch right at the 300ms stagger boundary"
+        );
+        assert_eq!(
+            started.elapsed(),
+            H3_FALLBACK_STAGGER + Duration::from_millis(25)
+        );
+        assert_eq!(
+            h3_dropped.load(Ordering::SeqCst),
+            1,
+            "losing hanging H3 dial must be cancelled and dropped cleanly"
+        );
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_cache_expires_after_five_minutes_and_reattempts_h3() {
+        let cache = H3CapabilityCache::new();
+        let key = "recovering.example.test:443";
+        let h3_calls = Arc::new(AtomicUsize::new(0));
+        let h2_calls = Arc::new(AtomicUsize::new(0));
+
+        // Seed negative cache via H3 failure -> H2 success.
+        let outcome = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<&'static str, &'static str>("udp dropped") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, H3FallbackOutcome::Http2("h2"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+
+        // 1 second before TTL expiry: still negatively cached, H3 skipped.
+        tokio::time::advance(H3_NEGATIVE_CACHE_TTL - Duration::from_secs(1)).await;
+        assert!(cache.is_h3_negatively_cached(key, Instant::now()));
+        let still_cached = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-still-cached") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(still_cached, H3FallbackOutcome::Http2("h2-still-cached"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 1);
+
+        // Advance past the 5-minute TTL: H3 is re-attempted and succeeds.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!cache.is_h3_negatively_cached(key, Instant::now()));
+        let recovered = race_h3_with_h2_fallback(
+            &cache,
+            key,
+            Instant::now,
+            || {
+                h3_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h3-recovered") }
+            },
+            || {
+                h2_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<&'static str, &'static str>("h2-unused") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, H3FallbackOutcome::Http3("h3-recovered"));
+        assert_eq!(h3_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(h2_calls.load(Ordering::SeqCst), 2);
+        assert!(!cache.is_h3_negatively_cached(key, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_cache_stays_bounded_at_max_entries_with_oldest_eviction() {
+        let cache = H3CapabilityCache::new();
+        let total = H3_NEGATIVE_CACHE_MAX_ENTRIES + 72;
+        for idx in 0..total {
+            let key = format!("ep-{idx}.example.test:443");
+            cache.record_h3_failure(&key, Instant::now());
+            assert!(cache.len() <= H3_NEGATIVE_CACHE_MAX_ENTRIES);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(cache.len(), H3_NEGATIVE_CACHE_MAX_ENTRIES);
+        let now = Instant::now();
+        for idx in 0..72 {
+            let evicted = format!("ep-{idx}.example.test:443");
+            assert!(
+                !cache.is_h3_negatively_cached(&evicted, now),
+                "oldest entry {evicted} should have been evicted"
+            );
+        }
+        for idx in 72..total {
+            let retained = format!("ep-{idx}.example.test:443");
+            assert!(
+                cache.is_h3_negatively_cached(&retained, now),
+                "recent entry {retained} should remain cached"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_handles_both_failing_and_late_h3_win_after_stagger_and_transport_wiring() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput::default())
+            .expect("default config");
+        let endpoint = XhttpEndpoint::new(
+            super::super::config::XhttpScheme::Https,
+            "race.example.test",
+        )
+        .expect("endpoint");
+        let transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http3,
+            XhttpXmuxPolicy::default(),
+        )
+        .expect("transport");
+
+        // 1. Both fail -> returns Both error without negatively caching H3.
+        let both_err = transport
+            .race_h3_with_h2_fallback(
+                || async { Err::<&'static str, &'static str>("h3-down") },
+                || async { Err::<&'static str, &'static str>("h2-down") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            both_err,
+            H3FallbackError::Both {
+                h3: "h3-down",
+                h2: "h2-down"
+            }
+        );
+        assert!(transport.h3_capability_cache().is_empty());
+
+        // 2. H3 finishes slightly after stagger while H2 is slower -> H3 wins and cancels H2.
+        let h2_dropped = Arc::new(AtomicUsize::new(0));
+        let h2_dropped_ref = Arc::clone(&h2_dropped);
+        let late_h3 = transport
+            .race_h3_with_h2_fallback(
+                || async {
+                    tokio::time::sleep(H3_FALLBACK_STAGGER + Duration::from_millis(10)).await;
+                    Ok::<&'static str, &'static str>("h3-late-win")
+                },
+                || {
+                    let probe = CancelDropProbe(h2_dropped_ref);
+                    async move {
+                        let _probe = probe;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok::<&'static str, &'static str>("h2-slower")
+                    }
+                },
+            )
+            .await
+            .expect("late H3 win");
+        assert_eq!(late_h3, H3FallbackOutcome::Http3("h3-late-win"));
+        assert_eq!(h2_dropped.load(Ordering::SeqCst), 1);
+        assert!(transport.h3_capability_cache().is_empty());
     }
 }

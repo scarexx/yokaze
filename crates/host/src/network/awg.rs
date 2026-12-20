@@ -35,7 +35,7 @@ use blake2::{
     digest::{Mac, consts::U16},
 };
 use boringtun::noise::{Tunn, TunnResult, amnezia::AmneziaConfig};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use rand::Rng;
 use tokio::{
@@ -73,6 +73,9 @@ impl Traffic {
 }
 
 const DEFAULT_PORT_HOP_INTERVAL: Duration = Duration::from_secs(30);
+const AWG_RX_BATCH_LIMIT: usize = 32;
+const AWG_TX_BATCH_LIMIT: usize = 32;
+const AWG_INBOUND_SLAB_BYTES: usize = 64 * 1024;
 
 struct PortHopper {
     ranges: Vec<(u16, u16)>,
@@ -575,10 +578,22 @@ impl Peer {
         }
     }
 
+    async fn send_wire(&self, bytes: &[u8]) -> io::Result<()> {
+        match self.socket.try_send(bytes) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                self.socket.send(bytes).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn handle_step(
         &mut self,
         first: impl for<'a> FnOnce(&mut Tunn, &'a mut [u8]) -> TunnResult<'a>,
         out: &mut [u8],
+        inbound_slab: &mut BytesMut,
         drain_mode: DrainMode,
         channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
     ) -> io::Result<bool> {
@@ -596,14 +611,14 @@ impl Peer {
                     {
                         prelude.send(&self.socket).await?;
                     }
-                    self.socket.send(bytes).await?;
+                    self.send_wire(bytes).await?;
                     match drain_mode {
                         DrainMode::None => Next::Done,
                         DrainMode::Decapsulate | DrainMode::Timers => Next::Drain,
                     }
                 }
                 TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
-                    if self.deliver_inbound(packet, channels).await {
+                    if self.deliver_inbound(packet, inbound_slab, channels).await {
                         Next::Done
                     } else {
                         Next::Closed
@@ -630,11 +645,11 @@ impl Peer {
                     {
                         prelude.send(&self.socket).await?;
                     }
-                    self.socket.send(bytes).await?;
+                    self.send_wire(bytes).await?;
                     Next::Drain
                 }
                 TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
-                    if self.deliver_inbound(packet, channels).await {
+                    if self.deliver_inbound(packet, inbound_slab, channels).await {
                         Next::Done
                     } else {
                         Next::Closed
@@ -649,9 +664,55 @@ impl Peer {
         Ok(!matches!(next, Next::Closed))
     }
 
+    async fn drain_rx_batch(
+        &mut self,
+        wire: &mut [u8],
+        first_len: usize,
+        out: &mut [u8],
+        inbound_slab: &mut BytesMut,
+        channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
+    ) -> io::Result<(bool, usize)> {
+        let endpoint = self.endpoint;
+        let mut len = first_len;
+        let mut processed = 0usize;
+        for i in 0..AWG_RX_BATCH_LIMIT {
+            let pkt = &wire[..len];
+            if !self
+                .handle_step(
+                    |tunnel, buf| tunnel.decapsulate_from(Some(endpoint), pkt, buf),
+                    out,
+                    inbound_slab,
+                    DrainMode::Decapsulate,
+                    channels,
+                )
+                .await?
+            {
+                return Ok((false, processed));
+            }
+            processed += 1;
+            if i + 1 == AWG_RX_BATCH_LIMIT {
+                break;
+            }
+            match self.socket.try_recv(wire) {
+                Ok(n) => len = n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((true, processed))
+    }
+
     async fn deliver_inbound(
         &self,
         packet: &[u8],
+        inbound_slab: &mut BytesMut,
         channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
     ) -> bool {
         let source = match packet.first().map(|b| b >> 4) {
@@ -668,7 +729,11 @@ impl Peer {
             && let Some((_, tx)) = channels
         {
             let len = packet.len() as u64;
-            let payload = Bytes::copy_from_slice(packet);
+            if inbound_slab.capacity() < packet.len() {
+                inbound_slab.reserve(packet.len().max(AWG_INBOUND_SLAB_BYTES));
+            }
+            inbound_slab.extend_from_slice(packet);
+            let payload = inbound_slab.split().freeze();
             match tx.try_send(payload) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(payload)) => {
@@ -689,11 +754,11 @@ impl Peer {
         mut stop: Option<watch::Receiver<bool>>,
         rebind: Option<Arc<RebindRequest>>,
     ) -> io::Result<()> {
-        const BATCH_LIMIT: usize = 32;
         let timer = tokio::time::sleep(next_timer_interval());
         tokio::pin!(timer);
         let mut wire = vec![0; 65536];
         let mut out = vec![0; 65536];
+        let mut inbound_slab = BytesMut::with_capacity(AWG_INBOUND_SLAB_BYTES);
         let mut initiate = channels.is_none();
         loop {
             if stop.as_ref().is_some_and(|s| *s.borrow()) {
@@ -714,6 +779,7 @@ impl Peer {
                     .handle_step(
                         |tunnel, buf| tunnel.format_handshake_initiation(buf, false),
                         &mut out,
+                        &mut inbound_slab,
                         DrainMode::Timers,
                         &channels,
                     )
@@ -764,6 +830,7 @@ impl Peer {
                         .handle_step(
                             |tunnel, buf| tunnel.format_handshake_initiation(buf, true),
                             &mut out,
+                            &mut inbound_slab,
                             DrainMode::Timers,
                             &channels,
                         )
@@ -781,6 +848,7 @@ impl Peer {
                         .handle_step(
                             |tunnel, buf| tunnel.update_timers(buf),
                             &mut out,
+                            &mut inbound_slab,
                             DrainMode::Timers,
                             &channels,
                         )
@@ -790,65 +858,69 @@ impl Peer {
                     }
                 }
                 Trigger::Wire(first_len) => {
-                    let endpoint = self.endpoint;
-                    let mut len = first_len;
-                    for i in 0..BATCH_LIMIT {
-                        let pkt = &wire[..len];
-                        if !self
-                            .handle_step(
-                                |tunnel, buf| tunnel.decapsulate_from(Some(endpoint), pkt, buf),
-                                &mut out,
-                                DrainMode::Decapsulate,
-                                &channels,
-                            )
-                            .await?
-                        {
-                            return Ok(());
-                        }
-                        if i + 1 == BATCH_LIMIT {
-                            break;
-                        }
-                        match self.socket.try_recv(&mut wire) {
-                            Ok(n) => len = n,
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
-                                ) =>
-                            {
-                                break;
-                            }
-                            Err(err) => return Err(err),
-                        }
+                    let (keep_going, _) = self
+                        .drain_rx_batch(
+                            &mut wire,
+                            first_len,
+                            &mut out,
+                            &mut inbound_slab,
+                            &channels,
+                        )
+                        .await?;
+                    if !keep_going {
+                        return Ok(());
                     }
                 }
                 Trigger::Outbound(first_packet) => {
                     // Inline only. Use existing ready credits, never wait for
                     // a full batch or run a second producer/consumer channel.
+                    let mut disconnected = false;
                     let (mut packet, mut batch) = if self.fair {
-                        use egress_queue::{EgressQueue, Policy};
-                        let mut q = EgressQueue::new(9000, Policy::FairByBytes).unwrap();
-                        let mut push = |pkt: Bytes| {
-                            let flow = egress_flow(&pkt);
-                            if flow == egress_queue::FlowId(0) {
-                                q.preserve_order();
-                            }
-                            q.offer(flow, pkt)
-                                .map_err(|_| io::Error::other("invalid AWG batch"))
+                        let second = match channels.as_mut() {
+                            Some((rx, _)) => match rx.try_recv() {
+                                Ok(next) => Some(next),
+                                Err(mpsc::error::TryRecvError::Empty) => None,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    None
+                                }
+                            },
+                            None => None,
                         };
-                        push(first_packet)?;
-                        if let Some((rx, _)) = channels.as_mut() {
-                            for _ in 1..BATCH_LIMIT {
-                                let Ok(next) = rx.try_recv() else { break };
-                                push(next)?;
+                        if let Some(second_packet) = second {
+                            use egress_queue::{EgressQueue, Policy};
+                            let mut q = EgressQueue::new(9000, Policy::FairByBytes).unwrap();
+                            let mut push = |pkt: Bytes| {
+                                let flow = egress_flow(&pkt);
+                                if flow == egress_queue::FlowId(0) {
+                                    q.preserve_order();
+                                }
+                                q.offer(flow, pkt)
+                                    .map_err(|_| io::Error::other("invalid AWG batch"))
+                            };
+                            push(first_packet)?;
+                            push(second_packet)?;
+                            if let Some((rx, _)) = channels.as_mut() {
+                                for _ in 2..AWG_TX_BATCH_LIMIT {
+                                    match rx.try_recv() {
+                                        Ok(next) => push(next)?,
+                                        Err(mpsc::error::TryRecvError::Empty) => break,
+                                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
+                            q.finish_input();
+                            (q.take().expect("first packet admitted").1, Some(q))
+                        } else {
+                            (first_packet, None)
                         }
-                        q.finish_input();
-                        (q.take().expect("first packet admitted").1, Some(q))
                     } else {
                         (first_packet, None)
                     };
-                    for i in 0..BATCH_LIMIT {
+                    for i in 0..AWG_TX_BATCH_LIMIT {
                         if Tunn::dst_address(&packet)
                             .is_some_and(|dst| self.allowed.iter().any(|n| n.contains(&dst)))
                         {
@@ -860,6 +932,7 @@ impl Peer {
                                 .handle_step(
                                     |tunnel, buf| tunnel.encapsulate(pkt, buf),
                                     &mut out,
+                                    &mut inbound_slab,
                                     DrainMode::None,
                                     &channels,
                                 )
@@ -868,13 +941,16 @@ impl Peer {
                                 return Ok(());
                             }
                         }
-                        if i + 1 == BATCH_LIMIT {
+                        if i + 1 == AWG_TX_BATCH_LIMIT {
                             break;
                         }
                         if let Some(q) = &mut batch {
                             let Some((_, next)) = q.take() else { break };
                             packet = next;
                             continue;
+                        }
+                        if self.fair || disconnected {
+                            break;
                         }
                         let Some((rx, _)) = channels.as_mut() else {
                             break;
@@ -884,6 +960,9 @@ impl Peer {
                             Err(mpsc::error::TryRecvError::Empty) => break,
                             Err(mpsc::error::TryRecvError::Disconnected) => return Ok(()),
                         }
+                    }
+                    if disconnected {
+                        return Ok(());
                     }
                 }
             }
@@ -1848,10 +1927,12 @@ mod tests {
         )
         .await;
         let mut out = vec![0u8; 4096];
+        let mut slab = BytesMut::new();
         assert!(
             peer.handle_step(
                 |tunnel, buf| tunnel.format_handshake_initiation(buf, true),
                 &mut out,
+                &mut slab,
                 DrainMode::Timers,
                 &None,
             )
@@ -2214,5 +2295,174 @@ mod tests {
 
         outbound.close();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_rx_batch_drain_processes_burst_in_chunks_without_dropping_or_starving() {
+        let client_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp_buffers(&client_std);
+        tune_udp_buffers(&server_std);
+        client_std.set_nonblocking(true).unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let client_sock = UdpSocket::from_std(client_std).unwrap();
+        let server_sock = UdpSocket::from_std(server_std).unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let mut client_cfg = config(1, 2, "198.18.0.2");
+        client_cfg.junk = [0, 0, 0];
+        let mut server_cfg = config(2, 1, "198.18.0.3");
+        server_cfg.junk = [0, 0, 0];
+
+        let mut client = pair(client_cfg, client_sock, server_addr).await;
+        let mut server = pair(server_cfg, server_sock, client_addr).await;
+
+        let mut wire = vec![0u8; 65536];
+        let mut out = vec![0u8; 65536];
+        let mut slab = BytesMut::with_capacity(AWG_INBOUND_SLAB_BYTES);
+
+        // Complete Noise handshake: initiation -> response -> confirming keepalive.
+        assert!(
+            client
+                .handle_step(
+                    |t, buf| t.format_handshake_initiation(buf, false),
+                    &mut out,
+                    &mut slab,
+                    DrainMode::Timers,
+                    &None,
+                )
+                .await
+                .unwrap()
+        );
+        let n = timeout(Duration::from_secs(2), server.socket.recv(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            server
+                .handle_step(
+                    |t, buf| t.decapsulate_from(Some(client_addr), &wire[..n], buf),
+                    &mut out,
+                    &mut slab,
+                    DrainMode::Decapsulate,
+                    &None,
+                )
+                .await
+                .unwrap()
+        );
+        let n = timeout(Duration::from_secs(2), client.socket.recv(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            client
+                .handle_step(
+                    |t, buf| t.decapsulate_from(Some(server_addr), &wire[..n], buf),
+                    &mut out,
+                    &mut slab,
+                    DrainMode::Decapsulate,
+                    &None,
+                )
+                .await
+                .unwrap()
+        );
+        let n = timeout(Duration::from_secs(2), server.socket.recv(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            server
+                .handle_step(
+                    |t, buf| t.decapsulate_from(Some(client_addr), &wire[..n], buf),
+                    &mut out,
+                    &mut slab,
+                    DrainMode::Decapsulate,
+                    &None,
+                )
+                .await
+                .unwrap()
+        );
+
+        let build_packet = |seq: u32| -> Vec<u8> {
+            let mut pkt = vec![0u8; 32];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&32u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[198, 18, 0, 3]);
+            pkt[16..20].copy_from_slice(&[198, 18, 0, 2]);
+            pkt[20..22].copy_from_slice(&5000u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&5001u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&12u16.to_be_bytes());
+            pkt[28..32].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+
+        // Pre-queue a burst larger than 2x AWG_RX_BATCH_LIMIT on client's UDP socket.
+        const TOTAL: usize = AWG_RX_BATCH_LIMIT * 2 + 10;
+        let mut enc_buf = vec![0u8; 2048];
+        for seq in 0..TOTAL {
+            let inner = build_packet(seq as u32);
+            match server.tunnel.encapsulate(&inner, &mut enc_buf) {
+                TunnResult::WriteToNetwork(bytes) => server.send_wire(bytes).await.unwrap(),
+                other => panic!("expected WriteToNetwork, got {other:?}"),
+            }
+        }
+
+        let (_unused_tx, unused_rx) = mpsc::channel(1);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(TOTAL + 16);
+        let channels = Some((unused_rx, inbound_tx));
+
+        let mut chunks = Vec::new();
+        let mut total_drained = 0usize;
+        while total_drained < TOTAL {
+            let first_len = timeout(Duration::from_secs(2), client.socket.recv(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            let (keep_going, count) = client
+                .drain_rx_batch(&mut wire, first_len, &mut out, &mut slab, &channels)
+                .await
+                .unwrap();
+            assert!(keep_going);
+            assert!(count >= 1 && count <= AWG_RX_BATCH_LIMIT);
+            chunks.push(count);
+            total_drained += count;
+        }
+        assert_eq!(total_drained, TOTAL);
+        assert!(
+            chunks.len() >= 3,
+            "burst of {TOTAL} packets must drain in bounded chunks of <= {AWG_RX_BATCH_LIMIT}, got {chunks:?}"
+        );
+        assert!(chunks.iter().all(|&c| c <= AWG_RX_BATCH_LIMIT));
+
+        let mut seen = [false; TOTAL];
+        for _ in 0..TOTAL {
+            let pkt = inbound_rx.try_recv().expect("missing burst packet");
+            let seq = u32::from_be_bytes(pkt[28..32].try_into().unwrap()) as usize;
+            assert!(seq < TOTAL && !seen[seq], "unexpected/duplicate seq {seq}");
+            seen[seq] = true;
+        }
+        assert!(inbound_rx.try_recv().is_err());
+
+        // Single gaming/voice packet drains immediately with count == 1 and zero delay.
+        let single = build_packet(9999);
+        match server.tunnel.encapsulate(&single, &mut enc_buf) {
+            TunnResult::WriteToNetwork(bytes) => server.send_wire(bytes).await.unwrap(),
+            other => panic!("expected WriteToNetwork, got {other:?}"),
+        }
+        let first_len = timeout(Duration::from_secs(2), client.socket.recv(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let (keep_going, count) = client
+            .drain_rx_batch(&mut wire, first_len, &mut out, &mut slab, &channels)
+            .await
+            .unwrap();
+        assert!(keep_going);
+        assert_eq!(count, 1);
+        let pkt = inbound_rx.try_recv().expect("missing single packet");
+        assert_eq!(u32::from_be_bytes(pkt[28..32].try_into().unwrap()), 9999);
     }
 }

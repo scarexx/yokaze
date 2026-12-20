@@ -664,7 +664,10 @@ impl TunPolicy {
             }
             1 => {
                 if let FlowPolicy::Live(live) = &self.policy {
-                    if let Some(node) = live.primary_node(!tcp) {
+                    if let Some(node) = live
+                        .primary_node(!tcp)
+                        .filter(|n| tcp || !node_disables_udp(live, n))
+                    {
                         let transport = live.transport_of(&node).map(str::to_owned);
                         return vpn_ipc::RouteDecision {
                             revision,
@@ -677,6 +680,11 @@ impl TunPolicy {
                             transport,
                         };
                     }
+                    let reject_transport = if !tcp && live.primary_node(false).is_some() {
+                        udp_reject_transport(port)
+                    } else {
+                        "REJECT"
+                    };
                     return vpn_ipc::RouteDecision {
                         revision,
                         rule_line: None,
@@ -685,7 +693,7 @@ impl TunPolicy {
                         target: Some("REJECT".into()),
                         group: primary_group_name(live),
                         node: None,
-                        transport: Some("REJECT".into()),
+                        transport: Some(reject_transport.into()),
                     };
                 }
                 return vpn_ipc::RouteDecision {
@@ -756,15 +764,17 @@ impl TunPolicy {
                 };
             }
             if let FlowPolicy::Live(live) = &self.policy {
-                let resolved = if matched.target.eq_ignore_ascii_case("AUTO")
-                    || matched.target.eq_ignore_ascii_case("PROXY")
-                {
-                    live.primary_node(!tcp)
-                } else {
-                    live.resolve_target(&matched.target, !tcp)
-                        .or_else(|| live.primary_node(!tcp))
+                let resolve = |require_udp: bool| {
+                    if matched.target.eq_ignore_ascii_case("AUTO")
+                        || matched.target.eq_ignore_ascii_case("PROXY")
+                    {
+                        live.primary_node(require_udp)
+                    } else {
+                        live.resolve_target(&matched.target, require_udp)
+                            .or_else(|| live.primary_node(require_udp))
+                    }
                 };
-                if let Some(node) = resolved {
+                if let Some(node) = resolve(!tcp).filter(|n| tcp || !node_disables_udp(live, n)) {
                     let transport = live.transport_of(&node).map(str::to_owned);
                     return vpn_ipc::RouteDecision {
                         revision,
@@ -775,6 +785,18 @@ impl TunPolicy {
                         group: primary_group_name(live),
                         node: Some(node),
                         transport,
+                    };
+                }
+                if !tcp && resolve(false).is_some() {
+                    return vpn_ipc::RouteDecision {
+                        revision,
+                        rule_line: None,
+                        rule: Some(label),
+                        provider: None,
+                        target: Some("REJECT".into()),
+                        group: primary_group_name(live),
+                        node: None,
+                        transport: Some(udp_reject_transport(port).into()),
                     };
                 }
             }
@@ -808,15 +830,17 @@ impl TunPolicy {
                 };
             }
             if let FlowPolicy::Live(live) = &self.policy {
-                let resolved = if matched.target.eq_ignore_ascii_case("AUTO")
-                    || matched.target.eq_ignore_ascii_case("PROXY")
-                {
-                    live.primary_node(!tcp)
-                } else {
-                    live.resolve_target(&matched.target, !tcp)
-                        .or_else(|| live.primary_node(!tcp))
+                let resolve = |require_udp: bool| {
+                    if matched.target.eq_ignore_ascii_case("AUTO")
+                        || matched.target.eq_ignore_ascii_case("PROXY")
+                    {
+                        live.primary_node(require_udp)
+                    } else {
+                        live.resolve_target(&matched.target, require_udp)
+                            .or_else(|| live.primary_node(require_udp))
+                    }
                 };
-                if let Some(node) = resolved {
+                if let Some(node) = resolve(!tcp).filter(|n| tcp || !node_disables_udp(live, n)) {
                     let transport = live.transport_of(&node).map(str::to_owned);
                     return vpn_ipc::RouteDecision {
                         revision,
@@ -827,6 +851,18 @@ impl TunPolicy {
                         group: primary_group_name(live),
                         node: Some(node),
                         transport,
+                    };
+                }
+                if !tcp && resolve(false).is_some() {
+                    return vpn_ipc::RouteDecision {
+                        revision,
+                        rule_line: None,
+                        rule: Some(label),
+                        provider: None,
+                        target: Some("REJECT".into()),
+                        group: primary_group_name(live),
+                        node: None,
+                        transport: Some(udp_reject_transport(port).into()),
                     };
                 }
             }
@@ -870,11 +906,11 @@ impl TunPolicy {
                                 .decision
                                 .node
                                 .as_deref()
-                                .is_some_and(|node| live.udp_disabled(node))
+                                .is_some_and(|node| node_disables_udp(live, node))
                     )
                 {
                     plan.decision.node = None;
-                    plan.decision.transport = Some("udp_disabled".into());
+                    plan.decision.transport = Some(udp_reject_transport(port).into());
                 }
                 plan.decision
             }
@@ -1102,6 +1138,18 @@ fn is_shared_anycast_cdn_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn udp_reject_transport(port: u16) -> &'static str {
+    if port == 443 {
+        "quic_fast_fallback"
+    } else {
+        "udp_disabled"
+    }
+}
+
+fn node_disables_udp(live: &LivePolicy, node: &str) -> bool {
+    live.udp_disabled(node) || matches!(live.transport_of(node), Some("HTTP"))
+}
+
 fn primary_group_name(live: &LivePolicy) -> Option<String> {
     let mut first_group = None;
     let mut offset = 0;
@@ -1216,8 +1264,11 @@ impl TunFlowRouter for TunPolicy {
                 return TunRouteAction::Outbound(DIRECT.into());
             }
             1 => {
+                let udp = flow.network == Network::Udp;
                 if let FlowPolicy::Live(live) = &self.policy
-                    && let Some(node) = live.primary_node(flow.network == Network::Udp)
+                    && let Some(node) = live
+                        .primary_node(udp)
+                        .filter(|n| !udp || !node_disables_udp(live, n))
                 {
                     if self.flow_meta.is_some() {
                         let process = if flow.source.is_some() {
@@ -1278,15 +1329,18 @@ impl TunFlowRouter for TunPolicy {
                 }
                 if let FlowPolicy::Live(live) = &self.policy {
                     let udp = flow.network == Network::Udp;
-                    let node = if matched.target.eq_ignore_ascii_case("AUTO")
-                        || matched.target.eq_ignore_ascii_case("PROXY")
-                    {
-                        live.primary_node(udp)
-                    } else {
-                        live.resolve_target(&matched.target, udp)
-                            .or_else(|| live.primary_node(udp))
+                    let resolve = |require_udp: bool| {
+                        if matched.target.eq_ignore_ascii_case("AUTO")
+                            || matched.target.eq_ignore_ascii_case("PROXY")
+                        {
+                            live.primary_node(require_udp)
+                        } else {
+                            live.resolve_target(&matched.target, require_udp)
+                                .or_else(|| live.primary_node(require_udp))
+                        }
                     };
-                    if let Some(node) = node {
+                    if let Some(node) = resolve(udp).filter(|n| !udp || !node_disables_udp(live, n))
+                    {
                         self.record_flow_meta(
                             &flow,
                             FlowMeta {
@@ -1297,6 +1351,12 @@ impl TunFlowRouter for TunPolicy {
                             },
                         );
                         return TunRouteAction::Outbound(node_tag(&node));
+                    }
+                    if udp && resolve(false).is_some() {
+                        // Fast-reject UDP (including QUIC UDP/443) when the matched proxy target
+                        // does not support UDP, so browsers fall back to TCP/443 immediately
+                        // instead of stalling or falling through to DIRECT rules.
+                        return TunRouteAction::Reject;
                     }
                 }
             }
@@ -1334,15 +1394,17 @@ impl TunFlowRouter for TunPolicy {
             }
             if let FlowPolicy::Live(live) = &self.policy {
                 let udp = flow.network == Network::Udp;
-                let node = if matched.target.eq_ignore_ascii_case("AUTO")
-                    || matched.target.eq_ignore_ascii_case("PROXY")
-                {
-                    live.primary_node(udp)
-                } else {
-                    live.resolve_target(&matched.target, udp)
-                        .or_else(|| live.primary_node(udp))
+                let resolve = |require_udp: bool| {
+                    if matched.target.eq_ignore_ascii_case("AUTO")
+                        || matched.target.eq_ignore_ascii_case("PROXY")
+                    {
+                        live.primary_node(require_udp)
+                    } else {
+                        live.resolve_target(&matched.target, require_udp)
+                            .or_else(|| live.primary_node(require_udp))
+                    }
                 };
-                if let Some(node) = node {
+                if let Some(node) = resolve(udp).filter(|n| !udp || !node_disables_udp(live, n)) {
                     self.record_flow_meta(
                         &flow,
                         FlowMeta {
@@ -1353,6 +1415,9 @@ impl TunFlowRouter for TunPolicy {
                         },
                     );
                     return TunRouteAction::Outbound(node_tag(&node));
+                }
+                if udp && resolve(false).is_some() {
+                    return TunRouteAction::Reject;
                 }
             }
         }
@@ -1405,9 +1470,11 @@ impl TunFlowRouter for TunPolicy {
                         );
                         return TunRouteAction::Outbound(DIRECT.into());
                     }
+                    let udp = flow.network == Network::Udp;
                     if let FlowPolicy::Live(live) = &self.policy
-                        && let Some(node) =
-                            live.resolve_target(&target, flow.network == Network::Udp)
+                        && let Some(node) = live
+                            .resolve_target(&target, udp)
+                            .filter(|n| !udp || !node_disables_udp(live, n))
                     {
                         self.record_flow_meta(
                             &flow,
@@ -1464,7 +1531,10 @@ impl TunFlowRouter for TunPolicy {
                 .decision
                 .node
                 .as_deref()
-                .filter(|node| flow.network != Network::Udp || !matches!(&self.policy, FlowPolicy::Live(live) if live.udp_disabled(node)))
+                .filter(|node| {
+                    flow.network != Network::Udp
+                        || !matches!(&self.policy, FlowPolicy::Live(live) if node_disables_udp(live, node))
+                })
                 .map_or(TunRouteAction::Reject, |node| {
                     TunRouteAction::Outbound(node_tag(node))
                 }),
@@ -3182,5 +3252,165 @@ rules:
         let addr = resolver.resolve("example.test", 443).await.unwrap();
         assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)));
         assert_eq!(*transport.asked.lock().unwrap(), vec![healthy, dead]);
+    }
+
+    #[tokio::test]
+    async fn quic_udp_443_fast_rejects_on_udp_disabled_node_without_breaking_tcp_or_direct() {
+        let yaml = br#"
+proxies:
+  - {name: node-no-udp, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: false}
+  - {name: node-xhttp-no-udp, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, network: xhttp, xhttp-opts: {path: /x, mode: packet-up}, udp: false}
+  - {name: node-udp, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-no-udp, node-xhttp-no-udp, node-udp]}
+rules:
+  - DOMAIN,direct.example,DIRECT
+  - DOMAIN,proxied.example,Proxy
+  - MATCH,DIRECT
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+        let domain_rules = Arc::new(std::sync::RwLock::new(vec![vpn_ipc::DomainRule {
+            service: "YouTube".into(),
+            suffix: "youtube.com".into(),
+            target: "Proxy".into(),
+        }]));
+        let policy = TunPolicy::new(live.clone()).domain_rules(domain_rules);
+
+        let dest: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        // 1. UDP/443 (QUIC) on a udp_disabled node is IMMEDIATELY rejected via panel rule.
+        let udp_panel = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dest,
+                domain: Some("proxied.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(udp_panel, TunRouteAction::Reject));
+
+        let explained_quic = policy.explain(Some("proxied.example"), None, 443, false);
+        assert_eq!(explained_quic.node, None);
+        assert_eq!(
+            explained_quic.transport.as_deref(),
+            Some("quic_fast_fallback")
+        );
+
+        let explained_other_udp = policy.explain(Some("proxied.example"), None, 5353, false);
+        assert_eq!(explained_other_udp.node, None);
+        assert_eq!(
+            explained_other_udp.transport.as_deref(),
+            Some("udp_disabled")
+        );
+
+        // 2. TCP/443 to the SAME udp_disabled node routes normally through the proxy.
+        let tcp_panel = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("proxied.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(
+            matches!(tcp_panel, TunRouteAction::Outbound(tag) if tag == node_tag("node-no-udp"))
+        );
+
+        // 3. Domain override routing to Proxy with udp_disabled node fast-rejects UDP/443
+        //    instead of falling through to MATCH,DIRECT.
+        let udp_override = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dest,
+                domain: Some("www.youtube.com"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(udp_override, TunRouteAction::Reject));
+
+        let explained_override = policy.explain(Some("www.youtube.com"), None, 443, false);
+        assert_eq!(explained_override.target.as_deref(), Some("REJECT"));
+        assert_eq!(
+            explained_override.transport.as_deref(),
+            Some("quic_fast_fallback")
+        );
+
+        let tcp_override = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("www.youtube.com"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(
+            matches!(tcp_override, TunRouteAction::Outbound(tag) if tag == node_tag("node-no-udp"))
+        );
+
+        // 4. XHTTP node with udp: false also fast-rejects UDP/443 while allowing TCP/443.
+        live.select("Proxy", "node-xhttp-no-udp").unwrap();
+        let udp_xhttp = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dest,
+                domain: Some("proxied.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(udp_xhttp, TunRouteAction::Reject));
+        let tcp_xhttp = policy
+            .route(TunRouteInput {
+                network: Network::Tcp,
+                destination: dest,
+                domain: Some("proxied.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(
+            matches!(tcp_xhttp, TunRouteAction::Outbound(tag) if tag == node_tag("node-xhttp-no-udp"))
+        );
+
+        // 5. DIRECT UDP/443 stays allowed.
+        let udp_direct = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dest,
+                domain: Some("direct.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(matches!(udp_direct, TunRouteAction::Outbound(tag) if tag == DIRECT));
+
+        // 6. UDP-capable proxy node continues to allow UDP/443.
+        live.select("Proxy", "node-udp").unwrap();
+        let udp_allowed = policy
+            .route(TunRouteInput {
+                network: Network::Udp,
+                destination: dest,
+                domain: Some("proxied.example"),
+                ip: Some(dest.ip()),
+                source: None,
+                listener: None,
+            })
+            .await;
+        assert!(
+            matches!(udp_allowed, TunRouteAction::Outbound(tag) if tag == node_tag("node-udp"))
+        );
     }
 }

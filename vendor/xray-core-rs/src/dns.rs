@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 use xray_config::{DnsHostTarget, DomainHostIndex};
 use xray_proxy::vless::{
@@ -17,9 +18,10 @@ use xray_routing::{Network as RoutingNetwork, Target, TargetAddr};
 use xray_transport::{
     dns_response_matches_query, exchange_dns_https_pooled, exchange_dns_quic_candidates,
     protect_udp_socket, BoxedTransportStream, ConnectorConfig, DnsConnectionKey,
-    DnsConnectionPools, DnsConnectionRoute, DnsHttpsDialer, DnsQueryDispatch, DnsQueryMetadata,
-    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, HappyEyeballsConfig, NameServer,
-    TlsClientConfig, TlsConnector, TransportDialer,
+    DnsConnectionPools, DnsConnectionRoute, DnsHttpsDialer, DnsLookup, DnsQueryDispatch,
+    DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind, DnsResolver,
+    HappyEyeballsConfig, NameServer, NetworkChanges, TlsClientConfig, TlsConnector,
+    TransportDialer, TransportError,
 };
 
 use crate::dns_outbound_runtime::DnsDirectExecutor;
@@ -45,6 +47,546 @@ const DNS_DATAGRAM_RESEND_INTERVAL: Duration = Duration::from_secs(1);
 /// A wait ends with its lookup's own time, so the queue holds what the
 /// ingresses admit within a server's few seconds and no more than this.
 const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
+const DNS_SWR_DEFAULT_TTL: Duration = Duration::from_secs(300);
+/// Bounded grace window after positive TTL expiry during which a stale IP is
+/// served immediately (0 ms TTFB) while a single deduplicated background
+/// refresh updates the cache.
+pub(crate) const STALE_REVALIDATE_WINDOW: Duration = Duration::from_secs(30);
+/// Hard upper bound on negative / transient error DNS cache entries so
+/// temporary SERVFAIL or timeout blips recover quickly instead of sticking.
+pub(crate) const MAX_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const DNS_SWR_CACHE_MAX_ENTRIES: usize = 256;
+
+type SwrCacheKey = (String, u16, DnsQueryStrategy);
+
+#[derive(Clone)]
+enum SwrCachedOutcome {
+    Resolved(Vec<SocketAddr>),
+    NeedsDns(String),
+    Dns {
+        domain: String,
+        port: u16,
+        kind: io::ErrorKind,
+        message: String,
+    },
+    NameError(String, u16),
+    NoData(String, u16),
+    Rcode(String, u16, u8),
+    NoResolvedAddress(String, u16),
+    Other(String),
+}
+
+impl SwrCachedOutcome {
+    fn is_positive(&self) -> bool {
+        matches!(self, Self::Resolved(_))
+    }
+
+    fn is_transient_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Dns { .. }
+                | Self::Rcode(_, _, 2)
+                | Self::NoResolvedAddress(_, _)
+                | Self::Other(_)
+        )
+    }
+
+    fn from_result(result: &Result<DnsLookup, TransportError>) -> Self {
+        match result {
+            Ok(lookup) => Self::Resolved(lookup.socket_addrs().to_vec()),
+            Err(TransportError::NeedsDns(domain)) => Self::NeedsDns(domain.clone()),
+            Err(TransportError::Dns {
+                domain,
+                port,
+                source,
+            }) => Self::Dns {
+                domain: domain.clone(),
+                port: *port,
+                kind: source.kind(),
+                message: source.to_string(),
+            },
+            Err(TransportError::DnsNameError(domain, port)) => {
+                Self::NameError(domain.clone(), *port)
+            }
+            Err(TransportError::DnsNoData(domain, port)) => Self::NoData(domain.clone(), *port),
+            Err(TransportError::DnsRcode(domain, port, rcode)) => {
+                Self::Rcode(domain.clone(), *port, *rcode)
+            }
+            Err(TransportError::NoResolvedAddress(domain, port)) => {
+                Self::NoResolvedAddress(domain.clone(), *port)
+            }
+            Err(error) => Self::Other(error.to_string()),
+        }
+    }
+
+    fn into_result(
+        self,
+        requested_domain: &str,
+        requested_port: u16,
+        remaining_ttl: Option<Duration>,
+    ) -> Result<DnsLookup, TransportError> {
+        match self {
+            Self::Resolved(addrs) => Ok(DnsLookup::new(addrs, remaining_ttl)),
+            Self::NeedsDns(domain) => Err(TransportError::NeedsDns(domain)),
+            Self::Dns {
+                domain,
+                port,
+                kind,
+                message,
+            } => Err(TransportError::Dns {
+                domain,
+                port,
+                source: io::Error::new(kind, message),
+            }),
+            Self::NameError(domain, port) => Err(TransportError::DnsNameError(domain, port)),
+            Self::NoData(domain, port) => Err(TransportError::DnsNoData(domain, port)),
+            Self::Rcode(domain, port, rcode) => Err(TransportError::DnsRcode(domain, port, rcode)),
+            Self::NoResolvedAddress(domain, port) => {
+                Err(TransportError::NoResolvedAddress(domain, port))
+            }
+            Self::Other(message) => Err(TransportError::Dns {
+                domain: requested_domain.to_owned(),
+                port: requested_port,
+                source: io::Error::other(message),
+            }),
+        }
+    }
+}
+
+struct SwrCacheEntry {
+    outcome: SwrCachedOutcome,
+    expires_at: Instant,
+    stale_until: Instant,
+    last_used: u64,
+}
+
+struct SwrInFlight {
+    notify: Arc<Notify>,
+    outcome: Mutex<Option<(SwrCachedOutcome, Option<Duration>)>>,
+}
+
+impl SwrInFlight {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            outcome: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SwrCacheState {
+    entries: HashMap<SwrCacheKey, SwrCacheEntry>,
+    in_flight: HashMap<SwrCacheKey, Arc<SwrInFlight>>,
+    access_seq: u64,
+    generation: u64,
+}
+
+impl SwrCacheState {
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        if self.access_seq == 0 {
+            for entry in self.entries.values_mut() {
+                entry.last_used = 0;
+            }
+            self.access_seq = 1;
+        }
+        self.access_seq
+    }
+
+    fn insert_bounded(&mut self, key: SwrCacheKey, entry: SwrCacheEntry, now: Instant) {
+        if self.entries.len() >= DNS_SWR_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, existing| existing.stale_until > now);
+        }
+        if self.entries.len() >= DNS_SWR_CACHE_MAX_ENTRIES {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, existing)| existing.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+struct SwrInFlightLeader {
+    state: Arc<Mutex<SwrCacheState>>,
+    key: SwrCacheKey,
+    in_flight: Arc<SwrInFlight>,
+    default_ttl: Duration,
+    stale_window: Duration,
+    negative_ttl: Duration,
+    background: bool,
+    active: bool,
+}
+
+impl SwrInFlightLeader {
+    fn finish(&mut self, result: &Result<DnsLookup, TransportError>) {
+        let now = Instant::now();
+        let normalized_result = match result {
+            Ok(lookup) if lookup.socket_addrs().is_empty() => Err(
+                TransportError::NoResolvedAddress(self.key.0.clone(), self.key.1),
+            ),
+            Ok(lookup) => Ok(lookup.clone()),
+            Err(_) => result.clone_error_or_other(&self.key.0, self.key.1),
+        };
+        let outcome = SwrCachedOutcome::from_result(&normalized_result);
+        let ttl_for_waiters = match &normalized_result {
+            Ok(lookup) => lookup.ttl().or(Some(self.default_ttl)),
+            Err(_) => None,
+        };
+        {
+            let mut slot = self
+                .in_flight
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some((outcome.clone(), ttl_for_waiters));
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_leader = state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.in_flight));
+        if still_leader {
+            state.in_flight.remove(&self.key);
+            match &normalized_result {
+                Ok(lookup) => {
+                    // Respect explicit zero-TTL (uncacheable) DNS answers.
+                    if lookup.ttl() == Some(Duration::ZERO) {
+                        state.entries.remove(&self.key);
+                    } else {
+                        let ttl = lookup.ttl().unwrap_or(self.default_ttl);
+                        if !ttl.is_zero() {
+                            if let Some(expires_at) = now.checked_add(ttl) {
+                                let stale_until = expires_at
+                                    .checked_add(self.stale_window)
+                                    .unwrap_or(expires_at);
+                                let last_used = state.next_access_seq();
+                                state.insert_bounded(
+                                    self.key.clone(),
+                                    SwrCacheEntry {
+                                        outcome,
+                                        expires_at,
+                                        stale_until,
+                                        last_used,
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // During a background SWR refresh, never overwrite a still-valid
+                    // stale positive entry with a transient error (e.g. SERVFAIL/timeout).
+                    let preserve_stale_positive = self.background
+                        && outcome.is_transient_error()
+                        && state
+                            .entries
+                            .get(&self.key)
+                            .is_some_and(|e| e.outcome.is_positive() && e.stale_until > now);
+                    if !preserve_stale_positive {
+                        let cap = self.negative_ttl.min(MAX_NEGATIVE_CACHE_TTL);
+                        if !cap.is_zero() {
+                            if let Some(expires_at) = now.checked_add(cap) {
+                                let last_used = state.next_access_seq();
+                                state.insert_bounded(
+                                    self.key.clone(),
+                                    SwrCacheEntry {
+                                        outcome,
+                                        expires_at,
+                                        // Negative/error entries are NEVER served via SWR.
+                                        stale_until: expires_at,
+                                        last_used,
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.active = false;
+        drop(state);
+        self.in_flight.notify.notify_waiters();
+    }
+}
+
+impl Drop for SwrInFlightLeader {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_leader = state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.in_flight));
+        if still_leader {
+            state.in_flight.remove(&self.key);
+        }
+        drop(state);
+        self.in_flight.notify.notify_waiters();
+    }
+}
+
+trait CloneTransportResult {
+    fn clone_error_or_other(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError>;
+}
+
+impl CloneTransportResult for Result<DnsLookup, TransportError> {
+    fn clone_error_or_other(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
+        SwrCachedOutcome::from_result(self).into_result(domain, port, None)
+    }
+}
+
+/// Stale-While-Revalidate (SWR) DNS cache wrapper with a bounded short negative
+/// TTL cap (`<= MAX_NEGATIVE_CACHE_TTL`, 5s) and single-flight deduplicated
+/// background refreshes.
+pub(crate) struct SwrDnsResolver {
+    inner: Arc<dyn DnsResolver>,
+    default_ttl: Duration,
+    stale_window: Duration,
+    negative_ttl: Duration,
+    network_changes: Option<NetworkChanges>,
+    state: Arc<Mutex<SwrCacheState>>,
+    shutdown: watch::Sender<()>,
+}
+
+impl SwrDnsResolver {
+    pub(crate) fn new(inner: Arc<dyn DnsResolver>) -> Self {
+        Self::with_policy(
+            inner,
+            DNS_SWR_DEFAULT_TTL,
+            STALE_REVALIDATE_WINDOW,
+            MAX_NEGATIVE_CACHE_TTL,
+        )
+    }
+
+    pub(crate) fn with_policy(
+        inner: Arc<dyn DnsResolver>,
+        default_ttl: Duration,
+        stale_window: Duration,
+        negative_ttl: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            default_ttl,
+            stale_window,
+            negative_ttl: negative_ttl.min(MAX_NEGATIVE_CACHE_TTL),
+            network_changes: None,
+            state: Arc::new(Mutex::new(SwrCacheState::default())),
+            shutdown: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn with_network_changes(mut self, network_changes: NetworkChanges) -> Self {
+        let generation = network_changes.generation();
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation = generation;
+        self.network_changes = Some(network_changes);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_negative_ttl(&self) -> Duration {
+        self.negative_ttl
+    }
+
+    fn spawn_background_refresh(
+        &self,
+        domain: String,
+        port: u16,
+        strategy: DnsQueryStrategy,
+        key: SwrCacheKey,
+        in_flight: Arc<SwrInFlight>,
+    ) {
+        let inner = Arc::clone(&self.inner);
+        let state = Arc::clone(&self.state);
+        let default_ttl = self.default_ttl;
+        let stale_window = self.stale_window;
+        let negative_ttl = self.negative_ttl;
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut leader = SwrInFlightLeader {
+                state,
+                key,
+                in_flight,
+                default_ttl,
+                stale_window,
+                negative_ttl,
+                background: true,
+                active: true,
+            };
+            let resolved = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                resolved = resolve_inner(&inner, &domain, port, strategy) => resolved,
+            };
+            leader.finish(&resolved);
+        });
+    }
+}
+
+async fn resolve_inner(
+    inner: &Arc<dyn DnsResolver>,
+    domain: &str,
+    port: u16,
+    strategy: DnsQueryStrategy,
+) -> Result<DnsLookup, TransportError> {
+    match strategy {
+        DnsQueryStrategy::UseIp => inner.resolve_all(domain, port).await,
+        DnsQueryStrategy::UseIpv4 | DnsQueryStrategy::UseIpv6 => {
+            inner
+                .resolve_all_with_strategy(domain, port, strategy)
+                .await
+        }
+    }
+}
+
+#[async_trait]
+impl DnsResolver for SwrDnsResolver {
+    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        self.resolve_all(domain, port)
+            .await?
+            .socket_addrs()
+            .first()
+            .copied()
+            .ok_or_else(|| TransportError::NoResolvedAddress(domain.to_owned(), port))
+    }
+
+    async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
+        self.resolve_all_with_strategy(domain, port, DnsQueryStrategy::UseIp)
+            .await
+    }
+
+    async fn resolve_all_with_strategy(
+        &self,
+        domain: &str,
+        port: u16,
+        strategy: DnsQueryStrategy,
+    ) -> Result<DnsLookup, TransportError> {
+        let key: SwrCacheKey = (
+            normalize_dns_name(domain).unwrap_or_else(|| domain.to_ascii_lowercase()),
+            port,
+            strategy,
+        );
+        loop {
+            let now = Instant::now();
+            let (cached, bg_refresh, waiter, leader_slot) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(changes) = &self.network_changes {
+                    let current = changes.generation();
+                    if state.generation != current {
+                        state.entries.clear();
+                        state.generation = current;
+                    }
+                }
+                let seq = state.next_access_seq();
+                let hit = state.entries.get_mut(&key).and_then(|entry| {
+                    if entry.expires_at > now {
+                        entry.last_used = seq;
+                        Some((
+                            entry.outcome.clone(),
+                            Some(entry.expires_at.saturating_duration_since(now)),
+                            false,
+                        ))
+                    } else if entry.outcome.is_positive() && entry.stale_until > now {
+                        entry.last_used = seq;
+                        Some((entry.outcome.clone(), Some(Duration::from_secs(1)), true))
+                    } else {
+                        None
+                    }
+                });
+                if hit.is_none() {
+                    state.entries.remove(&key);
+                }
+
+                if let Some((outcome, remaining_ttl, is_stale)) = hit {
+                    let bg_refresh = if is_stale && !state.in_flight.contains_key(&key) {
+                        let in_flight = Arc::new(SwrInFlight::new());
+                        state.in_flight.insert(key.clone(), Arc::clone(&in_flight));
+                        Some(in_flight)
+                    } else {
+                        None
+                    };
+                    (Some((outcome, remaining_ttl)), bg_refresh, None, None)
+                } else if let Some(existing) = state.in_flight.get(&key) {
+                    let in_flight = Arc::clone(existing);
+                    let notified = Arc::clone(&in_flight.notify).notified_owned();
+                    (None, None, Some((in_flight, notified)), None)
+                } else {
+                    let in_flight = Arc::new(SwrInFlight::new());
+                    state.in_flight.insert(key.clone(), Arc::clone(&in_flight));
+                    (None, None, None, Some(in_flight))
+                }
+            };
+
+            if let Some(in_flight) = bg_refresh {
+                self.spawn_background_refresh(
+                    domain.to_owned(),
+                    port,
+                    strategy,
+                    key.clone(),
+                    in_flight,
+                );
+            }
+            if let Some((outcome, remaining_ttl)) = cached {
+                return outcome.into_result(domain, port, remaining_ttl);
+            }
+            if let Some(in_flight) = leader_slot {
+                let mut leader = SwrInFlightLeader {
+                    state: Arc::clone(&self.state),
+                    key: key.clone(),
+                    in_flight,
+                    default_ttl: self.default_ttl,
+                    stale_window: self.stale_window,
+                    negative_ttl: self.negative_ttl,
+                    background: false,
+                    active: true,
+                };
+                let resolved = resolve_inner(&self.inner, domain, port, strategy).await;
+                leader.finish(&resolved);
+                return resolved.and_then(|lookup| {
+                    if lookup.socket_addrs().is_empty() {
+                        Err(TransportError::NoResolvedAddress(domain.to_owned(), port))
+                    } else {
+                        Ok(lookup)
+                    }
+                });
+            }
+            if let Some((in_flight, notified)) = waiter {
+                notified.await;
+                let outcome = in_flight
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some((outcome, remaining_ttl)) = outcome {
+                    return outcome.into_result(domain, port, remaining_ttl);
+                }
+            }
+        }
+    }
+}
 
 /// DNS roles used by one runtime ingress context.
 ///
@@ -165,6 +707,10 @@ impl RoutedDnsQueryTransport {
         direct_executor: Arc<DnsDirectExecutor>,
         max_concurrent_operations: usize,
     ) -> Self {
+        let bootstrap_resolver: Arc<dyn DnsResolver> = Arc::new(
+            SwrDnsResolver::new(bootstrap_resolver)
+                .with_network_changes(transport_dialer.network_changes().clone()),
+        );
         Self {
             outbound_router,
             bootstrap_resolver,
@@ -3959,5 +4505,209 @@ mod tests {
         exchange(9, routed).await;
         assert_eq!(accepted.load(Ordering::Relaxed), 4);
         assert_eq!(protector.calls.load(Ordering::Relaxed), 4);
+    }
+
+    struct ScriptedSwrResolver {
+        calls: AtomicUsize,
+        gate: Arc<tokio::sync::Notify>,
+        block_after_first: std::sync::atomic::AtomicBool,
+        responses: std::sync::Mutex<std::collections::VecDeque<Result<DnsLookup, TransportError>>>,
+    }
+
+    impl ScriptedSwrResolver {
+        fn new(responses: Vec<Result<DnsLookup, TransportError>>, block_after_first: bool) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                gate: Arc::new(tokio::sync::Notify::new()),
+                block_after_first: std::sync::atomic::AtomicBool::new(block_after_first),
+                responses: std::sync::Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DnsResolver for ScriptedSwrResolver {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            self.resolve_all(domain, port)
+                .await?
+                .socket_addrs()
+                .first()
+                .copied()
+                .ok_or_else(|| TransportError::NoResolvedAddress(domain.to_owned(), port))
+        }
+
+        async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            if call > 0 && self.block_after_first.load(Ordering::Acquire) {
+                self.gate.notified().await;
+            }
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::NoResolvedAddress(domain.to_owned(), port)))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swr_serves_stale_positive_entry_immediately_and_refreshes_in_background() {
+        let ip1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let upstream = Arc::new(ScriptedSwrResolver::new(
+            vec![
+                Ok(DnsLookup::single(ip1, Some(Duration::from_secs(10)))),
+                Ok(DnsLookup::single(ip2, Some(Duration::from_secs(60)))),
+            ],
+            true,
+        ));
+        let resolver = SwrDnsResolver::with_policy(
+            upstream.clone(),
+            Duration::from_secs(60),
+            STALE_REVALIDATE_WINDOW,
+            MAX_NEGATIVE_CACHE_TTL,
+        );
+
+        // Initial lookup populates cache with ip1 (TTL 10s).
+        let first = resolver.resolve_all("swr.example", 443).await.unwrap();
+        assert_eq!(first.socket_addrs(), &[ip1]);
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 1);
+
+        // Advance 15s: 5s past expiry, still inside 30s STALE_REVALIDATE_WINDOW.
+        tokio::time::advance(Duration::from_secs(15)).await;
+
+        // Two rapid stale hits BOTH return ip1 immediately (0 ms wait while refresh is blocked!)
+        // and spawn ONLY ONE deduplicated background refresh.
+        let stale_a = resolver.resolve_all("swr.example", 443).await.unwrap();
+        let stale_b = resolver.resolve_all("swr.example", 443).await.unwrap();
+        assert_eq!(stale_a.socket_addrs(), &[ip1]);
+        assert_eq!(stale_b.socket_addrs(), &[ip1]);
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            upstream.calls.load(Ordering::Acquire),
+            2,
+            "at most 1 background refresh should run for the domain"
+        );
+
+        // Unblock background refresh and let it populate ip2.
+        upstream.gate.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let refreshed = resolver.resolve_all("swr.example", 443).await.unwrap();
+        assert_eq!(refreshed.socket_addrs(), &[ip2]);
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swr_expired_past_stale_window_performs_foreground_lookup() {
+        let ip1: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let upstream = Arc::new(ScriptedSwrResolver::new(
+            vec![
+                Ok(DnsLookup::single(ip1, Some(Duration::from_secs(10)))),
+                Ok(DnsLookup::single(ip2, Some(Duration::from_secs(60)))),
+            ],
+            false,
+        ));
+        let resolver = SwrDnsResolver::with_policy(
+            upstream.clone(),
+            Duration::from_secs(60),
+            STALE_REVALIDATE_WINDOW,
+            MAX_NEGATIVE_CACHE_TTL,
+        );
+
+        let first = resolver.resolve_all("expired.example", 443).await.unwrap();
+        assert_eq!(first.socket_addrs(), &[ip1]);
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 1);
+
+        // Advance past TTL (10s) + STALE_REVALIDATE_WINDOW (30s) = 40s.
+        tokio::time::advance(Duration::from_secs(45)).await;
+
+        let second = resolver.resolve_all("expired.example", 443).await.unwrap();
+        assert_eq!(second.socket_addrs(), &[ip2]);
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swr_caps_negative_ttl_and_never_serves_errors_via_swr() {
+        let ip_recovered: SocketAddr = "198.51.100.99:443".parse().unwrap();
+        let upstream = Arc::new(ScriptedSwrResolver::new(
+            vec![
+                Err(TransportError::DnsRcode(
+                    "flaky.example".to_owned(),
+                    443,
+                    2, // SERVFAIL
+                )),
+                Ok(DnsLookup::single(
+                    ip_recovered,
+                    Some(Duration::from_secs(60)),
+                )),
+            ],
+            false,
+        ));
+        // Request an oversized 60s negative TTL -> must be clamped to MAX_NEGATIVE_CACHE_TTL (5s).
+        let resolver = SwrDnsResolver::with_policy(
+            upstream.clone(),
+            Duration::from_secs(60),
+            STALE_REVALIDATE_WINDOW,
+            Duration::from_secs(60),
+        );
+        assert_eq!(resolver.effective_negative_ttl(), MAX_NEGATIVE_CACHE_TTL);
+
+        // First lookup hits SERVFAIL and caches it for <= 5s.
+        let err1 = resolver
+            .resolve_all("flaky.example", 443)
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, TransportError::DnsRcode(_, 443, 2)));
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 1);
+
+        // At +3s (< 5s cap), cached negative error is returned without hitting upstream.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let err2 = resolver
+            .resolve_all("flaky.example", 443)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, TransportError::DnsRcode(_, 443, 2)));
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 1);
+
+        // At +6s (> 5s cap), negative entry is NOT served stale via SWR; foreground lookup recovers.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let recovered = resolver.resolve_all("flaky.example", 443).await.unwrap();
+        assert_eq!(recovered.socket_addrs(), &[ip_recovered]);
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swr_respects_zero_ttl_uncacheable_records() {
+        let ip1: SocketAddr = "198.51.100.51:443".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.52:443".parse().unwrap();
+        let upstream = Arc::new(ScriptedSwrResolver::new(
+            vec![
+                Ok(DnsLookup::single(ip1, Some(Duration::ZERO))),
+                Ok(DnsLookup::single(ip2, Some(Duration::ZERO))),
+            ],
+            false,
+        ));
+        let resolver = SwrDnsResolver::new(upstream.clone());
+
+        assert_eq!(
+            resolver
+                .resolve_all("nocache.example", 443)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[ip1]
+        );
+        assert_eq!(
+            resolver
+                .resolve_all("nocache.example", 443)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[ip2]
+        );
+        assert_eq!(upstream.calls.load(Ordering::Acquire), 2);
     }
 }

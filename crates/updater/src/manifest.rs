@@ -8,9 +8,10 @@ pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 pub const IPC_VERSION: u32 = 1;
 
-/// Deliberately empty until a release owner provisions trusted public keys.
+/// Deliberately empty until a release owner provisions trusted public keys at
+/// compile time via `YOKAZE_UPDATE_TRUSTED_KEYS`.
 /// No fallback to keys supplied in a manifest, GUI request or local profile.
-const PINNED_KEYS: &[(&str, [u8; 32])] = &[];
+const PINNED_KEYS: &[(&str, [u8; 32])] = crate::provisioning::COMPILED_PINNED_KEYS;
 pub(crate) fn has_trusted_keys() -> bool {
     !PINNED_KEYS.is_empty()
 }

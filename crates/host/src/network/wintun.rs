@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, task::JoinHandle};
 use windows_sys::Win32::{
@@ -36,9 +36,163 @@ const DLL_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cac
 const RING_CAPACITIES: [u32; 3] = [8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024];
 const PACKET_QUEUE: usize = 1024;
 const INBOUND_BATCH_LIMIT: usize = 128;
+/// Bounds buffered inbound batches between the Wintun reader thread and ingest
+/// task so worst-case queued packets (`16 * 128 = 2048`) stay comparable to
+/// `PACKET_QUEUE` while absorbing single-packet wakeups.
+const INBOUND_BATCH_QUEUE: usize = 16;
+const INBOUND_SLAB_CAPACITY: usize = 256 * 1024;
 const INBOUND_DROP_BURST_LIMIT: usize = 1024;
 const OUTBOUND_BATCH_LIMIT: usize = 128;
 const IPPROTO_IGMP: u8 = 2;
+
+struct PacketSlab {
+    buf: BytesMut,
+    slab_capacity: usize,
+}
+
+impl PacketSlab {
+    fn new(slab_capacity: usize) -> Self {
+        Self {
+            buf: BytesMut::with_capacity(slab_capacity),
+            slab_capacity,
+        }
+    }
+
+    fn copy_from_slice(&mut self, bytes: &[u8]) -> Bytes {
+        if bytes.is_empty() {
+            return Bytes::new();
+        }
+        debug_assert!(self.buf.is_empty());
+        if self.buf.capacity() < bytes.len() {
+            self.buf = BytesMut::with_capacity(bytes.len().max(self.slab_capacity));
+        }
+        self.buf.extend_from_slice(bytes);
+        self.buf.split().freeze()
+    }
+
+    #[cfg(test)]
+    fn remaining_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+}
+
+fn collect_inbound_batch<P, E, F, B>(
+    first: P,
+    mut try_next: F,
+    as_bytes: B,
+    subnet_broadcasts: &[Ipv4Addr],
+    slab: &mut PacketSlab,
+    batch_limit: usize,
+    drop_burst_limit: usize,
+) -> Result<(Vec<Bytes>, usize), E>
+where
+    F: FnMut() -> Result<Option<P>, E>,
+    B: Fn(&P) -> &[u8],
+{
+    let mut batch = Vec::new();
+    let mut dropped = 0usize;
+    {
+        let bytes = as_bytes(&first);
+        if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
+            batch.reserve(16);
+            batch.push(slab.copy_from_slice(bytes));
+        } else {
+            dropped += 1;
+        }
+    }
+    drop(first);
+
+    while batch.len() < batch_limit && dropped < drop_burst_limit {
+        let Some(packet) = try_next()? else {
+            break;
+        };
+        {
+            let bytes = as_bytes(&packet);
+            if !should_drop_inbound_ip_packet(bytes, subnet_broadcasts) {
+                if batch.is_empty() {
+                    batch.reserve(16);
+                }
+                batch.push(slab.copy_from_slice(bytes));
+            } else {
+                dropped += 1;
+            }
+        }
+        drop(packet);
+    }
+
+    Ok((batch, dropped))
+}
+
+enum OutboundPacketOutcome {
+    Sent,
+    BufferOverflow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutboundBatchError<E> {
+    PacketTooLarge(std::num::TryFromIntError),
+    Send(E),
+}
+
+fn drain_ready_batch<T>(
+    batch: &mut Vec<T>,
+    first: T,
+    mut try_next: impl FnMut() -> Option<T>,
+    limit: usize,
+) {
+    batch.clear();
+    let limit = limit.max(1);
+    batch.push(first);
+    while batch.len() < limit {
+        let Some(next) = try_next() else {
+            break;
+        };
+        batch.push(next);
+    }
+}
+
+fn write_outbound_batch<I, E, W, D>(
+    packets: I,
+    mut write_packet: W,
+    mut record_drops: D,
+) -> Result<usize, OutboundBatchError<E>>
+where
+    I: IntoIterator<Item = Bytes>,
+    W: FnMut(u16, &[u8]) -> Result<OutboundPacketOutcome, E>,
+    D: FnMut(usize),
+{
+    let mut batch_drops = 0usize;
+    for packet in packets {
+        let length = match u16::try_from(packet.len()) {
+            Ok(length) => length,
+            Err(error) => {
+                if batch_drops > 0 {
+                    record_drops(batch_drops);
+                }
+                return Err(OutboundBatchError::PacketTooLarge(error));
+            }
+        };
+        if length == 0 {
+            continue;
+        }
+        match write_packet(length, &packet) {
+            Ok(OutboundPacketOutcome::Sent) => {}
+            Ok(OutboundPacketOutcome::BufferOverflow) => {
+                batch_drops += 1;
+            }
+            Err(error) => {
+                if batch_drops > 0 {
+                    record_drops(batch_drops);
+                }
+                return Err(OutboundBatchError::Send(error));
+            }
+        }
+    }
+    if batch_drops > 0 {
+        record_drops(batch_drops);
+    }
+    Ok(batch_drops)
+}
 
 fn is_ipv6_link_local(addr: Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xffc0) == 0xfe80
@@ -641,10 +795,11 @@ impl PacketBridge {
                 *guard = Some(msg);
             }
         };
-        let (sender, mut receiver) = mpsc::channel::<Vec<Bytes>>(PACKET_QUEUE);
+        let (sender, mut receiver) = mpsc::channel::<Vec<Bytes>>(INBOUND_BATCH_QUEUE);
         let input = session.clone();
         let read_fail = failure.clone();
         let read = tokio::task::spawn_blocking(move || {
+            let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
             loop {
                 let packet = match input.receive_blocking() {
                     Ok(packet) => packet,
@@ -654,36 +809,22 @@ impl PacketBridge {
                         return Err(error.into());
                     }
                 };
-                let mut batch = Vec::new();
-                let mut dropped = 0usize;
-                if !should_drop_inbound_ip_packet(packet.bytes(), &subnet_broadcasts) {
-                    batch.reserve(16);
-                    batch.push(Bytes::copy_from_slice(packet.bytes()));
-                } else {
-                    dropped += 1;
-                }
-                drop(packet);
-                while batch.len() < INBOUND_BATCH_LIMIT && dropped < INBOUND_DROP_BURST_LIMIT {
-                    match input.try_receive() {
-                        Ok(Some(packet)) => {
-                            if !should_drop_inbound_ip_packet(packet.bytes(), &subnet_broadcasts) {
-                                if batch.is_empty() {
-                                    batch.reserve(16);
-                                }
-                                batch.push(Bytes::copy_from_slice(packet.bytes()));
-                            } else {
-                                dropped += 1;
-                            }
-                            drop(packet);
-                        }
-                        Ok(None) => break,
-                        Err(wintun_bindings::Error::ShuttingDown) => return Ok(()),
-                        Err(error) => {
-                            record_failure(&read_fail, format!("read try_receive: {error}"));
-                            return Err(error.into());
-                        }
+                let (batch, _dropped) = match collect_inbound_batch(
+                    packet,
+                    || input.try_receive(),
+                    |packet| packet.bytes(),
+                    &subnet_broadcasts,
+                    &mut slab,
+                    INBOUND_BATCH_LIMIT,
+                    INBOUND_DROP_BURST_LIMIT,
+                ) {
+                    Ok(result) => result,
+                    Err(wintun_bindings::Error::ShuttingDown) => return Ok(()),
+                    Err(error) => {
+                        record_failure(&read_fail, format!("read try_receive: {error}"));
+                        return Err(error.into());
                     }
-                }
+                };
                 if batch.is_empty() {
                     continue;
                 }
@@ -694,7 +835,7 @@ impl PacketBridge {
             }
         });
         let ingest_fail = failure.clone();
-        let (ingest, endpoint, mut awg_rx) = match endpoint {
+        let (ingest, endpoint, awg_rx) = match endpoint {
             Endpoint::Core(endpoint) => {
                 let input = endpoint.clone();
                 let ingest = tokio::spawn(async move {
@@ -734,9 +875,18 @@ impl PacketBridge {
                                     break;
                                 };
                                 for packet in batch {
-                                    if awg_in_tx.send(packet).await.is_err() {
-                                        record_failure(&ingest_fail, "awg_in_tx closed".into());
-                                        return;
+                                    match awg_in_tx.try_send(packet) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(packet)) => {
+                                            if awg_in_tx.send(packet).await.is_err() {
+                                                record_failure(&ingest_fail, "awg_in_tx closed".into());
+                                                return;
+                                            }
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            record_failure(&ingest_fail, "awg_in_tx closed".into());
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -749,56 +899,63 @@ impl PacketBridge {
         let output = session.clone();
         let write_fail = failure.clone();
         let write = tokio::spawn(async move {
-            loop {
-                let batch = if let Some(endpoint) = &endpoint {
-                    let Ok(batch) = endpoint.poll_outbound_batch(OUTBOUND_BATCH_LIMIT).await else {
-                        record_failure(&write_fail, "core tun poll_outbound closed".into());
-                        break;
-                    };
-                    batch
-                } else {
-                    let Some(rx) = awg_rx.as_mut() else {
-                        break;
-                    };
-                    let Some(first) = rx.recv().await else {
-                        record_failure(&write_fail, "awg_rx closed".into());
-                        break;
-                    };
-                    let mut batch = Vec::with_capacity(OUTBOUND_BATCH_LIMIT);
-                    batch.push(first);
-                    while batch.len() < OUTBOUND_BATCH_LIMIT {
-                        let Ok(next) = rx.try_recv() else {
-                            break;
-                        };
-                        batch.push(next);
-                    }
-                    batch
-                };
-                for packet in batch {
-                    let length = u16::try_from(packet.len()).map_err(|e| {
-                        record_failure(&write_fail, format!("outbound packet too large: {e}"));
-                        io::Error::other(e)
-                    })?;
-                    if length == 0 {
-                        continue;
-                    }
-                    match output.allocate_send_packet(length) {
+            let write_batch = |packets: std::vec::Drain<'_, Bytes>| -> io::Result<()> {
+                let result = write_outbound_batch(
+                    packets,
+                    |length, packet| match output.allocate_send_packet(length) {
                         Ok(mut writable) => {
-                            writable.bytes_mut().copy_from_slice(&packet);
+                            writable.bytes_mut().copy_from_slice(packet);
                             output.send_packet(writable);
+                            Ok(OutboundPacketOutcome::Sent)
                         }
                         Err(wintun_bindings::Error::Io(error))
                             if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) =>
                         {
-                            if let Some(endpoint) = &endpoint {
-                                endpoint.record_tun_fd_outbound_drops(1);
-                            }
+                            Ok(OutboundPacketOutcome::BufferOverflow)
                         }
-                        Err(error) => {
-                            record_failure(&write_fail, format!("allocate_send_packet: {error}"));
-                            return Err(error.into());
+                        Err(error) => Err(error),
+                    },
+                    |drops| {
+                        if let Some(endpoint) = &endpoint {
+                            endpoint.record_tun_fd_outbound_drops(drops);
                         }
+                    },
+                );
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(OutboundBatchError::PacketTooLarge(error)) => {
+                        record_failure(&write_fail, format!("outbound packet too large: {error}"));
+                        Err(io::Error::other(error))
                     }
+                    Err(OutboundBatchError::Send(error)) => {
+                        record_failure(&write_fail, format!("allocate_send_packet: {error}"));
+                        Err(error.into())
+                    }
+                }
+            };
+            if let Some(endpoint) = &endpoint {
+                loop {
+                    let Ok(mut batch) = endpoint.poll_outbound_batch(OUTBOUND_BATCH_LIMIT).await
+                    else {
+                        record_failure(&write_fail, "core tun poll_outbound closed".into());
+                        break;
+                    };
+                    write_batch(batch.drain(..))?;
+                }
+            } else if let Some(mut rx) = awg_rx {
+                let mut awg_batch = Vec::with_capacity(OUTBOUND_BATCH_LIMIT);
+                loop {
+                    let Some(first) = rx.recv().await else {
+                        record_failure(&write_fail, "awg_rx closed".into());
+                        break;
+                    };
+                    drain_ready_batch(
+                        &mut awg_batch,
+                        first,
+                        || rx.try_recv().ok(),
+                        OUTBOUND_BATCH_LIMIT,
+                    );
+                    write_batch(awg_batch.drain(..))?;
                 }
             }
             Ok(())
@@ -980,5 +1137,271 @@ mod tests {
         ] {
             assert!(!should_drop_inbound_ip_packet(&pkt, &broadcasts));
         }
+    }
+
+    #[test]
+    fn packet_slab_shares_backing_rolls_over_and_handles_oversized_and_empty_packets() {
+        let mut slab = PacketSlab::new(256);
+
+        // Normal packets carve contiguous zero-copy slices from the same backing slab.
+        let p1 = slab.copy_from_slice(&[0x11; 100]);
+        let p2 = slab.copy_from_slice(&[0x22; 100]);
+        assert_eq!(p1.as_ref(), &[0x11; 100]);
+        assert_eq!(p2.as_ref(), &[0x22; 100]);
+        assert_eq!(
+            p2.as_ptr() as usize,
+            p1.as_ptr() as usize + p1.len(),
+            "consecutive packets that fit must share one slab allocation"
+        );
+        assert_eq!(slab.remaining_capacity(), 56);
+
+        // Empty packet returns empty Bytes without consuming or rolling the slab.
+        let empty = slab.copy_from_slice(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(slab.remaining_capacity(), 56);
+
+        // Packet exceeding remaining capacity rolls over to a fresh slab while preserving p1/p2.
+        let p3 = slab.copy_from_slice(&[0x33; 80]);
+        assert_eq!(p3.as_ref(), &[0x33; 80]);
+        assert_ne!(p3.as_ptr() as usize, p2.as_ptr() as usize + p2.len());
+        assert_eq!(slab.remaining_capacity(), 256 - 80);
+        assert_eq!(p1.as_ref(), &[0x11; 100]);
+        assert_eq!(p2.as_ref(), &[0x22; 100]);
+
+        // Oversized packet (> slab_capacity) allocates exact size without retaining a giant slab.
+        let big = vec![0x44; 400];
+        let p_big = slab.copy_from_slice(&big);
+        assert_eq!(p_big.as_ref(), big.as_slice());
+        assert_eq!(slab.remaining_capacity(), 0);
+
+        // Subsequent normal packet resumes with a standard-sized slab.
+        let p4 = slab.copy_from_slice(&[0x55; 32]);
+        assert_eq!(p4.as_ref(), &[0x55; 32]);
+        assert_eq!(slab.remaining_capacity(), 256 - 32);
+    }
+
+    #[test]
+    fn inbound_batch_collector_accounts_drops_without_consuming_slab_and_enforces_limits() {
+        let tun_src = Ipv4Addr::new(198, 19, 254, 2);
+        let broadcasts = [Ipv4Addr::new(198, 19, 254, 3)];
+        let valid = ipv4_packet(17, tun_src, Ipv4Addr::new(104, 29, 144, 34));
+        let mdns = ipv4_packet(17, tun_src, Ipv4Addr::new(224, 0, 0, 251));
+        let bcast = ipv4_packet(17, tun_src, Ipv4Addr::new(198, 19, 254, 3));
+
+        // Mixed stream: dropped packets increment drop count and consume zero slab bytes.
+        let mut slab = PacketSlab::new(INBOUND_SLAB_CAPACITY);
+        let cap_before = slab.remaining_capacity();
+        let mut queued = std::collections::VecDeque::from([
+            mdns.clone(),
+            valid.clone(),
+            bcast.clone(),
+            valid.clone(),
+        ]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            valid.clone(),
+            || Ok(queued.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            INBOUND_BATCH_LIMIT,
+            INBOUND_DROP_BURST_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(dropped, 2);
+        assert_eq!(cap_before - slab.remaining_capacity(), 3 * valid.len());
+        assert_eq!(
+            batch[1].as_ptr() as usize,
+            batch[0].as_ptr() as usize + batch[0].len()
+        );
+        assert_eq!(
+            batch[2].as_ptr() as usize,
+            batch[1].as_ptr() as usize + batch[1].len()
+        );
+
+        // Batch limit stops draining accepted packets at batch_limit.
+        let mut more_valid = std::collections::VecDeque::from(vec![valid.clone(); 10]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            valid.clone(),
+            || Ok(more_valid.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            4,
+            10,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(dropped, 0);
+        assert_eq!(more_valid.len(), 7);
+
+        // Drop burst limit bounds continuous non-routable flood and allocates nothing from slab.
+        let cap_before_flood = slab.remaining_capacity();
+        let mut flood = std::collections::VecDeque::from(vec![mdns.clone(); 10]);
+        let (batch, dropped) = collect_inbound_batch::<Vec<u8>, (), _, _>(
+            mdns,
+            || Ok(flood.pop_front()),
+            |pkt| pkt.as_slice(),
+            &broadcasts,
+            &mut slab,
+            4,
+            5,
+        )
+        .unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(dropped, 5);
+        assert_eq!(slab.remaining_capacity(), cap_before_flood);
+        assert_eq!(flood.len(), 6);
+    }
+
+    #[test]
+    fn drain_ready_batch_reuses_buffer_and_enforces_limit() {
+        let mut batch = Vec::with_capacity(4);
+        let base_ptr = batch.as_ptr();
+        let base_cap = batch.capacity();
+
+        let mut queued = std::collections::VecDeque::from([
+            Bytes::from_static(b"p2"),
+            Bytes::from_static(b"p3"),
+        ]);
+        drain_ready_batch(
+            &mut batch,
+            Bytes::from_static(b"p1"),
+            || queued.pop_front(),
+            4,
+        );
+        assert_eq!(
+            batch,
+            vec![
+                Bytes::from_static(b"p1"),
+                Bytes::from_static(b"p2"),
+                Bytes::from_static(b"p3"),
+            ]
+        );
+        assert_eq!(batch.as_ptr(), base_ptr);
+        assert_eq!(batch.capacity(), base_cap);
+
+        // Refilling clears previous contents, reuses the same allocation, and caps at limit.
+        let mut burst = std::collections::VecDeque::from([
+            Bytes::from_static(b"b2"),
+            Bytes::from_static(b"b3"),
+            Bytes::from_static(b"b4"),
+            Bytes::from_static(b"b5"),
+            Bytes::from_static(b"b6"),
+        ]);
+        drain_ready_batch(
+            &mut batch,
+            Bytes::from_static(b"b1"),
+            || burst.pop_front(),
+            4,
+        );
+        assert_eq!(
+            batch,
+            vec![
+                Bytes::from_static(b"b1"),
+                Bytes::from_static(b"b2"),
+                Bytes::from_static(b"b3"),
+                Bytes::from_static(b"b4"),
+            ]
+        );
+        assert_eq!(batch.as_ptr(), base_ptr);
+        assert_eq!(batch.capacity(), base_cap);
+        assert_eq!(
+            burst.into_iter().collect::<Vec<_>>(),
+            vec![Bytes::from_static(b"b5"), Bytes::from_static(b"b6")]
+        );
+
+        // Draining after send keeps backing allocation intact for subsequent iterations.
+        let consumed: Vec<Bytes> = batch.drain(..).collect();
+        assert_eq!(consumed.len(), 4);
+        assert!(batch.is_empty());
+        let mut tail = std::collections::VecDeque::from([Bytes::from_static(b"b6")]);
+        drain_ready_batch(
+            &mut batch,
+            Bytes::from_static(b"b5"),
+            || tail.pop_front(),
+            4,
+        );
+        assert_eq!(
+            batch,
+            vec![Bytes::from_static(b"b5"), Bytes::from_static(b"b6")]
+        );
+        assert_eq!(batch.as_ptr(), base_ptr);
+        assert_eq!(batch.capacity(), base_cap);
+    }
+
+    #[test]
+    fn write_outbound_batch_coalesces_buffer_overflow_drops_and_skips_empty() {
+        let mut sent = Vec::new();
+        let mut drop_flushes = Vec::new();
+        let packets = vec![
+            Bytes::new(),
+            Bytes::from_static(b"ok1"),
+            Bytes::from_static(b"drop"),
+            Bytes::from_static(b"drop"),
+            Bytes::from_static(b"ok2"),
+            Bytes::new(),
+            Bytes::from_static(b"drop"),
+        ];
+        let drops = write_outbound_batch::<_, &'static str, _, _>(
+            packets,
+            |len, data| {
+                assert_eq!(len as usize, data.len());
+                if data == b"drop" {
+                    Ok(OutboundPacketOutcome::BufferOverflow)
+                } else {
+                    sent.push(data.to_vec());
+                    Ok(OutboundPacketOutcome::Sent)
+                }
+            },
+            |count| drop_flushes.push(count),
+        )
+        .unwrap();
+        assert_eq!(drops, 3);
+        assert_eq!(drop_flushes, vec![3]);
+        assert_eq!(sent, vec![b"ok1".to_vec(), b"ok2".to_vec()]);
+
+        // Zero drops must not invoke the drop recorder at all.
+        let mut zero_drop_flushes = Vec::new();
+        let zero = write_outbound_batch::<_, &'static str, _, _>(
+            vec![Bytes::from_static(b"clean")],
+            |_, _| Ok(OutboundPacketOutcome::Sent),
+            |count| zero_drop_flushes.push(count),
+        )
+        .unwrap();
+        assert_eq!(zero, 0);
+        assert!(zero_drop_flushes.is_empty());
+
+        // Mid-batch send error still flushes accumulated drops once before returning Err.
+        let mut err_drop_flushes = Vec::new();
+        let err = write_outbound_batch(
+            vec![
+                Bytes::from_static(b"drop"),
+                Bytes::from_static(b"drop"),
+                Bytes::from_static(b"fatal"),
+                Bytes::from_static(b"drop"),
+            ],
+            |_, data| match data {
+                b"drop" => Ok(OutboundPacketOutcome::BufferOverflow),
+                b"fatal" => Err("ring failure"),
+                _ => Ok(OutboundPacketOutcome::Sent),
+            },
+            |count| err_drop_flushes.push(count),
+        )
+        .unwrap_err();
+        assert_eq!(err, OutboundBatchError::Send("ring failure"));
+        assert_eq!(err_drop_flushes, vec![2]);
+
+        // Oversized packet (> u16::MAX) flushes accumulated drops once before returning PacketTooLarge.
+        let mut large_drop_flushes = Vec::new();
+        let oversized = Bytes::from(vec![0u8; usize::from(u16::MAX) + 1]);
+        let err = write_outbound_batch::<_, &'static str, _, _>(
+            vec![Bytes::from_static(b"drop"), oversized],
+            |_, _| Ok(OutboundPacketOutcome::BufferOverflow),
+            |count| large_drop_flushes.push(count),
+        )
+        .unwrap_err();
+        assert!(matches!(err, OutboundBatchError::PacketTooLarge(_)));
+        assert_eq!(large_drop_flushes, vec![1]);
     }
 }

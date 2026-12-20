@@ -2830,6 +2830,35 @@ pub fn build_diagnostics_report(
         }
     }
 
+    if let Some(d) = details
+        && !d.flow_failures.is_empty()
+    {
+        report.push_str("\n--- Recent Flow Failures (redacted) ---\n");
+        let skip = d.flow_failures.len().saturating_sub(32);
+        for ff in &d.flow_failures[skip..] {
+            let proto = if ff.tcp { "tcp" } else { "udp" };
+            let stage = {
+                let s = redact_diagnostic_line(&ff.stage);
+                if s.is_empty() { "-".to_owned() } else { s }
+            };
+            let reason = {
+                let r = redact_diagnostic_line(&ff.reason);
+                if r.is_empty() { "-".to_owned() } else { r }
+            };
+            let outbound = ff
+                .outbound
+                .as_deref()
+                .map(redact_diagnostic_line)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            let port = ff.port.map_or_else(|| "-".to_owned(), |p| p.to_string());
+            report.push_str(&format!(
+                "ts={} proto={proto} stage={stage} reason={reason} outbound={outbound} port={port}\n",
+                ff.unix_seconds
+            ));
+        }
+    }
+
     let pdata = program_data_yokaze_dir();
     let svc_log_path = pdata.join("service.log");
     report.push_str("\n--- service.log (last 60 lines, redacted) ---\n");
@@ -3435,5 +3464,80 @@ mod tests {
             gui_autostart_command(exe),
             r#""C:\Program Files\yokaze\yokaze.exe" --minimized"#
         );
+    }
+
+    #[test]
+    fn diagnostics_report_includes_redacted_flow_failures_only_when_populated() {
+        let make_status = |flow_failures: Vec<vpn_ipc::FlowFailure>| vpn_ipc::ControlStatus {
+            details: Some(Box::new(vpn_ipc::Details {
+                awg_experiments: None,
+                events: Vec::new(),
+                flow_failures,
+                session: 42,
+                connected_seconds: Some(12),
+                backend: "wintun".into(),
+                full_tun: true,
+                gaming: false,
+                gaming_path: "direct_inside_tun".into(),
+                supports_gaming: false,
+                has_selector: true,
+                auto_connect: false,
+                persistent_settings: true,
+                subscription: "idle".into(),
+                last_refresh_unix: None,
+                refresh_pending_reconnect: false,
+                can_switch_mode: true,
+                route_mode: vpn_ipc::RouteMode::Rule,
+                last_error: None,
+                import_dns: true,
+                route_explanation: None,
+                app_rules: Vec::new(),
+                kernel_offload_routes: 0,
+                metrics: vpn_ipc::Metrics::default(),
+                connections: Vec::new(),
+                members: Vec::new(),
+                more: false,
+            })),
+            network: vpn_ipc::NetworkState::Connected,
+            profile: "default".into(),
+            profiles: vec!["default".into()],
+            outbound: Some("NL-1".into()),
+            rollback_pending: false,
+            uplink_index: Some(7),
+            proxy_address: None,
+            protection: vpn_ipc::ProtectionState::Dynamic,
+            persistent_guard_lab: None,
+        };
+
+        let empty_report = build_diagnostics_report(Some(&make_status(Vec::new())), None);
+        assert!(!empty_report.contains("Recent Flow Failures"));
+
+        let populated = make_status(vec![
+            vpn_ipc::FlowFailure {
+                unix_seconds: 1_700_000_001,
+                tcp: true,
+                stage: "dial".into(),
+                reason: "timeout".into(),
+                outbound: Some("NL-1".into()),
+                port: Some(443),
+            },
+            vpn_ipc::FlowFailure {
+                unix_seconds: 1_700_000_002,
+                tcp: false,
+                stage: "udp_assoc".into(),
+                reason: "https://secret.example/token=abc".into(),
+                outbound: None,
+                port: None,
+            },
+        ]);
+        let report = build_diagnostics_report(Some(&populated), None);
+        assert!(report.contains("--- Recent Flow Failures (redacted) ---"));
+        assert!(report.contains(
+            "ts=1700000001 proto=tcp stage=dial reason=timeout outbound=NL-1 port=443\n"
+        ));
+        assert!(report.contains(
+            "ts=1700000002 proto=udp stage=udp_assoc reason=[REDACTED_URL] outbound=- port=-\n"
+        ));
+        assert!(!report.contains("secret.example"));
     }
 }

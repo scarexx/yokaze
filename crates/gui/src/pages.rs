@@ -3368,6 +3368,72 @@ impl Ui {
             )));
         }
 
+        if let Some(d) = self.details()
+            && !d.flow_failures.is_empty()
+        {
+            out = out.child(
+                split()
+                    .mt_2()
+                    .child(
+                        text(
+                            self.t("Недавние сбои потоков", "Recent flow failures"),
+                            16.,
+                            FG,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(caption(
+                        self.t("Без доменов и адресов", "Domains and IPs redacted"),
+                    )),
+            );
+            let mut fail_box = surface();
+            let shown = d.flow_failures.len().min(10);
+            for (idx, ff) in d.flow_failures.iter().rev().take(10).enumerate() {
+                let ago = (setup::now() / 1000).saturating_sub(ff.unix_seconds);
+                let proto = if ff.tcp { "TCP" } else { "UDP" };
+                let stage = setup::redact_diagnostic_line(&ff.stage);
+                let reason = setup::redact_diagnostic_line(&ff.reason);
+                let detail = match (
+                    ff.outbound
+                        .as_deref()
+                        .map(setup::redact_diagnostic_line)
+                        .filter(|s| !s.is_empty()),
+                    ff.port,
+                ) {
+                    (Some(outb), Some(p)) => format!("{outb}  :{p}"),
+                    (Some(outb), None) => outb,
+                    (None, Some(p)) => format!(":{p}"),
+                    (None, None) => String::new(),
+                };
+                fail_box = fail_box.child(
+                    item()
+                        .when(idx + 1 == shown, |s| s.border_b_0())
+                        .child(
+                            text(format!("−{ago} {}", self.t("с", "s")), 12., MUTED)
+                                .font_family("Consolas")
+                                .w(px(72.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(text(format!("{stage}  ·  {reason}"), 13., FG))
+                                .when(!detail.is_empty(), |c| {
+                                    c.child(text(detail, 12., MUTED).font_family("Consolas"))
+                                }),
+                        )
+                        .child(
+                            text(proto, 12., WARM)
+                                .font_family("Consolas")
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                );
+            }
+            out = out.child(fail_box);
+        }
+
         out
     }
 

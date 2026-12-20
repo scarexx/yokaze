@@ -15,6 +15,9 @@ mod setup;
 mod shell;
 mod site_icons;
 mod tray;
+mod update_apply;
+mod update_archive;
+mod update_host;
 mod updates;
 mod worker;
 
@@ -27,7 +30,15 @@ use gpui::{
 use input::TextInputState;
 use motion::Slide;
 use setup::{Input, Plan};
-use std::{collections::HashMap, fs, time::Instant};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use vpn_ipc::{
     BackendMode, Control, ControlStatus, Details, NetworkState, RouteDecision, RouteMode,
     pipe::DEFAULT_PIPE,
@@ -104,6 +115,8 @@ struct Args {
     #[arg(long, hide = true)]
     admin: Option<String>,
     #[arg(long, hide = true)]
+    update_helper: Option<std::path::PathBuf>,
+    #[arg(long, hide = true)]
     caller_sid: Option<String>,
     #[arg(long, hide = true)]
     caller_home: Option<std::path::PathBuf>,
@@ -160,6 +173,9 @@ pub(crate) struct Ui {
     menu: Vec<(String, String)>,
     quick: Vec<(String, String)>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+    window_visible: Arc<AtomicBool>,
+    opening_window: bool,
+    single_instance: Option<SingleInstanceGuard>,
     status: Option<ControlStatus>,
     visible: bool,
     proxy: bool,
@@ -504,7 +520,12 @@ fn os_prefers_reduced_motion() -> bool {
 }
 
 impl Ui {
-    fn new(args: Args, attach_tray: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        args: Args,
+        attach_tray: bool,
+        single_instance: Option<SingleInstanceGuard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         let readonly =
             args.pipe != DEFAULT_PIPE || args.observe_pid.is_some() || args.scene.is_some();
@@ -514,8 +535,13 @@ impl Ui {
             None
         });
         let preview_scene = if readonly { args.scene.clone() } else { None };
-        let (jobs, mut events, update_requests) =
-            worker::start(args.pipe, args.observe_pid, readonly);
+        let window_visible = Arc::new(AtomicBool::new(true));
+        let (jobs, mut events, update_requests) = worker::start(
+            args.pipe,
+            args.observe_pid,
+            readonly,
+            Arc::clone(&window_visible),
+        );
         let ui_prefs_path = setup::home().join("ui");
         let prefs = fs::read(&ui_prefs_path).ok();
         let default_en = prefs
@@ -610,6 +636,9 @@ impl Ui {
             menu: vec![],
             quick: vec![],
             jobs,
+            window_visible,
+            opening_window: false,
+            single_instance,
             status: None,
             visible: false,
             proxy: false,
@@ -812,6 +841,16 @@ impl Ui {
         })
         .detach();
         ui
+    }
+
+    pub(crate) fn release_single_instance(&mut self) {
+        self.single_instance = None;
+    }
+
+    pub(crate) fn reacquire_single_instance(&mut self) {
+        if self.single_instance.is_none() && !self.readonly {
+            self.single_instance = try_acquire_single_instance_mutex();
+        }
     }
 
     fn t(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -2330,6 +2369,32 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn try_acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+    };
+
+    let mutex_name: Vec<u16> = std::ffi::OsStr::new("Local\\Yokaze-Gui-SingleInstance-v1")
+        .encode_wide()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if mutex.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return None;
+        }
+        Some(SingleInstanceGuard {
+            mutex_raw: mutex as usize,
+        })
+    }
+}
+
 fn acquire_single_instance() -> (
     SingleInstanceGuard,
     tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -2384,7 +2449,16 @@ fn acquire_single_instance() -> (
     }
 }
 
+fn quit_mode_for_tray(has_tray: bool) -> gpui::QuitMode {
+    if has_tray {
+        gpui::QuitMode::Explicit
+    } else {
+        gpui::QuitMode::LastWindowClosed
+    }
+}
+
 pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
+    ui.read(cx).window_visible.store(true, Ordering::Relaxed);
     if let Some(existing) = cx.windows().first().copied() {
         let _ = existing.update(cx, |_, w, cx| {
             w.activate_window();
@@ -2392,9 +2466,16 @@ pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
         });
         return;
     }
+    if ui.read(cx).opening_window {
+        return;
+    }
+    ui.update(cx, |ui, _| {
+        ui.opening_window = true;
+    });
     let ui_entity = ui.clone();
+    let ui_for_task = ui.clone();
     let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-    cx.open_window(
+    let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.), px(580.))),
@@ -2425,8 +2506,20 @@ pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
             w.activate_window();
             ui_entity
         },
-    )
-    .detach_and_log_err(cx);
+    );
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let failed = open_task.await.is_err();
+        cx.update(|cx| {
+            let no_windows = cx.windows().is_empty();
+            ui_for_task.update(cx, |ui, _| {
+                ui.opening_window = false;
+                if failed && no_windows {
+                    ui.window_visible.store(false, Ordering::Relaxed);
+                }
+            });
+        });
+    })
+    .detach();
     cx.activate(true);
 }
 
@@ -2454,6 +2547,12 @@ fn main() {
         std::process::exit(code);
     }
     let args = Args::parse();
+    if let Some(tx_dir) = args.update_helper.as_deref() {
+        match update_apply::run_elevated_update_helper(tx_dir) {
+            Ok(()) => std::process::exit(0),
+            Err(_) => std::process::exit(1),
+        }
+    }
     if let Some(a) = args.admin.as_deref() {
         let ctx = setup::AdminContext {
             caller_sid: args.caller_sid,
@@ -2471,7 +2570,7 @@ fn main() {
 
     let is_primary_interactive =
         args.pipe == DEFAULT_PIPE && args.observe_pid.is_none() && args.scene.is_none();
-    let (_single_instance_guard, activate_rx) = if is_primary_interactive {
+    let (single_instance_guard, activate_rx) = if is_primary_interactive {
         let (guard, rx) = acquire_single_instance();
         (Some(guard), Some(rx))
     } else {
@@ -2480,9 +2579,12 @@ fn main() {
 
     let start_minimized = args.minimized && is_primary_interactive;
     gpui_platform::application().run(move |cx: &mut App| {
-        let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, cx));
+        let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, single_instance_guard, cx));
+        cx.set_quit_mode(quit_mode_for_tray(ui.read(cx).tray.is_some()));
         if !start_minimized || ui.read(cx).tray.is_none() {
             open_or_activate_window(cx, &ui);
+        } else {
+            ui.read(cx).window_visible.store(false, Ordering::Relaxed);
         }
 
         if let Some(mut rx) = activate_rx {
@@ -2501,6 +2603,7 @@ fn main() {
         cx.on_app_quit(move |cx| {
             ui_for_quit.update(cx, |ui, _| {
                 ui.tray = None;
+                ui.release_single_instance();
             });
             std::future::ready(())
         })
@@ -2512,6 +2615,7 @@ fn main() {
             if cx.windows().is_empty() {
                 if keep_in_tray {
                     ui_for_close.update(cx, |ui, _| {
+                        ui.window_visible.store(false, Ordering::Relaxed);
                         ui.notify_minimized_to_tray_once();
                     });
                 } else {
@@ -2525,9 +2629,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Plan, build_connect_controls, collect_available_servers};
+    use super::{
+        Args, Plan, build_connect_controls, collect_available_servers, quit_mode_for_tray,
+    };
     use clap::Parser as _;
     use vpn_ipc::{AppRule, Control, RouteMode};
+
+    #[test]
+    fn quit_mode_stays_explicit_while_tray_is_attached() {
+        assert_eq!(quit_mode_for_tray(true), gpui::QuitMode::Explicit);
+        assert_eq!(quit_mode_for_tray(false), gpui::QuitMode::LastWindowClosed);
+    }
 
     #[test]
     fn collects_leaf_servers_prioritizing_primary_selector_and_resolved_exit() {
