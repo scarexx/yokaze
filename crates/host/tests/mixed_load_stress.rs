@@ -448,9 +448,10 @@ async fn steam_tcp_plus_discord_and_game_udp_stress_report() {
         drops.outbound_dropped_packets
     );
 
-    // Sanity assertions (debug builds are ~10x slower than release)
+    // Sanity assertions (unoptimized debug builds on shared CI VMs are ~15-30x slower than release;
+    // release thresholds remain strict, while zero-loss invariants hold in both profiles).
     let min_mbps = if cfg!(debug_assertions) { 5.0 } else { 50.0 };
-    let max_p95_delta = if cfg!(debug_assertions) { 250.0 } else { 80.0 };
+    let max_p95_delta = if cfg!(debug_assertions) { 600.0 } else { 80.0 };
     assert!(
         dl_mbps > min_mbps,
         "16-stream TCP DL too slow: {dl_mbps:.1} Mbps"
@@ -709,12 +710,13 @@ async fn jumbo_wintun_and_wan_paced_bufferbloat_report() {
     assert_eq!(jumbo_lost, 0);
     assert_eq!(wan_idle_lost, 0);
     assert_eq!(wan_ul_lost, 0);
+    let max_wan_bloat = if cfg!(debug_assertions) { 60.0 } else { 40.0 };
     assert!(
-        (wup95 - wip95) < 40.0,
+        (wup95 - wip95) < max_wan_bloat,
         "excessive WAN upload bufferbloat: idle={wip95:.2}ms load={wup95:.2}ms"
     );
     assert!(
-        jp95 < if cfg!(debug_assertions) { 150.0 } else { 20.0 },
+        jp95 < if cfg!(debug_assertions) { 450.0 } else { 20.0 },
         "jumbo DL game UDP p95 too high: {jp95:.2}ms"
     );
 
