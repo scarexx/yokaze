@@ -174,6 +174,7 @@ pub(crate) struct Ui {
     quick: Vec<(String, String)>,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
     window_visible: Arc<AtomicBool>,
+    tray_trim: TrayTrimState,
     opening_window: bool,
     single_instance: Option<SingleInstanceGuard>,
     status: Option<ControlStatus>,
@@ -519,10 +520,78 @@ fn os_prefers_reduced_motion() -> bool {
     ok != 0 && enabled == 0
 }
 
+const TRAY_WORKING_SET_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn should_trim_tray_working_set(
+    window_visible: bool,
+    hidden_elapsed: std::time::Duration,
+    already_trimmed: bool,
+) -> bool {
+    !window_visible && !already_trimmed && hidden_elapsed >= TRAY_WORKING_SET_TRIM_DELAY
+}
+
+#[derive(Default)]
+struct TrayTrimState {
+    hidden_since: Option<Instant>,
+    trimmed: bool,
+}
+
+impl TrayTrimState {
+    fn on_hidden(&mut self, now: Instant) {
+        if self.hidden_since.is_none() {
+            self.hidden_since = Some(now);
+            self.trimmed = false;
+        }
+    }
+
+    fn on_visible(&mut self) {
+        self.hidden_since = None;
+        self.trimmed = false;
+    }
+
+    fn take_trim_due(&mut self, window_visible: bool, now: Instant) -> bool {
+        if window_visible {
+            self.on_visible();
+            return false;
+        }
+        let hidden_since = *self.hidden_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(hidden_since);
+        if should_trim_tray_working_set(window_visible, elapsed, self.trimmed) {
+            self.trimmed = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn soft_trim_process_working_set() {
+    use windows_sys::Win32::{Foundation::HANDLE, System::Threading::GetCurrentProcess};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetProcessWorkingSetSizeEx(
+            hprocess: HANDLE,
+            dwminimumworkingsetsize: usize,
+            dwmaximumworkingsetsize: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn soft_trim_process_working_set() {}
+
 impl Ui {
     fn new(
         args: Args,
         attach_tray: bool,
+        start_minimized: bool,
         single_instance: Option<SingleInstanceGuard>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -535,7 +604,23 @@ impl Ui {
             None
         });
         let preview_scene = if readonly { args.scene.clone() } else { None };
-        let window_visible = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let tray_icons = if attach_tray && !readonly {
+            tray::TrayIcons::build(&cx.svg_renderer())
+        } else {
+            tray::TrayIcons::default()
+        };
+        let tray = if attach_tray && !readonly {
+            tray::attach(&tray_icons)
+        } else {
+            None
+        };
+        let start_hidden = start_minimized && tray.is_some();
+        let window_visible = Arc::new(AtomicBool::new(!start_hidden));
+        let mut tray_trim = TrayTrimState::default();
+        if start_hidden {
+            tray_trim.on_hidden(now);
+        }
         let (jobs, mut events, update_requests) = worker::start(
             args.pipe,
             args.observe_pid,
@@ -576,17 +661,6 @@ impl Ui {
         if preview_scene.as_deref() == Some("connected") && plan.service_routes.is_empty() {
             plan.service_routes = services::default_popular_routes();
         }
-        let now = Instant::now();
-        let tray_icons = if attach_tray && !readonly {
-            tray::TrayIcons::build(&cx.svg_renderer())
-        } else {
-            tray::TrayIcons::default()
-        };
-        let tray = if attach_tray && !readonly {
-            tray::attach(&tray_icons)
-        } else {
-            None
-        };
         let gui_autostart = if !readonly {
             setup::gui_autostart_enabled()
         } else {
@@ -637,6 +711,7 @@ impl Ui {
             quick: vec![],
             jobs,
             window_visible,
+            tray_trim,
             opening_window: false,
             single_instance,
             status: None,
@@ -831,7 +906,9 @@ impl Ui {
                 if entity
                     .update(cx, |ui, cx| {
                         ui.event(event, cx);
-                        cx.notify()
+                        if ui.window_visible.load(Ordering::Acquire) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -841,6 +918,16 @@ impl Ui {
         })
         .detach();
         ui
+    }
+
+    fn mark_window_visible(&mut self) {
+        worker::set_window_visible(&self.window_visible, &self.jobs, true);
+        self.tray_trim.on_visible();
+    }
+
+    fn mark_window_hidden(&mut self, now: Instant) {
+        worker::set_window_visible(&self.window_visible, &self.jobs, false);
+        self.tray_trim.on_hidden(now);
     }
 
     pub(crate) fn release_single_instance(&mut self) {
@@ -1727,6 +1814,20 @@ impl Ui {
                         self.save();
                     }
                 }
+                let window_visible = self.window_visible.load(Ordering::Acquire);
+                if !window_visible {
+                    self.speed = None;
+                    self.sample = None;
+                    if !self.online() {
+                        self.speed_history.clear();
+                    }
+                    self.sync_tray();
+                    if !self.readonly && self.tray_trim.take_trim_due(false, Instant::now()) {
+                        soft_trim_process_working_set();
+                    }
+                    return;
+                }
+                self.tray_trim.on_visible();
                 let next = self.details().filter(|_| self.online()).map(|d| {
                     (
                         Instant::now(),
@@ -2458,7 +2559,9 @@ fn quit_mode_for_tray(has_tray: bool) -> gpui::QuitMode {
 }
 
 pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
-    ui.read(cx).window_visible.store(true, Ordering::Relaxed);
+    ui.update(cx, |ui, _| {
+        ui.mark_window_visible();
+    });
     if let Some(existing) = cx.windows().first().copied() {
         let _ = existing.update(cx, |_, w, cx| {
             w.activate_window();
@@ -2514,7 +2617,7 @@ pub(crate) fn open_or_activate_window(cx: &mut App, ui: &Entity<Ui>) {
             ui_for_task.update(cx, |ui, _| {
                 ui.opening_window = false;
                 if failed && no_windows {
-                    ui.window_visible.store(false, Ordering::Relaxed);
+                    ui.mark_window_hidden(Instant::now());
                 }
             });
         });
@@ -2579,12 +2682,18 @@ fn main() {
 
     let start_minimized = args.minimized && is_primary_interactive;
     gpui_platform::application().run(move |cx: &mut App| {
-        let ui = cx.new(|cx| Ui::new(args, is_primary_interactive, single_instance_guard, cx));
+        let ui = cx.new(|cx| {
+            Ui::new(
+                args,
+                is_primary_interactive,
+                start_minimized,
+                single_instance_guard,
+                cx,
+            )
+        });
         cx.set_quit_mode(quit_mode_for_tray(ui.read(cx).tray.is_some()));
         if !start_minimized || ui.read(cx).tray.is_none() {
             open_or_activate_window(cx, &ui);
-        } else {
-            ui.read(cx).window_visible.store(false, Ordering::Relaxed);
         }
 
         if let Some(mut rx) = activate_rx {
@@ -2615,7 +2724,7 @@ fn main() {
             if cx.windows().is_empty() {
                 if keep_in_tray {
                     ui_for_close.update(cx, |ui, _| {
-                        ui.window_visible.store(false, Ordering::Relaxed);
+                        ui.mark_window_hidden(Instant::now());
                         ui.notify_minimized_to_tray_once();
                     });
                 } else {
@@ -2630,15 +2739,79 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Plan, build_connect_controls, collect_available_servers, quit_mode_for_tray,
+        Args, Plan, TrayTrimState, build_connect_controls, collect_available_servers,
+        quit_mode_for_tray, should_trim_tray_working_set,
     };
     use clap::Parser as _;
+    use std::time::{Duration, Instant};
     use vpn_ipc::{AppRule, Control, RouteMode};
 
     #[test]
     fn quit_mode_stays_explicit_while_tray_is_attached() {
         assert_eq!(quit_mode_for_tray(true), gpui::QuitMode::Explicit);
         assert_eq!(quit_mode_for_tray(false), gpui::QuitMode::LastWindowClosed);
+    }
+
+    #[test]
+    fn should_trim_tray_working_set_gates_visibility_delay_and_reset() {
+        // Never triggers while visible, regardless of elapsed time.
+        assert!(!should_trim_tray_working_set(
+            true,
+            Duration::from_secs(0),
+            false
+        ));
+        assert!(!should_trim_tray_working_set(
+            true,
+            Duration::from_secs(60),
+            false
+        ));
+
+        // Never triggers before 20s hidden.
+        assert!(!should_trim_tray_working_set(
+            false,
+            Duration::from_secs(0),
+            false
+        ));
+        assert!(!should_trim_tray_working_set(
+            false,
+            Duration::from_millis(19_999),
+            false
+        ));
+
+        // Triggers once at >= 20s hidden, then stays gated while already_trimmed is true.
+        assert!(should_trim_tray_working_set(
+            false,
+            Duration::from_secs(20),
+            false
+        ));
+        assert!(should_trim_tray_working_set(
+            false,
+            Duration::from_secs(45),
+            false
+        ));
+        assert!(!should_trim_tray_working_set(
+            false,
+            Duration::from_secs(20),
+            true
+        ));
+
+        // Full hide -> trim once -> reopen reset -> hide again lifecycle.
+        let t0 = Instant::now();
+        let mut state = TrayTrimState::default();
+        assert!(!state.take_trim_due(true, t0));
+        state.on_hidden(t0);
+        assert!(!state.take_trim_due(false, t0 + Duration::from_secs(19)));
+        assert!(state.take_trim_due(false, t0 + Duration::from_secs(20)));
+        assert!(!state.take_trim_due(false, t0 + Duration::from_secs(60)));
+
+        // Reopening resets trim state so the next tray-idle session trims once again.
+        state.on_visible();
+        assert!(!state.take_trim_due(true, t0 + Duration::from_secs(61)));
+        let t1 = t0 + Duration::from_secs(70);
+        state.on_hidden(t1);
+        assert!(!state.take_trim_due(false, t1 + Duration::from_secs(10)));
+        assert!(state.take_trim_due(false, t1 + Duration::from_secs(20)));
+        assert!(!state.take_trim_due(false, t1 + Duration::from_secs(40)));
     }
 
     #[test]

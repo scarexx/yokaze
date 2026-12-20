@@ -1072,6 +1072,7 @@ impl NetworkLifecycle {
         &mut self,
         endpoint: wintun::Endpoint,
         awg_mtu: Option<u16>,
+        dns_observer: Option<Arc<tun_policy::TunPolicy>>,
     ) -> io::Result<()> {
         if !self.uses_wintun() {
             return Ok(());
@@ -1108,7 +1109,12 @@ impl NetworkLifecycle {
             ),
         );
         let subnet_broadcasts = self.subnet_broadcasts();
-        self.bridge = Some(PacketBridge::start(adapter, endpoint, subnet_broadcasts)?);
+        self.bridge = Some(PacketBridge::start(
+            adapter,
+            endpoint,
+            subnet_broadcasts,
+            dns_observer,
+        )?);
         write_service_log("attach_wintun", &format!("bridge_started luid={luid}"));
         let mut install_full_guard = false;
         if let Backend::Wintun {
@@ -1241,6 +1247,7 @@ impl NetworkLifecycle {
                 .await?;
                 (Some(live), providers)
             } else {
+                ensure_tun_sniffing(&mut profile);
                 (None, None)
             };
             set_connect_stage(ConnectStage::CoreInit);
@@ -1367,7 +1374,7 @@ impl NetworkLifecycle {
             self.active = Some(core);
             (live, providers, active_policy, endpoint)
         };
-        if let Err(error) = self.attach_wintun(endpoint, awg_mtu) {
+        if let Err(error) = self.attach_wintun(endpoint, awg_mtu, active_policy.clone()) {
             let stage = current_connect_stage();
             log_connect_error(stage, "connect_rollback", None, &error);
             self.rollback_pending = true;
@@ -1542,7 +1549,12 @@ impl NetworkLifecycle {
             let endpoint = wintun::Endpoint::Core(new_core.tun_handle());
             let subnet_broadcasts = self.subnet_broadcasts();
             if let Some(adapter) = &self.adapter {
-                match PacketBridge::start(adapter, endpoint, subnet_broadcasts) {
+                match PacketBridge::start(
+                    adapter,
+                    endpoint,
+                    subnet_broadcasts,
+                    Some(new_tun_policy.clone()),
+                ) {
                     Ok(bridge) => self.bridge = Some(bridge),
                     Err(err) => {
                         let _ = new_core.stop().await;
@@ -2079,20 +2091,36 @@ impl NetworkLifecycle {
         );
         let mut net_debounce_deadline: Option<tokio::time::Instant> = None;
         let mut next_offload_prune = tokio::time::Instant::now() + OFFLOAD_PRUNE_INTERVAL;
-        let mut ticks = tokio::time::interval(Duration::from_millis(250));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // File-control mode polls the JSON intent file at 250ms. Interactive IPC (`manual`)
+        // mode uses 1s maintenance ticks ONLY while connected and sleeps with zero periodic
+        // timer wakeups while disconnected (waking only for IPC, stop, or scheduled refresh).
+        let mut file_ticks = tokio::time::interval(Duration::from_millis(250));
+        file_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut connected_ticks = tokio::time::interval(Duration::from_secs(1));
+        connected_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let is_connected = self.connected();
+            if !is_connected {
+                net_debounce_deadline = None;
+            }
             let mut os_network_event = false;
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|requested| *requested) => break,
+                _ = async {
+                    if let Some(bridge) = self.bridge.as_ref() {
+                        bridge.wait_failed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if self.bridge.is_some() => {}
                 _ = async {
                     if let Some(watcher) = net_watcher.as_ref() {
                         watcher.changed().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if net_watcher.is_some() => {
+                }, if net_watcher.is_some() && is_connected => {
                     if net_debounce_deadline.is_none() {
                         net_debounce_deadline =
                             Some(tokio::time::Instant::now() + uplink::NETWORK_CHANGE_DEBOUNCE);
@@ -2181,7 +2209,9 @@ impl NetworkLifecycle {
                         None => controller = None,
                     }
                 }
-                _ = ticks.tick() => {}
+                _ = connected_ticks.tick(), if manual && is_connected => {}
+                _ = tokio::time::sleep_until(next_refresh), if manual && !is_connected && cadence.is_some() => {}
+                _ = file_ticks.tick(), if !manual => {}
             }
             if *stop.borrow() {
                 break;
@@ -2193,73 +2223,77 @@ impl NetworkLifecycle {
             } else {
                 false
             };
-            let roamed_index = if power_resumed {
-                self.physical.as_ref().and_then(|p| p.invalidate())
-            } else if os_network_event {
-                self.physical.as_ref().and_then(|p| p.poll_roam_immediate())
-            } else {
-                self.physical.as_ref().and_then(|p| p.poll_roam())
-            };
-            if self.connected() && (power_resumed || roamed_index.is_some()) {
-                self.clear_check().await;
-                self.failover_probe.abort_all();
-                let snapshot = self
-                    .active
-                    .as_ref()
-                    .map(|core| core.recent_flow_failures(32))
-                    .unwrap_or_default();
-                self.failover.reset_on_manual_switch(&snapshot);
-                let reason = if power_resumed {
-                    "power_resume"
+            if self.connected() {
+                let roamed_index = if power_resumed {
+                    self.physical.as_ref().and_then(|p| p.invalidate())
                 } else if os_network_event {
-                    "os_network_change"
+                    self.physical.as_ref().and_then(|p| p.poll_roam_immediate())
                 } else {
-                    "uplink_change"
+                    self.physical.as_ref().and_then(|p| p.poll_roam())
                 };
-                let rebound = self.dialer.as_ref().map(|d| d.notify_network_change());
-                let (quic, hysteria, wg, ext) = self
-                    .active
-                    .as_ref()
-                    .map(|core| {
-                        (
-                            core.rebind_quic(),
-                            core.rebind_hysteria(),
-                            core.rebind_wireguard(),
-                            core.rebind_external(),
-                        )
-                    })
-                    .unwrap_or_default();
-                let evacuated_opening = self.close_opening_connections();
-                if let (Some(offload), Some(phys)) = (&self.kernel_offload, &self.physical) {
-                    let (v4_gw, v6_gw) = phys.active_gateways();
-                    offload.rebind_uplink(v4_gw, v6_gw);
-                }
-                let uplink_mtu = self.physical.as_ref().and_then(|p| p.current_mtu());
-                self.pmtu
-                    .reset_on_roam(uplink_mtu, std::time::Instant::now());
-                if let Some(core) = self.active.as_ref() {
-                    core.set_effective_pmtu(self.effective_tun_pmtu_for_core(self.live.as_deref()));
-                }
-                write_service_log(
-                    "pmtu",
-                    &format!(
-                        "pmtu_effective reason={reason} uplink_mtu={uplink_mtu:?} effective={} ceiling={} state={:?}",
-                        self.pmtu.current_mtu(),
-                        self.pmtu.ceiling(),
-                        self.pmtu.state(),
-                    ),
-                );
-                write_service_log(
-                    "network_roam",
-                    &format!(
-                        "reason={reason} uplink={roamed_index:?} dialer={rebound:?} quic={quic} hy={hysteria} wg={wg} ext={ext} evacuated_opening={evacuated_opening}"
-                    ),
-                );
-                if let Some(live) = &self.live {
-                    let live = live.clone();
-                    self.probes.spawn(async move {
-                        live.prime_automatic_groups().await;
-                    });
+                if power_resumed || roamed_index.is_some() {
+                    self.clear_check().await;
+                    self.failover_probe.abort_all();
+                    let snapshot = self
+                        .active
+                        .as_ref()
+                        .map(|core| core.recent_flow_failures(32))
+                        .unwrap_or_default();
+                    self.failover.reset_on_manual_switch(&snapshot);
+                    let reason = if power_resumed {
+                        "power_resume"
+                    } else if os_network_event {
+                        "os_network_change"
+                    } else {
+                        "uplink_change"
+                    };
+                    let rebound = self.dialer.as_ref().map(|d| d.notify_network_change());
+                    let (quic, hysteria, wg, ext) = self
+                        .active
+                        .as_ref()
+                        .map(|core| {
+                            (
+                                core.rebind_quic(),
+                                core.rebind_hysteria(),
+                                core.rebind_wireguard(),
+                                core.rebind_external(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let evacuated_opening = self.close_opening_connections();
+                    if let (Some(offload), Some(phys)) = (&self.kernel_offload, &self.physical) {
+                        let (v4_gw, v6_gw) = phys.active_gateways();
+                        offload.rebind_uplink(v4_gw, v6_gw);
+                    }
+                    let uplink_mtu = self.physical.as_ref().and_then(|p| p.current_mtu());
+                    self.pmtu
+                        .reset_on_roam(uplink_mtu, std::time::Instant::now());
+                    if let Some(core) = self.active.as_ref() {
+                        core.set_effective_pmtu(
+                            self.effective_tun_pmtu_for_core(self.live.as_deref()),
+                        );
+                    }
+                    write_service_log(
+                        "pmtu",
+                        &format!(
+                            "pmtu_effective reason={reason} uplink_mtu={uplink_mtu:?} effective={} ceiling={} state={:?}",
+                            self.pmtu.current_mtu(),
+                            self.pmtu.ceiling(),
+                            self.pmtu.state(),
+                        ),
+                    );
+                    write_service_log(
+                        "network_roam",
+                        &format!(
+                            "reason={reason} uplink={roamed_index:?} dialer={rebound:?} quic={quic} hy={hysteria} wg={wg} ext={ext} evacuated_opening={evacuated_opening}"
+                        ),
+                    );
+                    if let Some(live) = &self.live {
+                        let live = live.clone();
+                        self.probes.spawn(async move {
+                            live.prime_automatic_groups().await;
+                        });
+                    }
                 }
             }
             if let Some(bridge) = &self.bridge
@@ -2288,19 +2322,21 @@ impl NetworkLifecycle {
                 let _ = self.start_refresh();
                 next_refresh = tokio::time::Instant::now() + Duration::from_secs(seconds);
             }
-            if tokio::time::Instant::now() >= next_offload_prune {
-                if let Some(offload) = &self.kernel_offload {
-                    let pruned = offload.prune_stale(OFFLOAD_IDLE_TTL);
-                    if pruned > 0 {
-                        write_service_log(
-                            "offload_prune",
-                            &format!("pruned={pruned} active={}", offload.count()),
-                        );
+            if self.connected() {
+                if tokio::time::Instant::now() >= next_offload_prune {
+                    if let Some(offload) = &self.kernel_offload {
+                        let pruned = offload.prune_stale(OFFLOAD_IDLE_TTL);
+                        if pruned > 0 {
+                            write_service_log(
+                                "offload_prune",
+                                &format!("pruned={pruned} active={}", offload.count()),
+                            );
+                        }
                     }
+                    next_offload_prune = tokio::time::Instant::now() + OFFLOAD_PRUNE_INTERVAL;
                 }
-                next_offload_prune = tokio::time::Instant::now() + OFFLOAD_PRUNE_INTERVAL;
+                self.poll_auto_failover(std::time::Instant::now());
             }
-            self.poll_auto_failover(std::time::Instant::now());
             if manual {
                 continue;
             }
@@ -2837,6 +2873,27 @@ impl NetworkLifecycle {
                 .as_ref()
                 .and_then(|uplink| uplink.current_index()),
         })
+    }
+}
+
+/// Enables `routeOnly` HTTP/TLS/QUIC sniffing on TUN inbounds that have no explicit
+/// sniffing section. `routeOnly: true` preserves dialed IPs and Fake-IP while enriching
+/// routing metadata (and allowing `xray-core-rs` to sniff TCP BitTorrent / UDP uTP).
+fn ensure_tun_sniffing(core: &mut CoreConfig) {
+    for inbound in &mut core.inbounds {
+        if matches!(inbound.protocol, InboundProtocol::Tun) && inbound.sniffing.is_none() {
+            inbound.sniffing = Some(xray_config::InboundSniffingConfig {
+                enabled: true,
+                dest_override: vec![
+                    xray_config::SniffingDestination::Http,
+                    xray_config::SniffingDestination::Tls,
+                    xray_config::SniffingDestination::Quic,
+                ],
+                metadata_only: false,
+                route_only: true,
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -4849,6 +4906,63 @@ rules:
         assert_eq!(
             loaded[FAKE_IP_STORE_MAX_ENTRIES - 1],
             entries[FAKE_IP_STORE_MAX_ENTRIES - 1]
+        );
+    }
+
+    #[test]
+    fn tun_config_json_with_route_only_sniffing_parses_cleanly_and_defaults_populate() {
+        let json_with_sniffing = r#"{
+            "inbounds": [{
+                "protocol": "tun",
+                "tag": "tun",
+                "sniffing": {
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true
+                }
+            }],
+            "outbounds": [{"protocol": "freedom"}]
+        }"#;
+        let parsed = xray_config::parse_xray_json(json_with_sniffing)
+            .expect("TUN config JSON with routeOnly sniffing must parse");
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let sniffing = parsed.config.inbounds[0]
+            .sniffing
+            .as_ref()
+            .expect("sniffing config must be present");
+        assert!(sniffing.enabled);
+        assert!(sniffing.route_only);
+        assert_eq!(
+            sniffing.dest_override,
+            vec![
+                xray_config::SniffingDestination::Http,
+                xray_config::SniffingDestination::Tls,
+                xray_config::SniffingDestination::Quic,
+            ]
+        );
+
+        // Plain TUN profile without explicit sniffing gets default routeOnly sniffing.
+        let mut bare = xray_config::parse_xray_json(
+            r#"{"inbounds":[{"protocol":"tun","tag":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap()
+        .config;
+        assert!(bare.inbounds[0].sniffing.is_none());
+        ensure_tun_sniffing(&mut bare);
+        let applied = bare.inbounds[0].sniffing.as_ref().unwrap();
+        assert!(applied.enabled);
+        assert!(applied.route_only);
+        assert_eq!(
+            applied.dest_override,
+            vec![
+                xray_config::SniffingDestination::Http,
+                xray_config::SniffingDestination::Tls,
+                xray_config::SniffingDestination::Quic,
+            ]
         );
     }
 }

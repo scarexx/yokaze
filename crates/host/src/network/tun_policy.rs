@@ -555,48 +555,68 @@ impl TunPolicy {
             && !self.has_non_direct_service_rules()
     }
 
+    fn has_non_direct_game_launcher_service_rule(&self) -> bool {
+        self.services
+            .iter()
+            .filter(|(_, target)| !target.eq_ignore_ascii_case("DIRECT"))
+            .any(|(name, _)| is_game_launcher_name(name))
+    }
+
     fn has_non_direct_game_launcher_app_rule(&self) -> bool {
-        const LAUNCHERS: &[&str] = &[
-            "steam",
-            "epicgames",
-            "epicwebhelper",
-            "battle.net",
-            "blizzard",
-            "agent.exe",
-            "eadesktop",
-            "eabackgroundservice",
-            "origin",
-            "xbox",
-            "galaxyclient",
-            "riotclient",
-            "ubisoft",
-            "upc.exe",
-        ];
         self.app_rules
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|r| !r.target.eq_ignore_ascii_case("DIRECT"))
-            .any(|r| {
-                let lower = r.app.to_ascii_lowercase();
-                LAUNCHERS.iter().any(|k| lower.contains(k))
-            })
+            .any(|r| is_game_launcher_name(&r.app))
     }
 
     fn can_offload_bulk_cdn_policy(&self) -> bool {
-        !self.guard_apps_active
-            && !self.has_non_direct_service_rules()
+        self.route_mode.load(std::sync::atomic::Ordering::Acquire) != 1
+            && !self.guard_apps_active
+            && !self.has_non_direct_game_launcher_service_rule()
             && !self.has_non_direct_game_launcher_app_rule()
     }
 
+    fn bulk_cdn_ip_allowed(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        rule_network: vpn_subscription::rules::Network,
+    ) -> bool {
+        if is_shared_anycast_cdn_ip(ip) {
+            return false;
+        }
+        let ip_plan = self.policy.plan_resolved(
+            SocketAddr::new(ip, port),
+            rule_network,
+            None,
+            Some(ip),
+            None,
+            None,
+            true,
+        );
+        match ip_plan.egress {
+            Egress::Direct | Egress::Dns(_) => true,
+            Egress::Vless(_) => ip_plan
+                .decision
+                .rule
+                .as_deref()
+                .is_some_and(|rule| rule.eq_ignore_ascii_case("MATCH")),
+            Egress::Reject(_) => false,
+        }
+    }
+
     /// Dedicated bulk game-download CDNs (e.g. `*.steamcontent.com`, Valve/Epic/Blizzard/EA/
-    /// Xbox/GOG/Riot content depots) can safely install `/32` / `/128` offload routes when
-    /// routed `DIRECT`, PROVIDED:
-    /// 1. No `guard_apps` kill-switch, non-`DIRECT` service rule, or non-`DIRECT` game-launcher
-    ///    app rule is active (unrelated VPN app rules such as `Antigravity.exe -> NL` do not
-    ///    block dedicated game download CDNs).
+    /// Xbox/GOG/Riot/VK Play/Wargaming/Lesta/Rockstar/Ubisoft/HoYoverse content depots) can
+    /// safely install `/32` / `/128` offload routes when routed `DIRECT`, PROVIDED:
+    /// 1. Not in `Global` mode, no `guard_apps` kill-switch, no non-`DIRECT` game-launcher
+    ///    service rule, and no non-`DIRECT` game-launcher app rule is active (unrelated VPN
+    ///    service or app rules such as Discord, YouTube, ChatGPT, or `Antigravity.exe -> NL`
+    ///    do not block dedicated game download CDNs).
     /// 2. The resolved IP is NOT a shared multi-tenant Anycast CDN IP (Cloudflare/Google/Fastly).
-    /// 3. Evaluating the subscription policy by IP alone does NOT route that IP to a proxy/reject.
+    /// 3. Evaluating the subscription policy by IP alone does NOT match an explicit IP proxy
+    ///    or reject rule.
     fn can_offload_bulk_cdn_direct(
         &self,
         flow: &TunRouteInput<'_>,
@@ -612,19 +632,54 @@ impl TunPolicy {
             return false;
         }
         let ip = flow.ip.unwrap_or_else(|| flow.destination.ip());
-        if is_shared_anycast_cdn_ip(ip) {
-            return false;
+        self.bulk_cdn_ip_allowed(ip, flow.destination.port(), rule_network)
+    }
+
+    /// Pre-installs `/32` / `/128` kernel offload routes at DNS-resolution time for dedicated
+    /// bulk game-download CDNs BEFORE the DNS answer is delivered to Windows, so even the very
+    /// first download socket bypasses Wintun completely at 0.0% service CPU.
+    pub(crate) fn on_dns_resolved(&self, domain: &str, ips: &[IpAddr]) -> usize {
+        let Some(mgr) = &self.offload else {
+            return 0;
+        };
+        if ips.is_empty() || !is_bulk_game_cdn_domain(domain) || !self.can_offload_bulk_cdn_policy()
+        {
+            return 0;
         }
-        let ip_plan = self.policy.plan_resolved(
-            SocketAddr::new(ip, flow.destination.port()),
-            rule_network,
-            None,
-            Some(ip),
-            None,
-            None,
-            true,
-        );
-        !matches!(ip_plan.egress, Egress::Vless(_) | Egress::Reject(_))
+        let mode = self.route_mode.load(std::sync::atomic::Ordering::Acquire);
+        if mode == 0 {
+            if let Some(matched) = self.match_domain_rule(Some(domain)) {
+                if !matched.target.eq_ignore_ascii_case("DIRECT") {
+                    return 0;
+                }
+            } else if !(self.policy.is_direct_for_bulk_cdn(domain)
+                || (self.has_direct_app_bypass()
+                    && !self.policy.explicitly_non_direct_domain(domain)))
+            {
+                return 0;
+            }
+        }
+        let mut eligible = [IpAddr::V4(Ipv4Addr::UNSPECIFIED); 16];
+        let mut count = 0usize;
+        for &ip in ips {
+            if count >= eligible.len() {
+                break;
+            }
+            if is_shared_anycast_cdn_ip(ip) {
+                continue;
+            }
+            if mode == 0
+                && !self.bulk_cdn_ip_allowed(ip, 443, vpn_subscription::rules::Network::Tcp)
+            {
+                continue;
+            }
+            eligible[count] = ip;
+            count += 1;
+        }
+        if count == 0 {
+            return 0;
+        }
+        mgr.offload_ips(&eligible[..count])
     }
 
     fn match_app_rule(&self, name: Option<&str>, path: Option<&str>) -> Option<vpn_ipc::AppRule> {
@@ -868,6 +923,21 @@ impl TunPolicy {
             }
         }
 
+        // Priority 02b: Automatic torrent / P2P DIRECT bypass in Rule mode when no explicit
+        // user AppRule or DomainRule matched and kill-switch guard_apps are inactive.
+        if !self.guard_apps_active && is_torrent_client_process(process_name) {
+            return vpn_ipc::RouteDecision {
+                revision,
+                rule_line: None,
+                rule: Some("Torrent Bypass".into()),
+                provider: None,
+                target: Some("DIRECT".into()),
+                group: None,
+                node: None,
+                transport: Some("DIRECT".into()),
+            };
+        }
+
         let mut plan = self.policy.plan(
             destination,
             rule_network,
@@ -1039,6 +1109,73 @@ impl TunPolicy {
     }
 }
 
+fn is_game_launcher_name(value: &str) -> bool {
+    const LAUNCHERS: &[&str] = &[
+        "steam",
+        "epicgames",
+        "epicwebhelper",
+        "battle.net",
+        "blizzard",
+        "agent.exe",
+        "eadesktop",
+        "eabackgroundservice",
+        "origin",
+        "xbox",
+        "gamingservices",
+        "galaxyclient",
+        "galaxycommunication",
+        "goggalaxy",
+        "riotclient",
+        "vanguard",
+        "ubisoft",
+        "uplay",
+        "upc.exe",
+        "vkplay",
+        "rockstar",
+        "wargaming",
+        "lesta",
+        "hoyoverse",
+        "mihoyo",
+    ];
+    let lower = value.trim().to_ascii_lowercase();
+    lower == "vgc" || LAUNCHERS.iter().any(|k| lower.contains(k))
+}
+
+const TORRENT_CLIENT_PROCESSES: &[&str] = &[
+    "qbittorrent.exe",
+    "utorrent.exe",
+    "bittorrent.exe",
+    "transmission-qt.exe",
+    "transmission-daemon.exe",
+    "deluge.exe",
+    "deluged.exe",
+    "tixati.exe",
+    "biglybt.exe",
+    "vuze.exe",
+    "picotorrent.exe",
+    "webtorrent.exe",
+    "zona.exe",
+    "mediaget.exe",
+];
+
+pub(crate) fn is_torrent_client_process(name: Option<&str>) -> bool {
+    let Some(raw) = name else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    TORRENT_CLIENT_PROCESSES
+        .iter()
+        .any(|client| base.eq_ignore_ascii_case(client))
+}
+
+fn is_bittorrent_protocol(protocol: Option<&str>) -> bool {
+    protocol.is_some_and(|proto| proto.eq_ignore_ascii_case("bittorrent"))
+}
+
 const BULK_GAME_CDN_SUFFIXES: &[&str] = &[
     // Valve / Steam dedicated content depots & static media caches
     "steamcontent.com",
@@ -1069,13 +1206,33 @@ const BULK_GAME_CDN_SUFFIXES: &[&str] = &[
     // GOG dedicated content download CDNs
     "gog-cdn-l3.gog.com",
     "cdn-hw.gog.com",
+    "gog-cdn-lumen.secure2.footprint.net",
+    "gog-cdn-fastly.gog.com",
     // Riot Games dedicated patcher CDNs
     "lol.secure.dyn.riotcdn.net",
     "valorant.secure.dyn.riotcdn.net",
     "ks-foundation.dyn.riotcdn.net",
+    // VK Play dedicated game download CDNs
+    "cdn.vkplay.ru",
+    "dl.vkplay.ru",
+    // Wargaming / Lesta dedicated game download CDNs
+    "dl-wot-gc.wargaming.net",
+    "dl-wows-gc.wargaming.net",
+    "wgcdn.co",
+    "dl-wot-cdx.lesta.ru",
+    "dl-wows-cdx.lesta.ru",
+    // Rockstar Games dedicated patch & game download CDNs
+    "gamedownloads.rockstargames.com",
+    "patches.rockstargames.com",
+    // Ubisoft Connect dedicated game download CDN
+    "uplaypc-s-ubisoft.cdn.ubi.com",
+    // HoYoverse dedicated game patcher CDNs
+    "autopatchhk.yuanshen.com",
+    "autopatchos.starrails.com",
+    "autopatchos.zenlesszonezero.com",
 ];
 
-fn is_bulk_game_cdn_domain(domain: &str) -> bool {
+pub(crate) fn is_bulk_game_cdn_domain(domain: &str) -> bool {
     let host = domain.trim().trim_end_matches('.');
     if host.is_empty() {
         return false;
@@ -1237,19 +1394,45 @@ impl TunFlowRouter for TunPolicy {
         }
     }
     async fn route(&self, flow: TunRouteInput<'_>) -> TunRouteAction {
+        self.route_internal(flow, None, None).await
+    }
+    async fn route_with_protocol(
+        &self,
+        flow: TunRouteInput<'_>,
+        protocol: Option<&str>,
+    ) -> TunRouteAction {
+        self.route_internal(flow, None, protocol).await
+    }
+}
+
+impl TunPolicy {
+    async fn route_internal(
+        &self,
+        flow: TunRouteInput<'_>,
+        override_owner: Option<(ProcessIdentity, Option<String>)>,
+        sniffed_protocol: Option<&str>,
+    ) -> TunRouteAction {
         if is_non_routable_destination(flow.destination.ip(), flow.domain.is_some()) {
             return TunRouteAction::Reject;
         }
+        let is_bt_protocol = is_bittorrent_protocol(sniffed_protocol);
         match self.route_mode.load(std::sync::atomic::Ordering::Acquire) {
             2 => {
+                let owner = if override_owner.is_some() {
+                    override_owner
+                } else if flow.source.is_some()
+                    && (self.flow_meta.is_some() || self.offload.is_some())
+                {
+                    self.lookup_owner(&flow, false, false).await
+                } else {
+                    None
+                };
+                let process = owner
+                    .as_ref()
+                    .and_then(|(id, _)| sanitize_process_name(id.name()));
+                let is_torrent_flow = is_bt_protocol
+                    || is_torrent_client_process(owner.as_ref().and_then(|(id, _)| id.name()));
                 if self.flow_meta.is_some() {
-                    let process = if flow.source.is_some() {
-                        self.lookup_owner(&flow, false, false)
-                            .await
-                            .and_then(|(id, _)| sanitize_process_name(id.name()))
-                    } else {
-                        None
-                    };
                     self.record_flow_meta(
                         &flow,
                         FlowMeta {
@@ -1260,7 +1443,9 @@ impl TunFlowRouter for TunPolicy {
                         },
                     );
                 }
-                self.maybe_offload_direct(&flow);
+                if !is_torrent_flow {
+                    self.maybe_offload_direct(&flow);
+                }
                 return TunRouteAction::Outbound(DIRECT.into());
             }
             1 => {
@@ -1271,7 +1456,9 @@ impl TunFlowRouter for TunPolicy {
                         .filter(|n| !udp || !node_disables_udp(live, n))
                 {
                     if self.flow_meta.is_some() {
-                        let process = if flow.source.is_some() {
+                        let process = if let Some((id, _)) = &override_owner {
+                            sanitize_process_name(id.name())
+                        } else if flow.source.is_some() {
                             self.lookup_owner(&flow, false, false)
                                 .await
                                 .and_then(|(id, _)| sanitize_process_name(id.name()))
@@ -1300,67 +1487,74 @@ impl TunFlowRouter for TunPolicy {
             Network::Tcp => vpn_subscription::rules::Network::Tcp,
             Network::Udp => vpn_subscription::rules::Network::Udp,
         };
-        let mut cached_owner: Option<(ProcessIdentity, Option<String>)> = None;
+        let used_override = override_owner.is_some();
+        let cached_owner: Option<(ProcessIdentity, Option<String>)> = if used_override {
+            override_owner
+        } else if flow.source.is_some() && (self.has_app_rules() || !self.guard_apps_active) {
+            self.lookup_owner(&flow, false, false).await
+        } else {
+            None
+        };
+        let mut is_torrent_flow = is_bt_protocol
+            || cached_owner
+                .as_ref()
+                .is_some_and(|(id, _)| is_torrent_client_process(id.name()));
         // Priority 01: User per-application rules (instant IPC split-tunneling).
         if self.has_app_rules()
-            && flow.source.is_some()
-            && let Some((identity, svc)) = self.lookup_owner(&flow, false, false).await
+            && let Some((identity, _)) = &cached_owner
+            && let Some(matched) = self.match_app_rule(identity.name(), identity.image.as_deref())
         {
-            if let Some(matched) = self.match_app_rule(identity.name(), identity.image.as_deref()) {
-                let rule_label = format_app_rule_label(&matched.app);
-                let process = sanitize_process_name(identity.name());
-                if matched.target.eq_ignore_ascii_case("DIRECT") {
-                    if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
-                        self.maybe_offload_direct(&flow);
+            let rule_label = format_app_rule_label(&matched.app);
+            let process = sanitize_process_name(identity.name());
+            if matched.target.eq_ignore_ascii_case("DIRECT") {
+                if !is_torrent_flow && self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                    self.maybe_offload_direct(&flow);
+                }
+                self.record_flow_meta(
+                    &flow,
+                    FlowMeta {
+                        process,
+                        rule_line: None,
+                        rule: Some(rule_label),
+                        target: Some("DIRECT".into()),
+                    },
+                );
+                return TunRouteAction::Outbound(DIRECT.into());
+            }
+            if matched.target.eq_ignore_ascii_case("REJECT") {
+                return TunRouteAction::Reject;
+            }
+            if let FlowPolicy::Live(live) = &self.policy {
+                let udp = flow.network == Network::Udp;
+                let resolve = |require_udp: bool| {
+                    if matched.target.eq_ignore_ascii_case("AUTO")
+                        || matched.target.eq_ignore_ascii_case("PROXY")
+                    {
+                        live.primary_node(require_udp)
+                    } else {
+                        live.resolve_target(&matched.target, require_udp)
+                            .or_else(|| live.primary_node(require_udp))
                     }
+                };
+                if let Some(node) = resolve(udp).filter(|n| !udp || !node_disables_udp(live, n)) {
                     self.record_flow_meta(
                         &flow,
                         FlowMeta {
                             process,
                             rule_line: None,
                             rule: Some(rule_label),
-                            target: Some("DIRECT".into()),
+                            target: Some(node.clone()),
                         },
                     );
-                    return TunRouteAction::Outbound(DIRECT.into());
+                    return TunRouteAction::Outbound(node_tag(&node));
                 }
-                if matched.target.eq_ignore_ascii_case("REJECT") {
+                if udp && resolve(false).is_some() {
+                    // Fast-reject UDP (including QUIC UDP/443) when the matched proxy target
+                    // does not support UDP, so browsers fall back to TCP/443 immediately
+                    // instead of stalling or falling through to DIRECT rules.
                     return TunRouteAction::Reject;
                 }
-                if let FlowPolicy::Live(live) = &self.policy {
-                    let udp = flow.network == Network::Udp;
-                    let resolve = |require_udp: bool| {
-                        if matched.target.eq_ignore_ascii_case("AUTO")
-                            || matched.target.eq_ignore_ascii_case("PROXY")
-                        {
-                            live.primary_node(require_udp)
-                        } else {
-                            live.resolve_target(&matched.target, require_udp)
-                                .or_else(|| live.primary_node(require_udp))
-                        }
-                    };
-                    if let Some(node) = resolve(udp).filter(|n| !udp || !node_disables_udp(live, n))
-                    {
-                        self.record_flow_meta(
-                            &flow,
-                            FlowMeta {
-                                process,
-                                rule_line: None,
-                                rule: Some(rule_label),
-                                target: Some(node.clone()),
-                            },
-                        );
-                        return TunRouteAction::Outbound(node_tag(&node));
-                    }
-                    if udp && resolve(false).is_some() {
-                        // Fast-reject UDP (including QUIC UDP/443) when the matched proxy target
-                        // does not support UDP, so browsers fall back to TCP/443 immediately
-                        // instead of stalling or falling through to DIRECT rules.
-                        return TunRouteAction::Reject;
-                    }
-                }
             }
-            cached_owner = Some((identity, svc));
         }
         // Priority 02: User service / domain overrides.
         if let Some(matched) = self.match_domain_rule(flow.domain) {
@@ -1375,7 +1569,7 @@ impl TunFlowRouter for TunPolicy {
                 None
             };
             if matched.target.eq_ignore_ascii_case("DIRECT") {
-                if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                if !is_torrent_flow && self.can_offload_bulk_cdn_direct(&flow, rule_network) {
                     self.maybe_offload_direct(&flow);
                 }
                 self.record_flow_meta(
@@ -1421,6 +1615,30 @@ impl TunFlowRouter for TunPolicy {
                 }
             }
         }
+        // Priority 02b: Automatic torrent / P2P DIRECT bypass in Rule mode when no explicit
+        // AppRule or DomainRule overrides it and kill-switch guard_apps are inactive.
+        // CRITICAL: Never install `/32` kernel offload routes for P2P / torrent flows so
+        // thousands of random peer IPs never pollute Windows routes or evict Steam CDN slots.
+        if !self.guard_apps_active && is_torrent_flow {
+            let process = cached_owner
+                .as_ref()
+                .and_then(|(id, _)| sanitize_process_name(id.name()));
+            let rule_label = if is_bt_protocol {
+                "Torrent Bypass (BitTorrent)"
+            } else {
+                "Torrent Bypass"
+            };
+            self.record_flow_meta(
+                &flow,
+                FlowMeta {
+                    process,
+                    rule_line: None,
+                    rule: Some(rule_label.into()),
+                    target: Some("DIRECT".into()),
+                },
+            );
+            return TunRouteAction::Outbound(DIRECT.into());
+        }
         let mut plan = self.policy.plan(
             flow.destination,
             rule_network,
@@ -1434,17 +1652,29 @@ impl TunFlowRouter for TunPolicy {
         let needs_process_for_policy = gaming
             || !self.services.is_empty()
             || matches!(plan.egress, Egress::Reject("rule_needs_process"));
-        let mut process = None;
+        let mut process = cached_owner
+            .as_ref()
+            .and_then(|(id, _)| sanitize_process_name(id.name()));
         if needs_process_for_policy {
             let strict_owner = gaming || !self.services.is_empty();
-            let (identity, service) = match self
-                .lookup_owner(&flow, strict_owner, !self.services.is_empty())
-                .await
+            let (identity, service) = if used_override {
+                cached_owner.clone().unwrap_or_default()
+            } else if !strict_owner
+                && self.services.is_empty()
+                && let Some(pair) = cached_owner.as_ref()
             {
-                Some(pair) => pair,
-                None if strict_owner => return TunRouteAction::Reject,
-                None => Default::default(),
+                pair.clone()
+            } else {
+                match self
+                    .lookup_owner(&flow, strict_owner, !self.services.is_empty())
+                    .await
+                {
+                    Some(pair) => pair,
+                    None if strict_owner => return TunRouteAction::Reject,
+                    None => Default::default(),
+                }
             };
+            is_torrent_flow |= is_torrent_client_process(identity.name());
             process = sanitize_process_name(identity.name());
             plan = self.policy.plan_resolved(
                 flow.destination,
@@ -1495,7 +1725,7 @@ impl TunFlowRouter for TunPolicy {
                         .as_deref()
                         .is_some_and(|image| self.matches_gaming_path(image))
                 {
-                    if self.can_offload_bulk_cdn_direct(&flow, rule_network) {
+                    if !is_torrent_flow && self.can_offload_bulk_cdn_direct(&flow, rule_network) {
                         self.maybe_offload_direct(&flow);
                     }
                     self.record_flow_meta(
@@ -1513,14 +1743,15 @@ impl TunFlowRouter for TunPolicy {
         }
         let action = match plan.egress {
             Egress::Direct => {
-                // Install global `/32` / `/128` host offload routes only for:
+                // Install global `/32` / `/128` host offload routes only for non-torrent flows:
                 // 1. Pure destination-IP rules (`IP-CIDR`, `IP-CIDR6`, `GEOIP`, `IP-ASN`,
                 //    `RULE-SET` with `behavior: ipcidr`) when no `guard_apps` or non-`DIRECT`
                 //    per-app/service rules could conflict.
                 // 2. Dedicated bulk game-download CDNs (`*.steamcontent.com`, etc.) whose
-                //    resolved IP is NOT a shared Anycast CDN and NOT proxied by IP policy.
-                if (plan.pure_ip_rule && self.can_offload_pure_ip_direct())
-                    || self.can_offload_bulk_cdn_direct(&flow, rule_network)
+                //    resolved IP is NOT a shared Anycast CDN and NOT proxied by an explicit IP rule.
+                if !is_torrent_flow
+                    && ((plan.pure_ip_rule && self.can_offload_pure_ip_direct())
+                        || self.can_offload_bulk_cdn_direct(&flow, rule_network))
                 {
                     self.maybe_offload_direct(&flow);
                 }
@@ -1542,7 +1773,7 @@ impl TunFlowRouter for TunPolicy {
             Egress::Reject(_) => TunRouteAction::Reject,
         };
         if matches!(action, TunRouteAction::Outbound(_)) && self.flow_meta.is_some() {
-            if !needs_process_for_policy && flow.source.is_some() {
+            if !needs_process_for_policy && cached_owner.is_none() && flow.source.is_some() {
                 process = self
                     .lookup_owner(&flow, false, false)
                     .await
@@ -3412,5 +3643,502 @@ rules:
         assert!(
             matches!(udp_allowed, TunRouteAction::Outbound(tag) if tag == node_tag("node-udp"))
         );
+    }
+
+    #[tokio::test]
+    async fn unrelated_non_direct_service_rules_allow_bulk_game_cdn_offload_while_launcher_global_and_guard_block_it()
+     {
+        use crate::network::offload::{KernelOffloadManager, MockOffloadBackend};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+  - {name: DirectGroup, type: select, proxies: [DIRECT, node-a]}
+rules:
+  - MATCH,DirectGroup
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock,
+            Some((10, "192.168.1.1".parse().unwrap())),
+            None,
+            std::collections::HashSet::new(),
+        ));
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let gaming = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app_rules = Arc::new(std::sync::RwLock::new(Vec::<vpn_ipc::AppRule>::new()));
+        let domain_rules = Arc::new(std::sync::RwLock::new(vec![
+            vpn_ipc::DomainRule {
+                service: "Discord".into(),
+                suffix: "discord.com".into(),
+                target: "Proxy".into(),
+            },
+            vpn_ipc::DomainRule {
+                service: "YouTube".into(),
+                suffix: "youtube.com".into(),
+                target: "Proxy".into(),
+            },
+            vpn_ipc::DomainRule {
+                service: "ChatGPT".into(),
+                suffix: "openai.com".into(),
+                target: "Proxy".into(),
+            },
+        ]));
+
+        // 1. Unrelated non-DIRECT service rules (Discord, YouTube, Telegram, OpenAI, Instagram)
+        //    MUST NOT block dedicated Steam / bulk game CDN /32 offload.
+        let mut unrelated_services = BTreeMap::new();
+        unrelated_services.insert("Discord".into(), "Proxy".into());
+        unrelated_services.insert("YouTube".into(), "Proxy".into());
+        unrelated_services.insert("Telegram".into(), "Proxy".into());
+        unrelated_services.insert("OpenAI".into(), "Proxy".into());
+        unrelated_services.insert("Instagram".into(), "Proxy".into());
+        let cfg = TunPolicyConfig {
+            profile: PathBuf::from("unused.yaml"),
+            profiles: BTreeMap::new(),
+            selections: None,
+            provider_cache: None,
+            mrs: BTreeMap::new(),
+            import_dns: false,
+            subscription_source: None,
+            refresh_seconds: None,
+            gaming_apps: vec![],
+            services: unrelated_services,
+            domain_rules: vec![],
+            app_rules: vec![],
+        };
+        let policy = TunPolicy::new(live.clone())
+            .applications(&cfg, gaming.clone())
+            .domain_rules(domain_rules.clone())
+            .app_rules(app_rules.clone())
+            .route_mode(route_mode.clone())
+            .kernel_offload(Some(mgr.clone()));
+
+        assert!(policy.real_dns("cache1-ams1.steamcontent.com"));
+        let valve_ip: IpAddr = "155.133.248.34".parse().unwrap();
+        let steam_owner = (
+            ProcessIdentity {
+                image: Some(r"C:\Program Files (x86)\Steam\steam.exe".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        let action = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(valve_ip, 443),
+                    domain: Some("cache1-ams1.steamcontent.com"),
+                    ip: Some(valve_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(steam_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(mgr.contains(valve_ip));
+
+        // 2. Shared Anycast CDN IP is STILL refused even when unrelated services are active.
+        let cf_ip: IpAddr = "104.16.132.229".parse().unwrap();
+        let _ = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(cf_ip, 443),
+                    domain: Some("cloudflare.steamcontent.com"),
+                    ip: Some(cf_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(steam_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(!mgr.contains(cf_ip));
+
+        // 3. Explicit game-launcher service rule (e.g. "Steam Client Service" -> Proxy)
+        //    DOES block bulk game CDN offload.
+        mgr.clear_all();
+        let mut steam_service_cfg = cfg.clone();
+        steam_service_cfg
+            .services
+            .insert("Steam Client Service".into(), "Proxy".into());
+        let blocked_svc_policy = TunPolicy::new(live.clone())
+            .applications(&steam_service_cfg, gaming.clone())
+            .domain_rules(domain_rules.clone())
+            .app_rules(app_rules.clone())
+            .route_mode(route_mode.clone())
+            .kernel_offload(Some(mgr.clone()));
+        assert!(!blocked_svc_policy.real_dns("cache2-ams1.steamcontent.com"));
+        let valve_ip2: IpAddr = "155.133.248.35".parse().unwrap();
+        let _ = blocked_svc_policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(valve_ip2, 443),
+                    domain: Some("cache2-ams1.steamcontent.com"),
+                    ip: Some(valve_ip2),
+                    source: None,
+                    listener: None,
+                },
+                Some(steam_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(!mgr.contains(valve_ip2));
+
+        // 4. Explicit `steam.exe -> Proxy` app rule blocks bulk game CDN offload.
+        mgr.clear_all();
+        app_rules.write().unwrap().push(vpn_ipc::AppRule {
+            app: "steam.exe".into(),
+            target: "node-a".into(),
+        });
+        assert!(!policy.real_dns("cache3-ams1.steamcontent.com"));
+        assert_eq!(
+            policy.on_dns_resolved("cache3-ams1.steamcontent.com", &[valve_ip2]),
+            0
+        );
+        assert!(!mgr.contains(valve_ip2));
+
+        // 5. Global mode blocks bulk game CDN offload.
+        app_rules.write().unwrap().clear();
+        route_mode.store(1, Ordering::Release);
+        assert!(!policy.real_dns("cache4-ams1.steamcontent.com"));
+        assert_eq!(
+            policy.on_dns_resolved("cache4-ams1.steamcontent.com", &[valve_ip2]),
+            0
+        );
+        assert!(!mgr.contains(valve_ip2));
+
+        // 6. guard_apps kill-switch blocks bulk game CDN offload.
+        route_mode.store(0, Ordering::Release);
+        let guarded = TunPolicy::new(live)
+            .applications(&cfg, gaming)
+            .domain_rules(domain_rules)
+            .app_rules(app_rules)
+            .route_mode(route_mode)
+            .kernel_offload(Some(mgr.clone()))
+            .guard_apps_active(true);
+        assert!(!guarded.real_dns("cache5-ams1.steamcontent.com"));
+        assert_eq!(
+            guarded.on_dns_resolved("cache5-ams1.steamcontent.com", &[valve_ip2]),
+            0
+        );
+        assert!(!mgr.contains(valve_ip2));
+    }
+
+    #[test]
+    fn dns_pre_offload_installs_dedicated_game_cdns_and_refuses_anycast_and_proxied_ips() {
+        use crate::network::offload::{KernelOffloadManager, MockOffloadBackend};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+rules:
+  - IP-CIDR,66.22.196.0/24,Proxy,no-resolve
+  - DOMAIN-SUFFIX,steamcontent.com,DIRECT
+  - DOMAIN-SUFFIX,cdn.vkplay.ru,DIRECT
+  - DOMAIN-SUFFIX,wgcdn.co,DIRECT
+  - DOMAIN-SUFFIX,gamedownloads.rockstargames.com,DIRECT
+  - DOMAIN-SUFFIX,uplaypc-s-ubisoft.cdn.ubi.com,DIRECT
+  - DOMAIN-SUFFIX,autopatchhk.yuanshen.com,DIRECT
+  - DOMAIN-SUFFIX,gog-cdn-lumen.secure2.footprint.net,DIRECT
+  - DOMAIN-SUFFIX,gog-cdn-fastly.gog.com,DIRECT
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock,
+            Some((10, "192.168.1.1".parse().unwrap())),
+            Some((10, "fe80::1".parse().unwrap())),
+            std::collections::HashSet::new(),
+        ));
+        let policy = TunPolicy::new(live).kernel_offload(Some(mgr.clone()));
+
+        // Steam CDN: non-Anycast Valve IPv4 + IPv6 pre-offload, while Cloudflare Anycast
+        // and explicitly proxied Discord voice IP are refused.
+        let valve_v4: IpAddr = "155.133.248.40".parse().unwrap();
+        let valve_v6: IpAddr = "2a01:bc80:2:100::40".parse().unwrap();
+        let cf_v4: IpAddr = "104.16.132.229".parse().unwrap();
+        let cf_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let fastly_v4: IpAddr = "151.101.65.140".parse().unwrap();
+        let proxied_ip: IpAddr = "66.22.196.15".parse().unwrap();
+
+        let installed = policy.on_dns_resolved(
+            "cache9-ams1.steamcontent.com",
+            &[valve_v4, cf_v4, cf_v6, proxied_ip, valve_v6],
+        );
+        assert_eq!(installed, 2);
+        assert!(mgr.contains(valve_v4));
+        assert!(mgr.contains(valve_v6));
+        assert!(!mgr.contains(cf_v4));
+        assert!(!mgr.contains(cf_v6));
+        assert!(!mgr.contains(proxied_ip));
+
+        // Expanded dedicated game download CDNs pre-offload dedicated IPs and reject Fastly Anycast.
+        let expanded_cases: [(&str, &str); 6] = [
+            ("cdn.vkplay.ru", "95.163.248.10"),
+            ("edge1.wgcdn.co", "92.223.124.10"),
+            ("gamedownloads.rockstargames.com", "192.81.241.10"),
+            ("uplaypc-s-ubisoft.cdn.ubi.com", "203.132.26.10"),
+            ("autopatchhk.yuanshen.com", "47.246.19.10"),
+            ("gog-cdn-lumen.secure2.footprint.net", "4.26.42.10"),
+        ];
+        for (domain, ip_raw) in expanded_cases {
+            assert!(
+                is_bulk_game_cdn_domain(domain),
+                "expected bulk CDN: {domain}"
+            );
+            let ip: IpAddr = ip_raw.parse().unwrap();
+            assert_eq!(policy.on_dns_resolved(domain, &[ip]), 1, "domain={domain}");
+            assert!(mgr.contains(ip));
+        }
+
+        // GOG Fastly hostname resolves to Fastly Anycast -> MUST NOT offload.
+        assert!(is_bulk_game_cdn_domain("gog-cdn-fastly.gog.com"));
+        assert_eq!(
+            policy.on_dns_resolved("gog-cdn-fastly.gog.com", &[fastly_v4]),
+            0
+        );
+        assert!(!mgr.contains(fastly_v4));
+
+        // Non-CDN domain MUST NOT pre-offload even on non-Anycast IP.
+        let other_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        assert_eq!(policy.on_dns_resolved("example.com", &[other_ip]), 0);
+        assert!(!mgr.contains(other_ip));
+    }
+
+    #[tokio::test]
+    async fn torrent_clients_and_bittorrent_protocol_bypass_direct_without_offload_and_respect_overrides()
+     {
+        use crate::network::offload::{KernelOffloadManager, MockOffloadBackend};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+rules:
+  - IP-CIDR,198.51.100.0/24,DIRECT,no-resolve
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let live = Arc::new(LivePolicy::bootstrap(&source, None).unwrap());
+        live.publish(source.rules(&BTreeMap::new()).unwrap(), 1);
+
+        let mock = Arc::new(MockOffloadBackend::new());
+        let mgr = Arc::new(KernelOffloadManager::with_backend(
+            mock,
+            Some((10, "192.168.1.1".parse().unwrap())),
+            None,
+            std::collections::HashSet::new(),
+        ));
+        let route_mode = Arc::new(AtomicU8::new(0));
+        let app_rules = Arc::new(std::sync::RwLock::new(Vec::<vpn_ipc::AppRule>::new()));
+        let store = Arc::new(FlowMetaStore::default());
+        let policy = TunPolicy::new(live.clone())
+            .route_mode(route_mode.clone())
+            .app_rules(app_rules.clone())
+            .flow_meta(store.clone())
+            .kernel_offload(Some(mgr.clone()));
+
+        for proc_name in [
+            "qbittorrent.exe",
+            r"C:\Program Files\qBittorrent\qBittorrent.exe",
+            "utorrent.exe",
+            "bittorrent.exe",
+            "transmission-qt.exe",
+            "transmission-daemon.exe",
+            "deluge.exe",
+            "deluged.exe",
+            "tixati.exe",
+            "biglybt.exe",
+            "vuze.exe",
+            "picotorrent.exe",
+            "webtorrent.exe",
+            "zona.exe",
+            "mediaget.exe",
+        ] {
+            assert!(
+                is_torrent_client_process(Some(proc_name)),
+                "must detect torrent client: {proc_name}"
+            );
+        }
+        assert!(!is_torrent_client_process(Some("chrome.exe")));
+        assert!(!is_torrent_client_process(Some("steam.exe")));
+        assert!(!is_torrent_client_process(None));
+
+        let peer_ip: IpAddr = "185.20.40.80".parse().unwrap();
+        let direct_cidr_peer: IpAddr = "198.51.100.42".parse().unwrap();
+        let qbit_owner = (
+            ProcessIdentity {
+                image: Some(r"C:\Program Files\qBittorrent\qbittorrent.exe".into()),
+                ..Default::default()
+            },
+            None,
+        );
+
+        // 1. qbittorrent.exe routes DIRECT by default in Rule mode and NEVER installs /32 offload.
+        let action = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(peer_ip, 51413),
+                    domain: None,
+                    ip: Some(peer_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(qbit_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(matches!(action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(peer_ip));
+        let meta = store.lookup(true, "185.20.40.80", 51413).unwrap();
+        assert_eq!(meta.rule.as_deref(), Some("Torrent Bypass"));
+        assert_eq!(meta.target.as_deref(), Some("DIRECT"));
+
+        // ExplainRoute agrees with live routing for qbittorrent.exe in Rule mode.
+        let explained = policy.explain(Some("185.20.40.80"), Some("qbittorrent.exe"), 51413, true);
+        assert_eq!(explained.rule.as_deref(), Some("Torrent Bypass"));
+        assert_eq!(explained.target.as_deref(), Some("DIRECT"));
+
+        // 2. Sniffed `bittorrent` protocol routes DIRECT in Rule mode without installing /32 offload.
+        let bt_peer: IpAddr = "185.20.40.81".parse().unwrap();
+        let bt_action = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(bt_peer, 6881),
+                    domain: None,
+                    ip: Some(bt_peer),
+                    source: None,
+                    listener: None,
+                },
+                None,
+                Some("bittorrent"),
+            )
+            .await;
+        assert!(matches!(bt_action, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(bt_peer));
+        let bt_meta = store.lookup(true, "185.20.40.81", 6881).unwrap();
+        assert_eq!(bt_meta.rule.as_deref(), Some("Torrent Bypass (BitTorrent)"));
+
+        // Even when a torrent client hits a pure IP-CIDR DIRECT rule or Direct mode,
+        // it MUST NOT install /32 offload routes.
+        route_mode.store(2, Ordering::Release);
+        let direct_mode_qbit = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Udp,
+                    destination: SocketAddr::new(direct_cidr_peer, 51413),
+                    domain: None,
+                    ip: Some(direct_cidr_peer),
+                    source: None,
+                    listener: None,
+                },
+                Some(qbit_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(matches!(direct_mode_qbit, TunRouteAction::Outbound(tag) if tag == DIRECT));
+        assert!(!mgr.contains(direct_cidr_peer));
+
+        // 3. Explicit user override `qbittorrent.exe -> node-a` routes via VPN in Rule mode.
+        route_mode.store(0, Ordering::Release);
+        app_rules.write().unwrap().push(vpn_ipc::AppRule {
+            app: "qbittorrent.exe".into(),
+            target: "node-a".into(),
+        });
+        let forced_vpn = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(peer_ip, 51413),
+                    domain: None,
+                    ip: Some(peer_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(qbit_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(matches!(forced_vpn, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+        let explained_override =
+            policy.explain(Some("185.20.40.80"), Some("qbittorrent.exe"), 51413, true);
+        assert_eq!(explained_override.node.as_deref(), Some("node-a"));
+
+        // 4. Global mode routes qbittorrent.exe and sniffed bittorrent through VPN.
+        app_rules.write().unwrap().clear();
+        route_mode.store(1, Ordering::Release);
+        let global_qbit = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(peer_ip, 51413),
+                    domain: None,
+                    ip: Some(peer_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(qbit_owner.clone()),
+                None,
+            )
+            .await;
+        assert!(matches!(global_qbit, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+        let global_bt = policy
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(bt_peer, 6881),
+                    domain: None,
+                    ip: Some(bt_peer),
+                    source: None,
+                    listener: None,
+                },
+                None,
+                Some("bittorrent"),
+            )
+            .await;
+        assert!(matches!(global_bt, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+
+        // 5. guard_apps kill-switch disables automatic torrent DIRECT bypass in Rule mode.
+        route_mode.store(0, Ordering::Release);
+        let guarded = TunPolicy::new(live)
+            .route_mode(route_mode)
+            .kernel_offload(Some(mgr.clone()))
+            .guard_apps_active(true);
+        let guarded_qbit = guarded
+            .route_internal(
+                TunRouteInput {
+                    network: Network::Tcp,
+                    destination: SocketAddr::new(peer_ip, 51413),
+                    domain: None,
+                    ip: Some(peer_ip),
+                    source: None,
+                    listener: None,
+                },
+                Some(qbit_owner),
+                None,
+            )
+            .await;
+        assert!(matches!(guarded_qbit, TunRouteAction::Outbound(tag) if tag == node_tag("node-a")));
+        assert!(!mgr.contains(peer_ip));
     }
 }

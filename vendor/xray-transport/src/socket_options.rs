@@ -41,6 +41,89 @@ pub(crate) fn apply_default_tcp_keepalive(stream: &tokio::net::TcpStream) {
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&params);
 }
 
+/// Win32 `SIO_TCP_INITIAL_RTO` (`_WSAIOW(IOC_VENDOR, 17)` = `0x98000011`) ioctl
+/// control code for configuring initial TCP SYN retransmission timeout and
+/// maximum SYN retransmissions before `connect()`.
+#[cfg(windows)]
+pub(crate) const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+
+/// Initial SYN retransmission timeout in milliseconds (300 ms) applied to
+/// Windows outbound TCP connect sockets so a dropped first SYN recovers in
+/// under 1 second instead of Windows' default 3s / 6s / 12s backoff.
+#[cfg(windows)]
+pub(crate) const DEFAULT_WINDOWS_TCP_INITIAL_RTO_MS: u16 = 300;
+
+/// Maximum SYN retransmissions (`3`) paired with
+/// [`DEFAULT_WINDOWS_TCP_INITIAL_RTO_MS`] on Windows outbound TCP sockets.
+#[cfg(windows)]
+pub(crate) const DEFAULT_WINDOWS_TCP_MAX_SYN_RETRANSMISSIONS: u8 = 3;
+
+/// Win32 `TCP_INITIAL_RTO_PARAMETERS` (`<mstcpip.h>`).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpInitialRtoParameters {
+    pub(crate) rtt: u16,
+    pub(crate) max_syn_retransmissions: u8,
+}
+
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAIoctl(
+        s: usize,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const std::ffi::c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut std::ffi::c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut std::ffi::c_void,
+        lp_completion_routine: *const std::ffi::c_void,
+    ) -> i32;
+    fn WSAGetLastError() -> i32;
+}
+
+/// Applies Win32 `SIO_TCP_INITIAL_RTO` (`rtt = 300 ms`,
+/// `max_syn_retransmissions = 3`) to an unconnected Windows TCP socket.
+///
+/// Must be called BEFORE `connect()`. Callers should treat errors as
+/// best-effort and never fail an outbound dial if the host OS rejects the
+/// ioctl.
+#[cfg(windows)]
+pub(crate) fn apply_windows_tcp_initial_rto<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+) -> io::Result<()> {
+    let params = TcpInitialRtoParameters {
+        rtt: DEFAULT_WINDOWS_TCP_INITIAL_RTO_MS,
+        max_syn_retransmissions: DEFAULT_WINDOWS_TCP_MAX_SYN_RETRANSMISSIONS,
+    };
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `socket.as_raw_socket()` is a live Winsock handle owned by the
+    // caller for the duration of this synchronous `WSAIoctl` call; `params` and
+    // `bytes_returned` are stack-allocated with exact sizes and valid alignment.
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_TCP_INITIAL_RTO,
+            (&params as *const TcpInitialRtoParameters).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<TcpInitialRtoParameters>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error.
+        let code = unsafe { WSAGetLastError() };
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
 /// The socket-level part of one outbound's `sockopt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SocketOptions {
@@ -1250,5 +1333,57 @@ mod tests {
         let err = invalid.apply(handle(&tcp), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         invalid.apply(handle(&udp), None).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sio_tcp_initial_rto_layout_and_loopback_connect_succeed() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Verify exact Win32 ABI layout of TCP_INITIAL_RTO_PARAMETERS (<mstcpip.h>).
+        assert_eq!(SIO_TCP_INITIAL_RTO, 0x9800_0011);
+        assert_eq!(std::mem::size_of::<TcpInitialRtoParameters>(), 4);
+        assert_eq!(std::mem::align_of::<TcpInitialRtoParameters>(), 2);
+        assert_eq!(DEFAULT_WINDOWS_TCP_INITIAL_RTO_MS, 300);
+        assert_eq!(DEFAULT_WINDOWS_TCP_MAX_SYN_RETRANSMISSIONS, 3);
+
+        // Succeeds on unconnected IPv4 and IPv6 tokio TcpSockets and socket2::Socket.
+        let v4_sock2 = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("socket2 IPv4 TCP");
+        apply_windows_tcp_initial_rto(&v4_sock2)
+            .expect("SIO_TCP_INITIAL_RTO on unconnected socket2 IPv4 TCP");
+
+        let v6_socket = tokio::net::TcpSocket::new_v6().expect("tokio IPv6 TcpSocket");
+        apply_windows_tcp_initial_rto(&v6_socket)
+            .expect("SIO_TCP_INITIAL_RTO on unconnected IPv6 TcpSocket");
+
+        // Configure SIO_TCP_INITIAL_RTO before connect() on a real loopback TcpSocket.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.expect("accept loopback");
+            let mut buf = [0u8; 4];
+            server.read_exact(&mut buf).await.expect("read ping");
+            assert_eq!(&buf, b"rto!");
+            server.write_all(b"ok").await.expect("write ack");
+        });
+
+        let v4_socket = tokio::net::TcpSocket::new_v4().expect("tokio IPv4 TcpSocket");
+        apply_windows_tcp_initial_rto(&v4_socket)
+            .expect("SIO_TCP_INITIAL_RTO on unconnected IPv4 TcpSocket");
+        let mut client = v4_socket.connect(addr).await.expect("connect loopback");
+        client.write_all(b"rto!").await.expect("write ping");
+        let mut ack = [0u8; 2];
+        client.read_exact(&mut ack).await.expect("read ack");
+        assert_eq!(&ack, b"ok");
+        accept_task.await.unwrap();
     }
 }

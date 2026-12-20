@@ -54,8 +54,21 @@ pub trait TunFlowRouter: Send + Sync + 'static {
     }
 
     async fn route(&self, input: TunRouteInput<'_>) -> TunRouteAction;
+
+    /// Optional hook receiving the sniffed application protocol (e.g. `"http"`, `"tls"`, `"bittorrent"`).
+    async fn route_with_protocol(
+        &self,
+        input: TunRouteInput<'_>,
+        _protocol: Option<&str>,
+    ) -> TunRouteAction {
+        self.route(input).await
+    }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flow routing preserves source, original destination, sniffed protocol, and resolved targets"
+)]
 pub(crate) async fn select(
     router: &dyn TunFlowRouter,
     source: Option<SocketAddr>,
@@ -63,6 +76,7 @@ pub(crate) async fn select(
     target: &Target,
     dial: &mut Target,
     real_ip: Option<IpAddr>,
+    protocol: Option<&str>,
     resolver: &dyn DnsResolver,
 ) -> Option<String> {
     select_flow(
@@ -73,6 +87,7 @@ pub(crate) async fn select(
         target,
         dial,
         real_ip,
+        protocol,
         resolver,
     )
     .await
@@ -80,7 +95,7 @@ pub(crate) async fn select(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "flow routing preserves source, listener, original destination, and sniffed targets"
+    reason = "flow routing preserves source, listener, original destination, sniffed protocol, and targets"
 )]
 async fn select_flow(
     router: &dyn TunFlowRouter,
@@ -90,6 +105,7 @@ async fn select_flow(
     target: &Target,
     dial: &mut Target,
     real_ip: Option<IpAddr>,
+    protocol: Option<&str>,
     resolver: &dyn DnsResolver,
 ) -> Option<String> {
     let domain = match &target.addr {
@@ -109,7 +125,7 @@ async fn select_flow(
         ip,
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        match router.route(input).await {
+        match router.route_with_protocol(input, protocol).await {
             TunRouteAction::Outbound(tag) => Some(tag),
             TunRouteAction::Resolve if input.ip.is_none() => {
                 let ip = resolver
@@ -118,7 +134,7 @@ async fn select_flow(
                     .ok()?
                     .ip();
                 input.ip = Some(ip);
-                match router.route(input).await {
+                match router.route_with_protocol(input, protocol).await {
                     TunRouteAction::Outbound(tag) => {
                         dial.addr = TargetAddr::Ip(ip);
                         Some(tag)
@@ -181,6 +197,7 @@ pub(crate) async fn select_listener(
         target,
         dial,
         real_ip,
+        route.protocol,
         dns.destination.as_ref(),
     )
     .await
@@ -217,6 +234,7 @@ pub(crate) async fn select_udp_listener(
         target,
         dial,
         real_ip,
+        route.protocol,
         dns.destination.as_ref(),
     )
     .await

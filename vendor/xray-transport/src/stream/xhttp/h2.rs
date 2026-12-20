@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 
@@ -22,6 +22,7 @@ use h2::{FlowControl, Ping, PingPong, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Method, Request, StatusCode};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
@@ -153,6 +154,35 @@ fn adaptive_upload_chunk_bytes(remaining: usize, current_capacity: usize) -> usi
 /// x/net/http2's default `Transport.PingTimeout`.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Duration without inbound socket progress while an HTTP/2 connection has
+/// active in-flight stream work before firing a rapid stall-probe PING.
+pub const STALL_PROBE_IDLE: Duration = Duration::from_secs(4);
+
+/// Tight PING ACK timeout for an active in-flight stall probe. Exceeding this
+/// marks the connection unhealthy and tears it down immediately instead of
+/// hanging behind idle keepalive timings (e.g. ISP/DPI 16 KiB blackholes).
+pub const STALL_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Upper bound on backoff between consecutive stall probes when a live peer
+/// keeps answering PINGs on a legitimately quiet long-lived stream.
+const MAX_STALL_PROBE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Tunable timings for the active in-flight H2 stall watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct H2StallWatchdogConfig {
+    pub(crate) probe_idle: Duration,
+    pub(crate) ping_timeout: Duration,
+}
+
+impl Default for H2StallWatchdogConfig {
+    fn default() -> Self {
+        Self {
+            probe_idle: STALL_PROBE_IDLE,
+            ping_timeout: STALL_PING_TIMEOUT,
+        }
+    }
+}
+
 /// HTTP/2 connection, request, and response failures.
 #[derive(Debug, Error)]
 pub enum H2Error {
@@ -201,6 +231,7 @@ impl H2Error {
 pub struct H2Client {
     send_request: SendRequest<Bytes>,
     driver: Arc<H2ConnectionDriver>,
+    activity: Arc<H2ActivityState>,
     /// Where responses count the DATA they read, for an adaptive window.
     bdp: Option<Arc<BdpSampler>>,
 }
@@ -211,13 +242,19 @@ struct H2ConnectionDriver {
 }
 
 impl H2Client {
-    /// Whether the connection driver is still running.
+    /// Whether the connection driver is still running and healthy.
     ///
-    /// A graceful GOAWAY completes the driver successfully but still makes
-    /// the connection unusable, so completion rather than failure is the
-    /// retirement signal.
+    /// A graceful GOAWAY completes the driver successfully, and a failed active
+    /// stall-probe marks the connection unhealthy immediately, so either signal
+    /// retires the connection for pooled callers.
     pub fn is_live(&self) -> bool {
-        !self.driver.task.is_finished()
+        !self.driver.task.is_finished() && !self.activity.is_unhealthy()
+    }
+
+    /// Whether the active stall watchdog poisoned this connection after an
+    /// unanswered in-flight stall probe.
+    pub fn is_unhealthy(&self) -> bool {
+        self.activity.is_unhealthy()
     }
 
     /// The peer's currently advertised concurrent request-stream limit.
@@ -305,9 +342,14 @@ impl H2Client {
             .map_err(|source| protocol_error("request HEADERS could not be sent", source))?;
 
         let shared = Arc::new(SharedSend::new(send, end_on_headers));
+        let stream_guard = self.activity.enter_active_stream();
+        let pending_guard = self.activity.enter_pending_response();
+        self.activity.mark_app_tx();
         Ok((
             H2Upload {
                 shared: Arc::clone(&shared),
+                activity: Arc::clone(&self.activity),
+                stream_guard: (!end_on_headers).then(|| Arc::clone(&stream_guard)),
             },
             H2PendingResponse {
                 response: Some(response),
@@ -315,6 +357,9 @@ impl H2Client {
                 response_is_bodyless,
                 cancel_on_drop: true,
                 bdp: self.bdp.clone(),
+                activity: Arc::clone(&self.activity),
+                stream_guard: Some(stream_guard),
+                pending_guard: Some(pending_guard),
             },
         ))
     }
@@ -354,16 +399,33 @@ pub async fn connect_h2_with_receive_window(
 /// 16 MiB. An adaptive window grows as grpc-go's BDP estimator grows one
 /// (see `crate::stream::h2_bdp`).
 pub async fn connect_h2_with_window(
+    io: BoxedTransportStream,
+    read_idle: Option<Duration>,
+    window: H2ReceiveWindow,
+) -> Result<H2Client, H2Error> {
+    connect_h2_with_options(
+        io,
+        read_idle,
+        window,
+        Some(H2StallWatchdogConfig::default()),
+    )
+    .await
+}
+
+/// Opens H2 with explicit receive window, idle keepalive, and active in-flight
+/// stall watchdog configuration.
+pub(crate) async fn connect_h2_with_options(
     mut io: BoxedTransportStream,
     read_idle: Option<Duration>,
     window: H2ReceiveWindow,
+    stall_watchdog: Option<H2StallWatchdogConfig>,
 ) -> Result<H2Client, H2Error> {
     // XHTTP cannot use Vision direct mode, so retaining TLS record boundaries
     // after the stream has moved into h2 is pure overhead.
     io.release_record_alignment();
 
     let read_idle = read_idle.filter(|duration| !duration.is_zero());
-    let (io, last_read) = WatchedIo::new(io, read_idle.is_some());
+    let (io, activity) = WatchedIo::new(io);
     // The opening SETTINGS frame carries what x/net/http2's
     // `Transport.newClientConn` writes, in the same order: ENABLE_PUSH=0,
     // INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE. h2 encodes
@@ -385,17 +447,26 @@ pub async fn connect_h2_with_window(
 
     // `PingPong` is a single-take handle owned by `Connection`, so it must be
     // extracted before the connection moves into its driver task. The
-    // keepalive and the BDP loop share it: h2 allows one user PING in flight.
+    // keepalive, stall watchdog, and BDP loop share it: h2 allows one user PING
+    // in flight.
     let ping_pong = connection
         .ping_pong()
         .map(|ping_pong| Arc::new(tokio::sync::Mutex::new(ping_pong)));
-    let keepalive = read_idle.zip(last_read).zip(ping_pong.clone()).map(
-        |((read_idle, last_read), ping_pong)| H2Keepalive {
+    let keepalive = read_idle
+        .zip(ping_pong.clone())
+        .map(|(read_idle, ping_pong)| H2Keepalive {
             ping_pong,
             read_idle,
-            last_read,
-        },
-    );
+            activity: Arc::clone(&activity),
+        });
+    let stall_watchdog = stall_watchdog
+        .filter(|cfg| !cfg.probe_idle.is_zero() && !cfg.ping_timeout.is_zero())
+        .zip(ping_pong.clone())
+        .map(|(config, ping_pong)| H2StallWatchdog {
+            ping_pong,
+            activity: Arc::clone(&activity),
+            config,
+        });
     let bdp = match window {
         H2ReceiveWindow::Fixed(_) => None,
         H2ReceiveWindow::Adaptive { initial, max } => ping_pong.map(|ping_pong| BdpPings {
@@ -408,11 +479,12 @@ pub async fn connect_h2_with_window(
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
 
     let driver = Arc::new(H2ConnectionDriver {
-        task: tokio::spawn(drive_connection(connection, keepalive, bdp)),
+        task: tokio::spawn(drive_connection(connection, keepalive, stall_watchdog, bdp)),
     });
     Ok(H2Client {
         send_request,
         driver,
+        activity,
         bdp: sampler,
     })
 }
@@ -420,6 +492,7 @@ pub async fn connect_h2_with_window(
 async fn drive_connection(
     mut connection: client::Connection<WatchedIo, Bytes>,
     keepalive: Option<H2Keepalive>,
+    stall_watchdog: Option<H2StallWatchdog>,
     bdp: Option<BdpPings>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
@@ -441,6 +514,12 @@ async fn drive_connection(
             None => std::future::pending().await,
         }
     };
+    let stall_watchdog = async move {
+        match stall_watchdog {
+            Some(watchdog) => watchdog.run().await,
+            None => std::future::pending().await,
+        }
+    };
     let bdp = async move {
         match bdp {
             Some(bdp) => bdp.run().await,
@@ -451,51 +530,155 @@ async fn drive_connection(
     tokio::select! {
         outcome = connection => outcome,
         () = keepalive => Ok(()),
+        () = stall_watchdog => Ok(()),
         () = bdp => Ok(()),
     }
 }
 
 #[derive(Debug)]
-struct LastRead {
+struct H2ActivityState {
     opened: Instant,
-    nanos_since_opened: AtomicU64,
+    last_rx_nanos: AtomicU64,
+    app_activity_seq: AtomicU64,
+    awaiting_rx_after_tx: AtomicBool,
+    active_streams: AtomicUsize,
+    pending_responses: AtomicUsize,
+    waiting_readers: AtomicUsize,
+    unhealthy: AtomicBool,
+    notify: Notify,
 }
 
-impl LastRead {
+impl H2ActivityState {
     fn new() -> Self {
         Self {
             opened: Instant::now(),
-            nanos_since_opened: AtomicU64::new(0),
+            last_rx_nanos: AtomicU64::new(0),
+            app_activity_seq: AtomicU64::new(0),
+            awaiting_rx_after_tx: AtomicBool::new(false),
+            active_streams: AtomicUsize::new(0),
+            pending_responses: AtomicUsize::new(0),
+            waiting_readers: AtomicUsize::new(0),
+            unhealthy: AtomicBool::new(false),
+            notify: Notify::new(),
         }
     }
 
-    fn mark(&self) {
+    fn mark_rx(&self) {
         let elapsed = self.opened.elapsed().as_nanos();
-        self.nanos_since_opened.store(
+        self.last_rx_nanos.store(
             u64::try_from(elapsed).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
+            Ordering::Release,
         );
+        self.awaiting_rx_after_tx.store(false, Ordering::Release);
     }
 
-    fn at(&self) -> Instant {
-        self.opened + Duration::from_nanos(self.nanos_since_opened.load(Ordering::Relaxed))
+    fn mark_app_rx(&self) {
+        self.app_activity_seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn mark_app_tx(&self) {
+        self.app_activity_seq.fetch_add(1, Ordering::Release);
+        self.awaiting_rx_after_tx.store(true, Ordering::Release);
+        if self.active_streams.load(Ordering::Acquire) > 0 {
+            self.notify.notify_one();
+        }
+    }
+
+    fn last_rx_at(&self) -> Instant {
+        self.opened + Duration::from_nanos(self.last_rx_nanos.load(Ordering::Acquire))
+    }
+
+    fn app_activity_seq(&self) -> u64 {
+        self.app_activity_seq.load(Ordering::Acquire)
+    }
+
+    fn needs_stall_probe(&self) -> bool {
+        if self.active_streams.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.pending_responses.load(Ordering::Acquire) > 0
+            || self.waiting_readers.load(Ordering::Acquire) > 0
+            || self.awaiting_rx_after_tx.load(Ordering::Acquire)
+    }
+
+    fn enter_active_stream(self: &Arc<Self>) -> Arc<ActiveStreamGuard> {
+        let prev = self.active_streams.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.notify.notify_one();
+        }
+        Arc::new(ActiveStreamGuard {
+            activity: Arc::clone(self),
+        })
+    }
+
+    fn enter_pending_response(self: &Arc<Self>) -> PendingResponseGuard {
+        let prev = self.pending_responses.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.notify.notify_one();
+        }
+        PendingResponseGuard {
+            activity: Arc::clone(self),
+        }
+    }
+
+    fn enter_waiting_read(&self) {
+        let prev = self.waiting_readers.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.notify.notify_one();
+        }
+    }
+
+    fn leave_waiting_read(&self) {
+        self.waiting_readers.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn mark_unhealthy(&self) {
+        self.unhealthy.store(true, Ordering::Release);
+    }
+
+    fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+struct ActiveStreamGuard {
+    activity: Arc<H2ActivityState>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.activity.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+struct PendingResponseGuard {
+    activity: Arc<H2ActivityState>,
+}
+
+impl Drop for PendingResponseGuard {
+    fn drop(&mut self) {
+        self.activity
+            .pending_responses
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 struct WatchedIo {
     io: BoxedTransportStream,
-    last_read: Option<Arc<LastRead>>,
+    activity: Arc<H2ActivityState>,
 }
 
 impl WatchedIo {
-    fn new(io: BoxedTransportStream, enabled: bool) -> (Self, Option<Arc<LastRead>>) {
-        let last_read = enabled.then(|| Arc::new(LastRead::new()));
+    fn new(io: BoxedTransportStream) -> (Self, Arc<H2ActivityState>) {
+        let activity = Arc::new(H2ActivityState::new());
         (
             Self {
                 io,
-                last_read: last_read.clone(),
+                activity: Arc::clone(&activity),
             },
-            last_read,
+            activity,
         )
     }
 }
@@ -509,9 +692,7 @@ impl AsyncRead for WatchedIo {
         let before = output.filled().len();
         let polled = Pin::new(&mut self.io).poll_read(cx, output);
         if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
-            if let Some(last_read) = &self.last_read {
-                last_read.mark();
-            }
+            self.activity.mark_rx();
         }
         polled
     }
@@ -550,17 +731,17 @@ impl AsyncWrite for WatchedIo {
 struct H2Keepalive {
     ping_pong: Arc<tokio::sync::Mutex<PingPong>>,
     read_idle: Duration,
-    last_read: Arc<LastRead>,
+    activity: Arc<H2ActivityState>,
 }
 
 impl H2Keepalive {
     async fn run(self) {
-        let mut previous_read = self.last_read.at();
+        let mut previous_read = self.activity.last_rx_at();
         loop {
             let deadline = previous_read + self.read_idle;
             tokio::time::sleep_until(deadline).await;
 
-            let last_read = self.last_read.at();
+            let last_read = self.activity.last_rx_at();
             if last_read > previous_read {
                 previous_read = last_read;
                 continue;
@@ -570,9 +751,115 @@ impl H2Keepalive {
                 self.ping_pong.lock().await.ping(Ping::opaque()).await
             });
             if !matches!(pong.await, Ok(Ok(_))) {
+                self.activity.mark_unhealthy();
                 return;
             }
-            previous_read = self.last_read.at().max(deadline);
+            previous_read = self.activity.last_rx_at().max(deadline);
+        }
+    }
+}
+
+/// Rapid active in-flight stall / DPI-blackhole watchdog.
+///
+/// Remains dormant while idle; whenever active streams are awaiting inbound
+/// progress (pending response HEADERS, blocked reader, or unacknowledged
+/// outbound TX) and no inbound socket bytes arrive for `config.probe_idle`,
+/// sends an active H2 PING with tight `config.ping_timeout`. On failure or
+/// timeout, marks the connection unhealthy and exits so the driver tears down
+/// the socket immediately.
+struct H2StallWatchdog {
+    ping_pong: Arc<tokio::sync::Mutex<PingPong>>,
+    activity: Arc<H2ActivityState>,
+    config: H2StallWatchdogConfig,
+}
+
+impl H2StallWatchdog {
+    async fn run(self) {
+        let max_backoff = MAX_STALL_PROBE_BACKOFF.max(self.config.probe_idle);
+        let mut backoff_shift: u32 = 0;
+        let mut last_app_seq = self.activity.app_activity_seq();
+        let mut in_flight_since: Option<Instant> = None;
+
+        loop {
+            if !self.activity.needs_stall_probe() {
+                in_flight_since = None;
+                backoff_shift = 0;
+                self.activity.notify.notified().await;
+                continue;
+            }
+
+            let now = Instant::now();
+            let started = *in_flight_since.get_or_insert(now);
+            let observed_rx = self.activity.last_rx_at();
+            let current_app_seq = self.activity.app_activity_seq();
+            if current_app_seq != last_app_seq {
+                backoff_shift = 0;
+                last_app_seq = current_app_seq;
+            }
+
+            let multiplier = 1u32.checked_shl(backoff_shift).unwrap_or(u32::MAX);
+            let probe_idle = self
+                .config
+                .probe_idle
+                .saturating_mul(multiplier)
+                .min(max_backoff);
+            let anchor = started.max(observed_rx);
+            let deadline = anchor + probe_idle;
+
+            if backoff_shift > 0 {
+                // If new application TX/RX happens while backed off, drop back
+                // to the fast `probe_idle` cadence immediately.
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = self.activity.notify.notified() => {
+                        if self.activity.app_activity_seq() != last_app_seq {
+                            backoff_shift = 0;
+                            last_app_seq = self.activity.app_activity_seq();
+                            in_flight_since = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                tokio::time::sleep_until(deadline).await;
+            }
+
+            if !self.activity.needs_stall_probe() {
+                continue;
+            }
+
+            let latest_rx = self.activity.last_rx_at();
+            if latest_rx > observed_rx {
+                let latest_app_seq = self.activity.app_activity_seq();
+                if latest_app_seq != last_app_seq {
+                    backoff_shift = 0;
+                    last_app_seq = latest_app_seq;
+                }
+                continue;
+            }
+
+            let pong = tokio::time::timeout(self.config.ping_timeout, async {
+                let mut ping_pong = self.ping_pong.lock().await;
+                if self.activity.last_rx_at() > observed_rx {
+                    return Ok(());
+                }
+                ping_pong.ping(Ping::opaque()).await.map(|_| ())
+            })
+            .await;
+
+            if !matches!(pong, Ok(Ok(()))) {
+                self.activity.mark_unhealthy();
+                return;
+            }
+
+            let after_ping_seq = self.activity.app_activity_seq();
+            if after_ping_seq != last_app_seq {
+                backoff_shift = 0;
+                last_app_seq = after_ping_seq;
+            } else {
+                backoff_shift = backoff_shift.saturating_add(1).min(4);
+            }
+            in_flight_since = Some(self.activity.last_rx_at().max(deadline));
         }
     }
 }
@@ -650,6 +937,8 @@ impl SharedSend {
 #[derive(Debug)]
 pub struct H2Upload {
     shared: Arc<SharedSend>,
+    activity: Arc<H2ActivityState>,
+    stream_guard: Option<Arc<ActiveStreamGuard>>,
 }
 
 impl H2Upload {
@@ -657,24 +946,33 @@ impl H2Upload {
         if body.is_empty() {
             let mut state = self.shared.lock()?;
             return match state.phase {
-                SendPhase::Ended => Ok(()),
-                SendPhase::Reset => Err(H2Error::RequestBodyReset),
+                SendPhase::Ended => {
+                    self.stream_guard = None;
+                    Ok(())
+                }
+                SendPhase::Reset => {
+                    self.stream_guard = None;
+                    Err(H2Error::RequestBodyReset)
+                }
                 SendPhase::Open => {
                     state.stream.reserve_capacity(0);
                     if let Err(source) = state.stream.send_data(Bytes::new(), true) {
                         state.phase = SendPhase::Reset;
+                        self.stream_guard = None;
                         return Err(protocol_error(
                             "request END_STREAM could not be sent",
                             source,
                         ));
                     }
                     state.phase = SendPhase::Ended;
+                    self.activity.mark_app_tx();
+                    self.stream_guard = None;
                     Ok(())
                 }
             };
         }
         while !body.is_empty() {
-            poll_fn(|cx| {
+            let result = poll_fn(|cx| {
                 let mut state = match self.shared.lock() {
                     Ok(state) => state,
                     Err(error) => return Poll::Ready(Err(error)),
@@ -724,13 +1022,22 @@ impl H2Upload {
                         source,
                     )));
                 }
+                self.activity.mark_app_tx();
                 if end_of_stream {
                     state.stream.reserve_capacity(0);
                     state.phase = SendPhase::Ended;
                 }
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(end_of_stream))
             })
-            .await?;
+            .await;
+            match result {
+                Ok(true) => self.stream_guard = None,
+                Ok(false) => {}
+                Err(error) => {
+                    self.stream_guard = None;
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -739,6 +1046,7 @@ impl H2Upload {
 impl Drop for H2Upload {
     fn drop(&mut self) {
         self.shared.cancel_if_open();
+        self.stream_guard = None;
     }
 }
 
@@ -752,19 +1060,22 @@ impl AsyncWrite for H2Upload {
             return Poll::Ready(Ok(0));
         }
 
-        let mut state = match self.shared.state.lock() {
+        let this = self.get_mut();
+        let mut state = match this.shared.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(state_io_error())),
         };
         match state.phase {
             SendPhase::Open => {}
             SendPhase::Ended => {
+                this.stream_guard = None;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "HTTP/2 request body is already closed",
                 )));
             }
             SendPhase::Reset => {
+                this.stream_guard = None;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "HTTP/2 request stream is reset",
@@ -779,11 +1090,13 @@ impl AsyncWrite for H2Upload {
             Some(Err(source)) => {
                 state.stream.reserve_capacity(0);
                 state.phase = SendPhase::Reset;
+                this.stream_guard = None;
                 return Poll::Ready(Err(h2_io_error("request body flow control failed", source)));
             }
             None => {
                 state.stream.reserve_capacity(0);
                 state.phase = SendPhase::Reset;
+                this.stream_guard = None;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "HTTP/2 request body closed before the write",
@@ -794,6 +1107,7 @@ impl AsyncWrite for H2Upload {
             state.stream.reserve_capacity(0);
             state.stream.send_reset(Reason::CANCEL);
             state.phase = SendPhase::Reset;
+            this.stream_guard = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 H2Error::ZeroCapacityGrant,
@@ -806,8 +1120,10 @@ impl AsyncWrite for H2Upload {
         {
             state.stream.reserve_capacity(0);
             state.phase = SendPhase::Reset;
+            this.stream_guard = None;
             return Poll::Ready(Err(h2_io_error("request DATA could not be sent", source)));
         }
+        this.activity.mark_app_tx();
         Poll::Ready(Ok(granted))
     }
 
@@ -833,26 +1149,36 @@ impl AsyncWrite for H2Upload {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = match self.shared.state.lock() {
+        let this = self.get_mut();
+        let mut state = match this.shared.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(state_io_error())),
         };
         match state.phase {
-            SendPhase::Ended => Poll::Ready(Ok(())),
-            SendPhase::Reset => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "HTTP/2 request stream is reset",
-            ))),
+            SendPhase::Ended => {
+                this.stream_guard = None;
+                Poll::Ready(Ok(()))
+            }
+            SendPhase::Reset => {
+                this.stream_guard = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "HTTP/2 request stream is reset",
+                )))
+            }
             SendPhase::Open => {
                 state.stream.reserve_capacity(0);
                 if let Err(source) = state.stream.send_data(Bytes::new(), true) {
                     state.phase = SendPhase::Reset;
+                    this.stream_guard = None;
                     return Poll::Ready(Err(h2_io_error(
                         "request END_STREAM could not be sent",
                         source,
                     )));
                 }
                 state.phase = SendPhase::Ended;
+                this.activity.mark_app_tx();
+                this.stream_guard = None;
                 Poll::Ready(Ok(()))
             }
         }
@@ -869,13 +1195,18 @@ pub struct H2PendingResponse {
     response_is_bodyless: bool,
     cancel_on_drop: bool,
     bdp: Option<Arc<BdpSampler>>,
+    activity: Arc<H2ActivityState>,
+    stream_guard: Option<Arc<ActiveStreamGuard>>,
+    pending_guard: Option<PendingResponseGuard>,
 }
 
 impl H2PendingResponse {
     /// Waits for and validates the final response HEADERS.
     pub async fn open(mut self) -> Result<H2ResponseBody, H2Error> {
+        let _pending_guard = self.pending_guard.take();
         let Some(response) = self.response.take() else {
             self.cancel_on_drop = false;
+            self.stream_guard = None;
             return Err(H2Error::ResponseConsumed);
         };
         let response = match response.await {
@@ -883,14 +1214,17 @@ impl H2PendingResponse {
             Err(source) => {
                 self.shared.cancel();
                 self.cancel_on_drop = false;
+                self.stream_guard = None;
                 return Err(protocol_error("response HEADERS failed", source));
             }
         };
+        self.activity.mark_app_rx();
 
         let (parts, recv) = response.into_parts();
         if parts.status != StatusCode::OK {
             self.shared.cancel();
             self.cancel_on_drop = false;
+            self.stream_guard = None;
             return Err(H2Error::UnexpectedStatus {
                 status: parts.status,
             });
@@ -903,10 +1237,13 @@ impl H2PendingResponse {
             // ordinary END_STREAM-on-HEADERS response it also records clean
             // EOF before a caller can drop the body without polling it.
             drop(recv);
+            self.stream_guard = None;
             return Ok(H2ResponseBody::new(
                 parts.headers,
                 None,
                 self.shared.clone(),
+                None,
+                Arc::clone(&self.activity),
                 None,
             ));
         }
@@ -916,6 +1253,8 @@ impl H2PendingResponse {
             Some(recv),
             self.shared.clone(),
             self.bdp.take(),
+            Arc::clone(&self.activity),
+            self.stream_guard.take(),
         ))
     }
 }
@@ -925,6 +1264,8 @@ impl Drop for H2PendingResponse {
         if self.cancel_on_drop {
             self.shared.cancel();
         }
+        self.pending_guard = None;
+        self.stream_guard = None;
     }
 }
 
@@ -946,6 +1287,9 @@ pub struct H2ResponseBody {
     failure: Option<String>,
     shared: Arc<SharedSend>,
     bdp: Option<Arc<BdpSampler>>,
+    activity: Arc<H2ActivityState>,
+    stream_guard: Option<Arc<ActiveStreamGuard>>,
+    waiting_read: bool,
 }
 
 /// DATA received for one response and not yet read, filled by
@@ -977,7 +1321,11 @@ fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody>
 /// has to wait is therefore copied to an exact-size buffer; a frame the reader
 /// takes at once is passed through. Flow control is unchanged: credit returns
 /// to the peer only as the reader consumes bytes.
-async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>) {
+async fn drain_response(
+    mut recv: RecvStream,
+    received: Arc<Mutex<ReceivedBody>>,
+    activity: Arc<H2ActivityState>,
+) {
     let end = loop {
         let Some(first) = recv.data().await else {
             break match recv.trailers().await {
@@ -989,11 +1337,13 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
         };
         let mut next = Some(first);
         let mut failure = None;
+        let mut saw_data = false;
         let mut guard = lock_received(&received);
         while let Some(data) = next.take() {
             match data {
                 Ok(chunk) if chunk.is_empty() => {}
                 Ok(chunk) => {
+                    saw_data = true;
                     let chunk = if guard.chunks.is_empty() {
                         chunk
                     } else {
@@ -1010,6 +1360,9 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
             // reader is woken once per burst. A Pending result here leaves a
             // no-op waker that the next real poll replaces before it waits.
             next = recv.data().now_or_never().flatten();
+        }
+        if saw_data {
+            activity.mark_app_rx();
         }
         if let Some(reader) = guard.reader.take() {
             reader.wake();
@@ -1032,6 +1385,8 @@ impl H2ResponseBody {
         recv: Option<RecvStream>,
         shared: Arc<SharedSend>,
         bdp: Option<Arc<BdpSampler>>,
+        activity: Arc<H2ActivityState>,
+        stream_guard: Option<Arc<ActiveStreamGuard>>,
     ) -> Self {
         let Some(mut recv) = recv else {
             return Self {
@@ -1045,11 +1400,18 @@ impl H2ResponseBody {
                 failure: None,
                 shared,
                 bdp,
+                activity,
+                stream_guard: None,
+                waiting_read: false,
             };
         };
         let flow = recv.flow_control().clone();
         let received = Arc::new(Mutex::new(ReceivedBody::default()));
-        let drain = tokio::spawn(drain_response(recv, Arc::clone(&received)));
+        let drain = tokio::spawn(drain_response(
+            recv,
+            Arc::clone(&received),
+            Arc::clone(&activity),
+        ));
         Self {
             headers,
             received: Some(received),
@@ -1061,6 +1423,20 @@ impl H2ResponseBody {
             failure: None,
             shared,
             bdp,
+            activity,
+            stream_guard,
+            waiting_read: false,
+        }
+    }
+
+    fn set_waiting_read(&mut self, waiting: bool) {
+        if self.waiting_read != waiting {
+            self.waiting_read = waiting;
+            if waiting {
+                self.activity.enter_waiting_read();
+            } else {
+                self.activity.leave_waiting_read();
+            }
         }
     }
 
@@ -1075,6 +1451,8 @@ impl H2ResponseBody {
     }
 
     fn fail(&mut self, message: String) -> io::Error {
+        self.set_waiting_read(false);
+        self.stream_guard = None;
         self.failure = Some(message.clone());
         self.shared.cancel();
         io::Error::new(io::ErrorKind::ConnectionReset, message)
@@ -1083,6 +1461,8 @@ impl H2ResponseBody {
 
 impl Drop for H2ResponseBody {
     fn drop(&mut self) {
+        self.set_waiting_read(false);
+        self.stream_guard = None;
         if !self.eof {
             self.shared.cancel();
         }
@@ -1102,13 +1482,12 @@ impl AsyncRead for H2ResponseBody {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if output.remaining() == 0 || this.eof {
+            this.set_waiting_read(false);
             return Poll::Ready(Ok(()));
         }
-        if let Some(failure) = &this.failure {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                failure.clone(),
-            )));
+        if let Some(failure) = this.failure.clone() {
+            this.set_waiting_read(false);
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, failure)));
         }
 
         let mut copied = 0;
@@ -1125,6 +1504,7 @@ impl AsyncRead for H2ResponseBody {
             }
             let Some(received) = this.received.as_ref() else {
                 this.eof = true;
+                this.stream_guard = None;
                 break;
             };
             let mut guard = lock_received(received);
@@ -1143,6 +1523,8 @@ impl AsyncRead for H2ResponseBody {
                     this.received = None;
                     this.flow = None;
                     this.eof = true;
+                    this.stream_guard = None;
+                    this.set_waiting_read(false);
                     return Poll::Ready(Ok(()));
                 }
                 Some(ReceivedEnd::Failed(message)) => {
@@ -1151,11 +1533,14 @@ impl AsyncRead for H2ResponseBody {
                 }
                 None => {
                     guard.reader = Some(cx.waker().clone());
+                    drop(guard);
+                    this.set_waiting_read(true);
                     return Poll::Pending;
                 }
             }
         }
 
+        this.set_waiting_read(false);
         if copied > 0 {
             let release = match this.flow.as_mut() {
                 Some(flow) => flow.release_capacity(copied),
@@ -1596,5 +1981,206 @@ mod tests {
         assert_eq!(resp_body, b"ok");
         let _ = done2_tx.send(());
         assert_eq!(constrained_server.await.unwrap(), small_payload);
+    }
+
+    #[tokio::test]
+    async fn active_stall_watchdog_probes_and_evicts_stalled_mid_stream_blackhole() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (freeze_tx, mut freeze_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Simulate an ISP/DPI 16 KiB mid-download silent blackhole: deliver
+        // 200 OK + 16 KiB DATA, then freeze the server socket without FIN/RST.
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(Bytes::from(vec![0xAB_u8; 16 * 1024]), false)
+                .unwrap();
+
+            tokio::select! {
+                _ = async {
+                    while let Some(next) = conn.accept().await {
+                        let _ = next;
+                    }
+                } => {}
+                _ = &mut freeze_rx => {}
+            }
+            let _ = hold_rx.await;
+            drop((send, conn));
+        });
+
+        let watchdog = H2StallWatchdogConfig {
+            probe_idle: Duration::from_millis(50),
+            ping_timeout: Duration::from_millis(40),
+        };
+        let client = connect_h2_with_options(
+            Box::new(DuplexTransport(client_io)),
+            Some(Duration::from_secs(30)),
+            H2ReceiveWindow::Fixed(STREAM_WINDOW_SIZE),
+            Some(watchdog),
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.test/download")
+            .body(())
+            .unwrap();
+        let (_upload, pending) = client.start_streaming(request).await.unwrap();
+        let mut response = pending.open().await.unwrap();
+
+        // First 16 KiB arrives cleanly.
+        let mut first_16k = vec![0u8; 16 * 1024];
+        response.read_exact(&mut first_16k).await.unwrap();
+        assert!(first_16k.iter().all(|b| *b == 0xAB));
+        assert!(client.is_live());
+
+        // Now blackhole the connection mid-stream while the caller keeps reading.
+        let _ = freeze_tx.send(());
+        let started = Instant::now();
+        let mut tail = [0u8; 64];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), response.read(&mut tail))
+            .await
+            .expect("stall watchdog must tear down stalled stream far faster than 30s keepalive");
+        let elapsed = started.elapsed();
+
+        assert!(
+            read_res.is_err() || matches!(read_res, Ok(0)),
+            "read on blackholed stream must fail or terminate"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "stall watchdog should evict within ~90ms test budget, took {elapsed:?}"
+        );
+        assert!(
+            client.is_unhealthy(),
+            "stalled H2 connection must be marked unhealthy"
+        );
+        assert!(
+            !client.is_live(),
+            "stalled H2 connection must report !is_live() for immediate pool eviction"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn active_stall_watchdog_keeps_live_slow_peer_alive_when_ping_answered() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+
+            // Keep driving `conn` so stall-probe PINGs are answered while the
+            // server intentionally pauses before sending the response body.
+            let drive = tokio::spawn(async move {
+                while let Some(next) = conn.accept().await {
+                    let _ = next;
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            send.send_data(Bytes::from_static(b"slow-but-healthy"), true)
+                .unwrap();
+            let _ = done_rx.await;
+            drive.abort();
+        });
+
+        let watchdog = H2StallWatchdogConfig {
+            probe_idle: Duration::from_millis(40),
+            ping_timeout: Duration::from_millis(80),
+        };
+        let client = connect_h2_with_options(
+            Box::new(DuplexTransport(client_io)),
+            Some(Duration::from_secs(30)),
+            H2ReceiveWindow::Fixed(STREAM_WINDOW_SIZE),
+            Some(watchdog),
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.test/slow")
+            .body(())
+            .unwrap();
+        let (_upload, pending) = client.start_streaming(request).await.unwrap();
+        let mut response = pending.open().await.unwrap();
+
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), response.read_to_end(&mut body))
+            .await
+            .expect("slow healthy peer completes")
+            .expect("read succeeds");
+        assert_eq!(body, b"slow-but-healthy");
+        assert!(client.is_live());
+        assert!(!client.is_unhealthy());
+
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_stall_watchdog_evicts_blackholed_pending_headers_rapidly() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Complete H2 handshake, then freeze immediately without reading request
+        // HEADERS or answering PINGs.
+        let server_task = tokio::spawn(async move {
+            let conn = h2::server::handshake(server_io).await.unwrap();
+            let _ = hold_rx.await;
+            drop(conn);
+        });
+
+        let watchdog = H2StallWatchdogConfig {
+            probe_idle: Duration::from_millis(40),
+            ping_timeout: Duration::from_millis(40),
+        };
+        let client = connect_h2_with_options(
+            Box::new(DuplexTransport(client_io)),
+            Some(Duration::from_secs(30)),
+            H2ReceiveWindow::Fixed(STREAM_WINDOW_SIZE),
+            Some(watchdog),
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/blackhole-headers")
+            .body(())
+            .unwrap();
+        let (_upload, pending) = client.start_streaming(request).await.unwrap();
+
+        let started = Instant::now();
+        let opened = tokio::time::timeout(Duration::from_secs(2), pending.open())
+            .await
+            .expect("watchdog must abort stalled pending HEADERS rapidly");
+        let elapsed = started.elapsed();
+
+        assert!(opened.is_err());
+        assert!(elapsed < Duration::from_millis(800), "took {elapsed:?}");
+        assert!(client.is_unhealthy());
+        assert!(!client.is_live());
+
+        server_task.abort();
     }
 }

@@ -74,6 +74,33 @@ pub(crate) const TUN_DNS_ANCHOR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 pub(crate) const TUN_CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TCP_BUFFER_SIZE: usize = 32 * 1024;
 const DESKTOP_TCP_BUFFER_SIZE: usize = 512 * 1024;
+/// Tier-2 promoted TCP socket buffer size on Desktop/Throughput profiles for
+/// sustained hot flows (`>= DESKTOP_HOT_TCP_PROMOTE_BYTES` transferred),
+/// bounded globally by [`DESKTOP_HOT_BUFFER_GLOBAL_BUDGET`].
+const DESKTOP_HOT_TCP_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+/// Tier-3 promoted TCP socket buffer size on Desktop/Throughput profiles for
+/// sustained bulk flows (`>= DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES` transferred),
+/// bounded globally by [`DESKTOP_HOT_BUFFER_GLOBAL_BUDGET`].
+const DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+/// Strict global extra-RAM cap across all promoted hot TCP flows' `send_buffer`
+/// and `recv_buffer` allocations above each flow's base `tcp_buffer_size`.
+const DESKTOP_HOT_BUFFER_GLOBAL_BUDGET: usize = 32 * 1024 * 1024;
+/// Cumulative per-direction bytes a Desktop/Throughput flow must transfer
+/// before qualifying for Tier-2 (`2 MiB`) buffer promotion.
+const DESKTOP_HOT_TCP_PROMOTE_BYTES: u64 = 1024 * 1024;
+/// Cumulative per-direction bytes a Desktop/Throughput flow must transfer
+/// before qualifying for Tier-3 (`4 MiB`) buffer promotion.
+const DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES: u64 = 4 * 1024 * 1024;
+/// Compact non-zero idle receive window floor (`32 KiB`; scaled up to
+/// `4 * MSS` at jumbo MTUs via [`tcp_idle_rx_buffer_size`]). Never 0, so a
+/// waking keepalive peer never encounters a TCP Zero Window stall.
+const TCP_IDLE_RX_BUFFER_SIZE: usize = TCP_BUFFER_SIZE;
+/// Minimum upload chunk size eligible for slab allocation from
+/// `FlowBudgetState::scratch_upload_arena`. Smaller interactive chunks keep
+/// exact-sized `Bytes` so a slow outbound never pins a full 64 KiB slab.
+const TCP_UPLOAD_ARENA_MIN_SLICE: usize = 512;
+/// Reusable slab size for `FlowBudgetState::scratch_upload_arena`.
+const TCP_UPLOAD_ARENA_SLAB_BYTES: usize = 64 * 1024;
 /// Receive buffer a TUN TCP socket starts with on compact profiles, until its
 /// bridge takes the client's data: room for a TLS ClientHello or an HTTP
 /// request. The send buffer starts empty, until the remote's first data.
@@ -188,6 +215,10 @@ const TUN_FLOW_STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// second after the flow's last activity, so the buffer goes four to five
 /// seconds after it: a flow that pauses between bursts keeps it.
 const TCP_SEND_BUFFER_IDLE: Duration = Duration::from_secs(4);
+/// How long an expanded TCP receive window must sit idle (`recv_queue() == 0`
+/// and no pending upload bytes) before housekeeping tightens its receive-window
+/// limit down to the compact non-zero idle window ([`tcp_idle_rx_buffer_size`]).
+const TCP_RECV_BUFFER_IDLE: Duration = Duration::from_secs(8);
 /// Maximum time an unconsumed passive TCP listener may remain in `Listen`
 /// state before housekeeping removes it and frees its receive buffer.
 const TCP_LISTENER_IDLE_TTL: Duration = Duration::from_secs(15);
@@ -311,6 +342,25 @@ struct TcpFlowBudgetPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TcpHotBufferPolicy {
+    hot_buffer_size: usize,
+    ultra_hot_buffer_size: usize,
+    global_extra_budget_bytes: usize,
+}
+
+const DISABLED_TCP_HOT_BUFFER_POLICY: TcpHotBufferPolicy = TcpHotBufferPolicy {
+    hot_buffer_size: 0,
+    ultra_hot_buffer_size: 0,
+    global_extra_budget_bytes: 0,
+};
+
+const DESKTOP_TCP_HOT_BUFFER_POLICY: TcpHotBufferPolicy = TcpHotBufferPolicy {
+    hot_buffer_size: DESKTOP_HOT_TCP_BUFFER_SIZE,
+    ultra_hot_buffer_size: DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE,
+    global_extra_budget_bytes: DESKTOP_HOT_BUFFER_GLOBAL_BUDGET,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FlowBudgetPolicy {
     tcp_remote: TcpRemoteBufferPolicy,
     tcp: TcpFlowBudgetPolicy,
@@ -318,6 +368,7 @@ struct FlowBudgetPolicy {
     tcp_buffer_size: usize,
     tcp_initial_rx_buffer_size: usize,
     tcp_remote_prefetch_limit: usize,
+    tcp_hot: TcpHotBufferPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +408,7 @@ const MOBILE_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
     tcp_buffer_size: TCP_BUFFER_SIZE,
     tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
     tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
+    tcp_hot: DISABLED_TCP_HOT_BUFFER_POLICY,
 };
 
 const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -373,6 +425,7 @@ const MOBILE_PLUS_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
     tcp_buffer_size: TCP_BUFFER_SIZE,
     tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
     tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
+    tcp_hot: DISABLED_TCP_HOT_BUFFER_POLICY,
 };
 
 const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -389,6 +442,7 @@ const DESKTOP_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
     tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
     tcp_initial_rx_buffer_size: DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
     tcp_remote_prefetch_limit: DESKTOP_TCP_REMOTE_PREFETCH_LIMIT,
+    tcp_hot: DESKTOP_TCP_HOT_BUFFER_POLICY,
 };
 
 const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -411,6 +465,7 @@ const LOW_MEMORY_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
     tcp_buffer_size: TCP_BUFFER_SIZE,
     tcp_initial_rx_buffer_size: TCP_INITIAL_RX_BUFFER_SIZE,
     tcp_remote_prefetch_limit: TCP_REMOTE_PREFETCH_LIMIT,
+    tcp_hot: DISABLED_TCP_HOT_BUFFER_POLICY,
 };
 
 const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
@@ -427,6 +482,7 @@ const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
     tcp_buffer_size: DESKTOP_TCP_BUFFER_SIZE,
     tcp_initial_rx_buffer_size: DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
     tcp_remote_prefetch_limit: DESKTOP_TCP_REMOTE_PREFETCH_LIMIT,
+    tcp_hot: DESKTOP_TCP_HOT_BUFFER_POLICY,
 };
 
 const DEFAULT_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
@@ -1078,6 +1134,16 @@ struct FlowBudgetState {
     /// Set by the latest remote write pass when a closed remote's FIN waits
     /// for the client's handshake ACK.
     tcp_fin_waits_for_handshake: bool,
+    /// Extra bytes above base `tcp_buffer_size` currently held by promoted hot
+    /// TCP flows across both `send_buffer` and `recv_buffer`.
+    hot_buffer_used_bytes: usize,
+    /// Reusable scratch queues for per-tick TCP socket handle scheduling and
+    /// closed-flow sweeps so steady-state ticks avoid temporary `Vec` allocs.
+    scratch_interactive_handles: Vec<SocketHandle>,
+    scratch_bulk_handles: Vec<SocketHandle>,
+    scratch_closed_handles: Vec<SocketHandle>,
+    /// Reusable slab arena for TCP upload chunks read from smoltcp.
+    scratch_upload_arena: BytesMut,
 }
 
 impl FakeIpMapper {
@@ -1317,6 +1383,11 @@ impl FlowBudgetState {
             udp_channel_dropped_packets: 0,
             udp_queued_bytes: Arc::new(AtomicUsize::new(0)),
             tcp_fin_waits_for_handshake: false,
+            hot_buffer_used_bytes: 0,
+            scratch_interactive_handles: Vec::new(),
+            scratch_bulk_handles: Vec::new(),
+            scratch_closed_handles: Vec::new(),
+            scratch_upload_arena: BytesMut::new(),
         }
     }
 
@@ -1400,6 +1471,91 @@ impl FlowBudgetState {
 
     fn tcp_remote_prefetch_limit(&self) -> usize {
         self.policy.tcp_remote_prefetch_limit
+    }
+
+    #[cfg(test)]
+    fn hot_buffer_budget_bytes(&self) -> usize {
+        self.policy.tcp_hot.global_extra_budget_bytes
+    }
+
+    #[cfg(test)]
+    fn hot_buffer_used_bytes(&self) -> usize {
+        self.hot_buffer_used_bytes
+    }
+
+    fn hot_buffer_available_bytes(&self) -> usize {
+        self.policy
+            .tcp_hot
+            .global_extra_budget_bytes
+            .saturating_sub(self.hot_buffer_used_bytes)
+    }
+
+    /// Computes the desired TCP socket buffer tier for a direction given its
+    /// base size and cumulative transferred bytes, independent of remaining
+    /// global hot budget. Returns `base_size` when hot autotuning is disabled.
+    fn desired_hot_tcp_buffer_size(&self, base_size: usize, transferred_bytes: u64) -> usize {
+        let hot = self.policy.tcp_hot;
+        if hot.global_extra_budget_bytes == 0 {
+            return base_size;
+        }
+        if transferred_bytes >= DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES
+            && hot.ultra_hot_buffer_size > base_size
+        {
+            hot.ultra_hot_buffer_size
+        } else if transferred_bytes >= DESKTOP_HOT_TCP_PROMOTE_BYTES
+            && hot.hot_buffer_size > base_size
+        {
+            hot.hot_buffer_size
+        } else {
+            base_size
+        }
+    }
+
+    /// Attempts to reserve additional global hot-buffer budget so a flow
+    /// holding `current_extra` bytes above `base_size` can grow to the highest
+    /// qualifying tier that fits within the remaining global cap.
+    ///
+    /// Returns `(effective_target_size, new_extra_reserved)` and never
+    /// downgrades an already-held reservation.
+    fn resolve_hot_tcp_buffer_target(
+        &mut self,
+        base_size: usize,
+        current_extra: usize,
+        transferred_bytes: u64,
+    ) -> (usize, usize) {
+        let hot = self.policy.tcp_hot;
+        let current_target = base_size.saturating_add(current_extra);
+        if hot.global_extra_budget_bytes == 0 {
+            return (current_target, current_extra);
+        }
+        let desired = self.desired_hot_tcp_buffer_size(base_size, transferred_bytes);
+        if desired <= current_target {
+            return (current_target, current_extra);
+        }
+
+        for candidate in [desired, hot.hot_buffer_size.min(desired)] {
+            if candidate <= current_target {
+                continue;
+            }
+            let target_extra = candidate.saturating_sub(base_size);
+            let delta = target_extra.saturating_sub(current_extra);
+            if delta <= self.hot_buffer_available_bytes() {
+                self.hot_buffer_used_bytes = self.hot_buffer_used_bytes.saturating_add(delta);
+                return (candidate, target_extra);
+            }
+        }
+        (current_target, current_extra)
+    }
+
+    fn release_hot_buffer(&mut self, extra_bytes: usize) {
+        self.hot_buffer_used_bytes = self.hot_buffer_used_bytes.saturating_sub(extra_bytes);
+    }
+
+    fn release_idle_scratch(&mut self) {
+        self.scratch_interactive_handles = Vec::new();
+        self.scratch_bulk_handles = Vec::new();
+        self.scratch_closed_handles = Vec::new();
+        self.scratch_upload_arena = BytesMut::new();
     }
 
     fn pending_upload_max_bytes(&self) -> usize {
@@ -1925,8 +2081,21 @@ pub(crate) async fn serve_tun_endpoint(
         if housekeeping_due {
             let pool = &runtime_context.dns_tcp_connection_pool;
             pool.prune_expired(TokioInstant::now());
-            let send_buffer_release =
-                release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, housekeeping_now);
+            let send_buffer_release = release_idle_tcp_send_buffers_with_budget(
+                &mut sockets,
+                &mut tcp_flows,
+                Some(&mut flow_budget_state),
+                housekeeping_now,
+            );
+            let recv_buffer_release = release_idle_tcp_recv_buffers(
+                &mut sockets,
+                &mut tcp_flows,
+                tun.mtu(),
+                housekeeping_now,
+            );
+            if tcp_flows.is_empty() {
+                flow_budget_state.release_idle_scratch();
+            }
             let listener_expiry =
                 prune_idle_tcp_listeners(&mut sockets, &mut tcp_listeners, housekeeping_now);
             record_flow_budget_stats(
@@ -1939,6 +2108,7 @@ pub(crate) async fn serve_tun_endpoint(
                 close_wait_deadline(&tcp_close_waits),
                 pool.next_expiry(),
                 send_buffer_release,
+                recv_buffer_release,
                 listener_expiry,
             ]
             .into_iter()
@@ -2583,6 +2753,22 @@ struct TcpFlow {
     /// The housekeeping turn that first found this flow's send buffer idle
     /// since the remote last had data for it.
     send_buffer_idle_since: Option<TokioInstant>,
+    /// The housekeeping turn that first found this flow's expanded receive
+    /// window idle since the client last sent upload data.
+    recv_buffer_idle_since: Option<TokioInstant>,
+    /// Cumulative bytes transferred remote -> TUN socket (downloads).
+    tx_bytes: u64,
+    /// Cumulative bytes transferred TUN socket -> remote (uploads).
+    rx_bytes: u64,
+    /// Extra bytes above base `tcp_buffer_size` currently reserved from the
+    /// global hot-buffer budget for this flow's `send_buffer`.
+    hot_send_extra: usize,
+    /// Extra bytes above base `tcp_buffer_size` currently reserved from the
+    /// global hot-buffer budget for this flow's `recv_buffer`.
+    hot_recv_extra: usize,
+    /// Active receive-window limit applied to this socket (0 until expanded
+    /// beyond the pre-open / compact idle window).
+    recv_window_limit: usize,
 }
 
 impl TcpFlow {
@@ -2904,6 +3090,9 @@ fn open_ready_tcp_flows(
     shutdown: watch::Receiver<bool>,
     bridge_tasks: &mut JoinSet<()>,
 ) {
+    if listeners.is_empty() {
+        return;
+    }
     let ready = listeners
         .iter()
         .filter_map(|(endpoint, listener)| {
@@ -3060,6 +3249,12 @@ fn open_ready_tcp_flows(
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let raw_tuple = context.tun_admission.as_ref().and_then(|_| {
@@ -3241,6 +3436,12 @@ fn insert_aborted_tcp_flow(
             remote_closed: false,
             remote_aborted: true,
             send_buffer_idle_since: None,
+            recv_buffer_idle_since: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            hot_send_extra: 0,
+            hot_recv_extra: 0,
+            recv_window_limit: 0,
         },
     );
 }
@@ -3723,7 +3924,7 @@ fn write_remote_data_to_sockets(
         }
         if !flow.pending_remote.is_empty() {
             flow.send_buffer_idle_since = None;
-            grow_tcp_send_buffer(socket, target_send_buffer);
+            promote_tcp_send_buffer(socket, flow, flow_budget_state, target_send_buffer);
         }
         while socket.can_send() {
             let Some(front) = flow.pending_remote.front_mut() else {
@@ -3740,16 +3941,23 @@ fn write_remote_data_to_sockets(
                 break;
             }
             written_bytes = written_bytes.saturating_add(written);
+            flow.tx_bytes = flow.tx_bytes.saturating_add(written as u64);
             let pending_before = flow.pending_remote_bytes;
             if written == front.len() {
                 flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(front.len());
                 flow_budget_state.record_pending_remote_dequeue(pending_before, front.len());
                 flow.pending_remote.pop_front();
+                if !flow.pending_remote.is_empty() && !socket.can_send() {
+                    promote_tcp_send_buffer(socket, flow, flow_budget_state, target_send_buffer);
+                }
             } else {
                 *front = front.slice(written..);
                 flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(written);
                 flow_budget_state.record_pending_remote_dequeue(pending_before, written);
-                break;
+                promote_tcp_send_buffer(socket, flow, flow_budget_state, target_send_buffer);
+                if !socket.can_send() {
+                    break;
+                }
             }
         }
         acknowledge_remote_data_with_limit(flow, prefetch_limit);
@@ -3812,8 +4020,12 @@ fn read_socket_data_to_remote(
 
     // Service small/interactive TCP flows before bulk uploaders so low-backlog
     // interactive requests never lose global upload budget to bulk streams.
-    let mut interactive_handles = Vec::new();
-    let mut bulk_handles = Vec::new();
+    // Reuse scratch handle vectors across ticks to avoid per-tick allocations.
+    let mut interactive_handles =
+        std::mem::take(&mut flow_budget_state.scratch_interactive_handles);
+    let mut bulk_handles = std::mem::take(&mut flow_budget_state.scratch_bulk_handles);
+    interactive_handles.clear();
+    bulk_handles.clear();
     for (&handle, flow) in flows.iter() {
         if !flow.remote_open || flow.to_remote.is_none() {
             continue;
@@ -3829,7 +4041,7 @@ fn read_socket_data_to_remote(
         }
     }
 
-    for handle in interactive_handles.into_iter().chain(bulk_handles) {
+    for handle in interactive_handles.drain(..).chain(bulk_handles.drain(..)) {
         if let Some(flow) = flows.get_mut(&handle) {
             let contended = upload_contended || flow_budget_state.is_upload_contended();
             read_single_socket_data_to_remote(
@@ -3843,6 +4055,8 @@ fn read_socket_data_to_remote(
             );
         }
     }
+    flow_budget_state.scratch_interactive_handles = interactive_handles;
+    flow_budget_state.scratch_bulk_handles = bulk_handles;
 }
 
 fn read_single_socket_data_to_remote(
@@ -3856,16 +4070,18 @@ fn read_single_socket_data_to_remote(
 ) {
     // Until the remote stream exists, leave client data in smoltcp's fixed
     // receive window instead of growing the bridge upload queues.
-    if !flow.remote_open {
+    if !flow.remote_open || flow.to_remote.is_none() {
         return;
+    }
+    let socket = sockets.get_mut::<tcp::Socket>(handle);
+    if socket.can_recv() {
+        flow.recv_buffer_idle_since = None;
+        promote_tcp_recv_buffer(socket, flow, flow_budget_state, rx_buffer_size);
     }
     let Some(to_remote) = flow.to_remote.as_ref() else {
         return;
     };
-    let socket = sockets.get_mut::<tcp::Socket>(handle);
-    if socket.can_recv() {
-        grow_tcp_recv_buffer(socket, rx_buffer_size);
-    }
+    let effective_rx_limit = rx_buffer_size.max(flow.recv_window_limit);
     let is_interactive = flow.upload_pending.load(Ordering::Relaxed)
         <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES
         && socket.recv_queue() <= UPLOAD_PACER_INTERACTIVE_FLOW_BYTES;
@@ -3895,8 +4111,8 @@ fn read_single_socket_data_to_remote(
                 break;
             }
         }
-        let tick_limit = tick_bulk_cap.map_or(rx_buffer_size, |cap| {
-            cap.saturating_sub(tick_read_bytes).min(rx_buffer_size)
+        let tick_limit = tick_bulk_cap.map_or(effective_rx_limit, |cap| {
+            cap.saturating_sub(tick_read_bytes).min(effective_rx_limit)
         });
         let mut max_read = flow_budget_state
             .available_upload_bytes()
@@ -3916,6 +4132,10 @@ fn read_single_socket_data_to_remote(
         }
         if max_read == 0 {
             tun.record_tcp_stack_to_remote_backpressure();
+            break;
+        }
+        let read_len = socket.recv_queue().min(max_read);
+        if read_len == 0 {
             break;
         }
         let permit = match to_remote.try_reserve().or_else(|error| {
@@ -3939,14 +4159,47 @@ fn read_single_socket_data_to_remote(
                 break;
             }
         };
-        let data = match socket.recv(|data| {
-            let len = data.len().min(max_read);
-            (len, Bytes::copy_from_slice(&data[..len]))
-        }) {
-            Ok(data) => data,
-            Err(_) => {
-                socket.abort();
-                break;
+        let data = if (TCP_UPLOAD_ARENA_MIN_SLICE..=TCP_UPLOAD_ARENA_SLAB_BYTES).contains(&read_len)
+        {
+            let arena = &mut flow_budget_state.scratch_upload_arena;
+            arena.clear();
+            if arena.capacity() < read_len && !arena.try_reclaim(read_len) {
+                *arena = BytesMut::with_capacity(TCP_UPLOAD_ARENA_SLAB_BYTES);
+            }
+            arena.resize(read_len, 0);
+            match socket.recv_slice(&mut arena[..read_len]) {
+                Ok(n) => {
+                    arena.truncate(n);
+                    arena.split_to(n).freeze()
+                }
+                Err(_) => {
+                    arena.clear();
+                    socket.abort();
+                    break;
+                }
+            }
+        } else if read_len > TCP_UPLOAD_ARENA_SLAB_BYTES {
+            let mut buf = vec![0u8; read_len];
+            match socket.recv_slice(&mut buf) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    Bytes::from(buf)
+                }
+                Err(_) => {
+                    socket.abort();
+                    break;
+                }
+            }
+        } else {
+            match socket.recv(|data| {
+                let len = data.len().min(read_len);
+                (len, Bytes::copy_from_slice(&data[..len]))
+            }) {
+                Ok(data) => data,
+                Err(_) => {
+                    socket.abort();
+                    break;
+                }
             }
         };
         if data.is_empty() {
@@ -3962,6 +4215,15 @@ fn read_single_socket_data_to_remote(
         tick_read_bytes = tick_read_bytes.saturating_add(data.len());
         tun.record_tcp_stack_to_remote(data.len());
         permit.send(StackToRemoteData::tracked(data, reservation));
+    }
+    if tick_read_bytes > 0 {
+        flow.recv_buffer_idle_since = None;
+        flow.rx_bytes = flow.rx_bytes.saturating_add(tick_read_bytes as u64);
+        if flow_budget_state.desired_hot_tcp_buffer_size(rx_buffer_size, flow.rx_bytes)
+            > socket.recv_capacity()
+        {
+            promote_tcp_recv_buffer(socket, flow, flow_budget_state, rx_buffer_size);
+        }
     }
     // may_recv remains true while bytes preceding FIN are buffered. Drop
     // the sole sender only after draining them, including under pressure;
@@ -3984,18 +4246,24 @@ fn cleanup_closed_tcp_flows(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_budget_state: &mut FlowBudgetState,
 ) {
-    let closed = flows
-        .keys()
-        .copied()
-        .filter(|handle| !sockets.get::<tcp::Socket>(*handle).is_open())
-        .collect::<Vec<_>>();
+    let mut closed = std::mem::take(&mut flow_budget_state.scratch_closed_handles);
+    closed.clear();
+    closed.extend(
+        flows
+            .keys()
+            .copied()
+            .filter(|handle| !sockets.get::<tcp::Socket>(*handle).is_open()),
+    );
 
-    for handle in closed {
+    for handle in closed.drain(..) {
         if let Some(flow) = flows.remove(&handle) {
             flow_budget_state.record_pending_remote_remove_flow(flow.pending_remote_bytes);
+            flow_budget_state
+                .release_hot_buffer(flow.hot_send_extra.saturating_add(flow.hot_recv_extra));
         }
         sockets.remove(handle);
     }
+    flow_budget_state.scratch_closed_handles = closed;
 }
 
 /// Since when a TUN TCP flow whose bridge is gone has come no closer to its
@@ -4395,6 +4663,7 @@ async fn bridge_tcp_flow(
                 &target,
                 &mut restored.target,
                 real_ip,
+                protocol.map(crate::sniffing::SniffedProtocol::name),
                 context.dns_resolver.as_ref(),
             ) => tag,
         };
@@ -6170,6 +6439,7 @@ async fn bridge_udp_flow(
                 &route_target,
                 &mut dial_target,
                 real_ip,
+                route.protocol,
                 context.dns_resolver.as_ref(),
             ) => tag,
         };
@@ -7242,7 +7512,10 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 .record_first_response(context.tun.as_ref(), &target, payload.len());
             context.tun.record_udp_remote_read(payload.len());
             traffic.record_downlink(payload.len() as u64);
-            if !context.send_udp_reply_direct(source, client, &payload).await {
+            if !context
+                .send_udp_reply_direct(source, client, &payload)
+                .await
+            {
                 return;
             }
         }
@@ -7386,6 +7659,13 @@ fn tcp_rx_buffer_size_for_target(mtu: usize, target_buffer_size: usize) -> usize
     target_buffer_size.max(4 * mtu.saturating_sub(TCP_IPV4_HEADERS_LEN))
 }
 
+/// Compact non-zero receive-window floor used when tightening an idle
+/// Desktop/Throughput TCP flow: at least 32 KiB and always at least 4 full
+/// segments even at jumbo MTUs, never 0.
+fn tcp_idle_rx_buffer_size(mtu: usize) -> usize {
+    tcp_rx_buffer_size_for_target(mtu, TCP_IDLE_RX_BUFFER_SIZE)
+}
+
 /// Receive buffer a TUN TCP socket starts with: two segments at least. The
 /// SYN fixes the window scale from the buffer's size, so a socket whose full
 /// buffer needs a scale starts with all of it.
@@ -7426,26 +7706,112 @@ fn grow_tcp_send_buffer(socket: &mut tcp::Socket<'static>, target_buffer_size: u
     }
 }
 
+/// Grows a socket's send buffer to its base tier (`512 KiB` on Desktop, `32 KiB`
+/// on compact profiles) and promotes sustained active Desktop/Throughput flows
+/// across `512 KiB -> 2 MiB -> 4 MiB` within [`DESKTOP_HOT_BUFFER_GLOBAL_BUDGET`].
+fn promote_tcp_send_buffer(
+    socket: &mut tcp::Socket<'static>,
+    flow: &mut TcpFlow,
+    flow_budget_state: &mut FlowBudgetState,
+    base_send_buffer: usize,
+) {
+    let current_cap = socket.send_capacity();
+    let send_active = flow.pending_remote_bytes >= TCP_DOWNLOAD_CHUNK_SIZE
+        || socket.send_queue() > 0
+        || current_cap >= base_send_buffer;
+    if send_active {
+        let desired =
+            flow_budget_state.desired_hot_tcp_buffer_size(base_send_buffer, flow.tx_bytes);
+        if desired > current_cap && desired > base_send_buffer {
+            let prev_extra = flow.hot_send_extra;
+            let (target, new_extra) = flow_budget_state.resolve_hot_tcp_buffer_target(
+                base_send_buffer,
+                prev_extra,
+                flow.tx_bytes,
+            );
+            let delta = new_extra.saturating_sub(prev_extra);
+            if target > current_cap && socket.grow_send_buffer(vec![0; target]) {
+                flow.hot_send_extra = new_extra;
+                return;
+            }
+            if delta > 0 {
+                flow_budget_state.release_hot_buffer(delta);
+            }
+        }
+    }
+    grow_tcp_send_buffer(socket, base_send_buffer);
+}
+
+/// Opens a socket's receive window to its base tier (`512 KiB` on Desktop,
+/// `max(32 KiB, 4 * MSS)` on compact profiles) and promotes sustained Desktop/
+/// Throughput upload flows across `512 KiB -> 2 MiB -> 4 MiB` within
+/// [`DESKTOP_HOT_BUFFER_GLOBAL_BUDGET`].
+fn promote_tcp_recv_buffer(
+    socket: &mut tcp::Socket<'static>,
+    flow: &mut TcpFlow,
+    flow_budget_state: &mut FlowBudgetState,
+    base_rx_buffer: usize,
+) {
+    let current_cap = socket.recv_capacity();
+    let desired = flow_budget_state.desired_hot_tcp_buffer_size(base_rx_buffer, flow.rx_bytes);
+    let mut target = base_rx_buffer.saturating_add(flow.hot_recv_extra);
+
+    if desired > current_cap && desired > base_rx_buffer {
+        let prev_extra = flow.hot_recv_extra;
+        let (candidate, new_extra) = flow_budget_state.resolve_hot_tcp_buffer_target(
+            base_rx_buffer,
+            prev_extra,
+            flow.rx_bytes,
+        );
+        let delta = new_extra.saturating_sub(prev_extra);
+        if candidate > current_cap && socket.grow_recv_buffer(vec![0; candidate]) {
+            flow.hot_recv_extra = new_extra;
+            target = candidate;
+        } else if delta > 0 {
+            flow_budget_state.release_hot_buffer(delta);
+        }
+    }
+
+    grow_tcp_recv_buffer(socket, target);
+    flow.recv_window_limit = target;
+}
+
 /// Gives back the send buffer of each flow whose remote has had nothing for
 /// it for [`TCP_SEND_BUFFER_IDLE`] and whose bytes the app has all
 /// acknowledged, on the housekeeping turn at `now`. A long-lived quiet flow (a
-/// push channel, a keep-alive connection) otherwise holds its 32 KiB until it
-/// closes; [`grow_tcp_send_buffer`] gives it a new one with the remote's next
-/// bytes. The receive buffer stays: the window it advertised cannot be taken
-/// back.
+/// push channel, a keep-alive connection) otherwise holds its buffer until it
+/// closes; [`promote_tcp_send_buffer`] gives it a new one with the remote's next
+/// bytes. When a promoted hot flow releases its send buffer, its `hot_send_extra`
+/// reservation is immediately returned to `flow_budget_state`.
 ///
 /// Returns when the earliest buffer still held by an idle flow is due, for the
 /// housekeeping turn that gives it back: the TUN loop has no periodic tick,
 /// so a quiet flow is otherwise never looked at again.
+#[cfg(test)]
 fn release_idle_tcp_send_buffers(
     sockets: &mut SocketSet<'static>,
     flows: &mut HashMap<SocketHandle, TcpFlow>,
+    now: TokioInstant,
+) -> Option<TokioInstant> {
+    release_idle_tcp_send_buffers_with_budget(sockets, flows, None, now)
+}
+
+fn release_idle_tcp_send_buffers_with_budget(
+    sockets: &mut SocketSet<'static>,
+    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    mut flow_budget_state: Option<&mut FlowBudgetState>,
     now: TokioInstant,
 ) -> Option<TokioInstant> {
     let mut next_release: Option<TokioInstant> = None;
     for (handle, flow) in flows {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         if socket.send_capacity() == 0 {
+            if flow.hot_send_extra > 0 {
+                if let Some(budget) = flow_budget_state.as_deref_mut() {
+                    budget.release_hot_buffer(flow.hot_send_extra);
+                }
+                flow.hot_send_extra = 0;
+            }
             flow.send_buffer_idle_since = None;
             continue;
         }
@@ -7463,8 +7829,61 @@ fn release_idle_tcp_send_buffers(
             continue;
         }
         // The send queue is empty, so smoltcp takes the empty buffer.
-        socket.shrink_send_buffer(Vec::new());
-        flow.send_buffer_idle_since = None;
+        if socket.shrink_send_buffer(Vec::new()) {
+            if flow.hot_send_extra > 0 {
+                if let Some(budget) = flow_budget_state.as_deref_mut() {
+                    budget.release_hot_buffer(flow.hot_send_extra);
+                }
+                flow.hot_send_extra = 0;
+            }
+            flow.send_buffer_idle_since = None;
+        }
+    }
+    next_release
+}
+
+/// Tightens the receive-window limit of each established TCP flow whose window
+/// was expanded above [`tcp_idle_rx_buffer_size`] and whose upload path has sat
+/// idle (`recv_queue() == 0` and no pending upload bytes) for
+/// [`TCP_RECV_BUFFER_IDLE`].
+///
+/// Never sets the receive window to 0 bytes (avoiding TCP Zero Window stalls on
+/// waking keepalive peers). `xray-smoltcp` v0.14.1 does not expose a
+/// `shrink_recv_buffer` API to reallocate `rx_buffer`'s backing storage in
+/// place, so `Socket::set_receive_window_limit(idle_target)` caps advertised
+/// credit safely without violating RFC 7323 right-edge monotonicity while
+/// `hot_recv_extra` remains accounted against the global hot-buffer cap until
+/// the socket closes and frees its backing `Vec<u8>`.
+fn release_idle_tcp_recv_buffers(
+    sockets: &mut SocketSet<'static>,
+    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    mtu: usize,
+    now: TokioInstant,
+) -> Option<TokioInstant> {
+    let idle_target = tcp_idle_rx_buffer_size(mtu);
+    let mut next_release: Option<TokioInstant> = None;
+    for (handle, flow) in flows {
+        let socket = sockets.get_mut::<tcp::Socket>(*handle);
+        if flow.recv_window_limit <= idle_target {
+            flow.recv_buffer_idle_since = None;
+            continue;
+        }
+        if socket.state() != tcp::State::Established
+            || socket.recv_queue() > 0
+            || flow.upload_pending.load(Ordering::Relaxed) > 0
+        {
+            flow.recv_buffer_idle_since = None;
+            continue;
+        }
+        let idle_since = *flow.recv_buffer_idle_since.get_or_insert(now);
+        let due = idle_since + TCP_RECV_BUFFER_IDLE;
+        if now < due {
+            next_release = Some(next_release.map_or(due, |next| next.min(due)));
+            continue;
+        }
+        socket.set_receive_window_limit(idle_target);
+        flow.recv_window_limit = idle_target;
+        flow.recv_buffer_idle_since = None;
     }
     next_release
 }
@@ -10585,6 +11004,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
 
@@ -10697,6 +11122,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
 
@@ -10749,6 +11180,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let mut udp_flows = HashMap::new();
@@ -10806,6 +11243,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let send_capacity =
@@ -10893,6 +11336,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let mut udp_flows = HashMap::new();
@@ -10946,6 +11395,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         )]);
         let mut flow_budget_state = test_flow_budget(256);
@@ -11017,6 +11472,12 @@ mod tests {
             remote_closed: false,
             remote_aborted: false,
             send_buffer_idle_since: None,
+            recv_buffer_idle_since: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            hot_send_extra: 0,
+            hot_recv_extra: 0,
+            recv_window_limit: 0,
         };
 
         drop(flow);
@@ -11075,6 +11536,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let mut udp_flows = HashMap::new();
@@ -11135,6 +11602,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let mut udp_flows = HashMap::new();
@@ -11199,6 +11672,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         let mut udp_flows = HashMap::new();
@@ -11299,6 +11778,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
 
@@ -11400,6 +11885,12 @@ mod tests {
                 remote_closed: true,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         );
         assert_eq!(
@@ -11497,6 +11988,12 @@ mod tests {
                     remote_closed: false,
                     remote_aborted: false,
                     send_buffer_idle_since: None,
+                    recv_buffer_idle_since: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    hot_send_extra: 0,
+                    hot_recv_extra: 0,
+                    recv_window_limit: 0,
                 },
             )]);
             let mut harness = Self {
@@ -13103,6 +13600,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         )]);
         let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
@@ -13202,6 +13705,12 @@ mod tests {
                 remote_closed: false,
                 remote_aborted: false,
                 send_buffer_idle_since: None,
+                recv_buffer_idle_since: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                hot_send_extra: 0,
+                hot_recv_extra: 0,
+                recv_window_limit: 0,
             },
         )]);
         let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
@@ -13606,5 +14115,815 @@ mod tests {
             adaptive_udp_idle_timeout(1, 0, Some(Duration::from_secs(120))),
             UDP_SHORT_IDLE_TIMEOUT
         );
+    }
+
+    fn establish_scaled_tcp_socket(
+        iface: &mut Interface,
+        device: &mut PacketDevice,
+        sockets: &mut SocketSet<'static>,
+        client_ip: Ipv4Addr,
+        client_port: u16,
+        server_ip: Ipv4Addr,
+        server_port: u16,
+        mtu: usize,
+        target_buffer_size: usize,
+        initial_rx_window: usize,
+    ) -> (SocketHandle, u32, u32) {
+        let endpoint = IpEndpoint::new(IpAddress::Ipv4(server_ip), server_port);
+        let mut listeners = HashMap::new();
+        add_tcp_listener_with_target(
+            sockets,
+            &mut listeners,
+            endpoint,
+            mtu,
+            target_buffer_size,
+            initial_rx_window,
+        );
+        let handle = listeners[&endpoint].handle;
+
+        let mut syn = build_ipv4_tcp_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            1_000,
+            0,
+            TCP_SYN,
+            &[],
+        );
+        syn.extend_from_slice(&[3, 3, 8, 1]); // RFC 1323 WS=8 + NOP
+        let total_len = (syn.len() as u16).to_be_bytes();
+        syn[2] = total_len[0];
+        syn[3] = total_len[1];
+        syn[32] = 6 << 4;
+        syn[10] = 0;
+        syn[11] = 0;
+        let ip_csum = !internet_checksum(&syn[..20]);
+        syn[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        while device.pop_outbound().is_some() {}
+        device.push_inbound(Bytes::from(syn));
+        iface.poll(Instant::now(), device, sockets);
+        let syn_ack = std::iter::from_fn(|| device.pop_outbound())
+            .find(|pkt| {
+                pkt.len() >= 40
+                    && u16::from_be_bytes([pkt[22], pkt[23]]) == client_port
+                    && (pkt[33] & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+            })
+            .expect("SYN-ACK");
+        let server_seq = ipv4_tcp_sequence(&syn_ack).unwrap();
+
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            1_001,
+            server_seq + 1,
+            TCP_ACK,
+            &[],
+        )));
+        iface.poll(Instant::now(), device, sockets);
+        while device.pop_outbound().is_some() {}
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Established
+        );
+        (handle, 1_001, server_seq + 1)
+    }
+
+    fn test_tcp_flow(
+        generation: u64,
+        to_remote: Option<mpsc::Sender<StackToRemoteData>>,
+    ) -> TcpFlow {
+        TcpFlow {
+            generation,
+            to_remote,
+            task: None,
+            remote_open: true,
+            upload_queue_packets: None,
+            upload_pending: Arc::default(),
+            upload_max_bytes: TCP_BRIDGE_FLOW_MAX_BYTES,
+            pending_remote: VecDeque::new(),
+            pending_remote_bytes: 0,
+            has_deferred_remote_data: false,
+            pending_remote_delivery: None,
+            remote_closed: false,
+            remote_aborted: false,
+            send_buffer_idle_since: None,
+            recv_buffer_idle_since: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            hot_send_extra: 0,
+            hot_recv_extra: 0,
+            recv_window_limit: 0,
+        }
+    }
+
+    #[test]
+    fn desktop_hot_flow_promotes_send_and_recv_buffers_within_global_budget_and_reclaims_on_idle_or_close(
+    ) {
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 16,
+        });
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(192, 0, 2, 77);
+        let mut device = PacketDevice::new(1500);
+        let mut iface = Interface::new(
+            InterfaceConfig::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
+        assert_eq!(
+            budget.hot_buffer_budget_bytes(),
+            DESKTOP_HOT_BUFFER_GLOBAL_BUDGET
+        );
+        assert_eq!(budget.hot_buffer_used_bytes(), 0);
+
+        let hot_extra = DESKTOP_HOT_TCP_BUFFER_SIZE - DESKTOP_TCP_BUFFER_SIZE;
+        let ultra_extra = DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE - DESKTOP_TCP_BUFFER_SIZE;
+
+        // Flow A: download promotion 0 -> 512 KiB -> 2 MiB -> 4 MiB.
+        let (dl_handle, dl_cseq, mut dl_sseq) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            50_001,
+            server_ip,
+            443,
+            1500,
+            DESKTOP_TCP_BUFFER_SIZE,
+            DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let mut flows = HashMap::from([(dl_handle, test_tcp_flow(1, None))]);
+
+        let enqueue_dl = |flows: &mut HashMap<SocketHandle, TcpFlow>,
+                          budget: &mut FlowBudgetState,
+                          handle: SocketHandle,
+                          len: usize| {
+            let flow = flows.get_mut(&handle).unwrap();
+            let pending_before = flow.pending_remote_bytes;
+            flow.pending_remote.push_back(Bytes::from(vec![0xab; len]));
+            flow.pending_remote_bytes = pending_before + len;
+            budget.record_pending_remote_enqueue(pending_before, len);
+        };
+
+        // Below 1 MiB threshold -> stays at base 512 KiB, 0 hot budget used.
+        enqueue_dl(&mut flows, &mut budget, dl_handle, TCP_DOWNLOAD_CHUNK_SIZE);
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(dl_handle).send_capacity(),
+            DESKTOP_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&dl_handle].hot_send_extra, 0);
+        assert_eq!(budget.hot_buffer_used_bytes(), 0);
+
+        // At >= 1 MiB downloaded -> promotes send_buffer to 2 MiB.
+        flows.get_mut(&dl_handle).unwrap().tx_bytes = DESKTOP_HOT_TCP_PROMOTE_BYTES;
+        enqueue_dl(&mut flows, &mut budget, dl_handle, TCP_DOWNLOAD_CHUNK_SIZE);
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(dl_handle).send_capacity(),
+            DESKTOP_HOT_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&dl_handle].hot_send_extra, hot_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), hot_extra);
+
+        // At >= 4 MiB downloaded -> promotes send_buffer to 4 MiB.
+        flows.get_mut(&dl_handle).unwrap().tx_bytes = DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES;
+        enqueue_dl(&mut flows, &mut budget, dl_handle, TCP_DOWNLOAD_CHUNK_SIZE);
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(dl_handle).send_capacity(),
+            DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&dl_handle].hot_send_extra, ultra_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), ultra_extra);
+
+        // Acknowledge Flow A's queued bytes so its send_queue empties for idle reclaim later.
+        while sockets.get::<tcp::Socket>(dl_handle).send_queue() > 0 {
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+            let mut acked = 0u32;
+            while let Some(pkt) = device.pop_outbound() {
+                acked = acked.wrapping_add(ipv4_tcp_payload_len(&pkt).unwrap_or(0) as u32);
+            }
+            if acked == 0 {
+                break;
+            }
+            dl_sseq = dl_sseq.wrapping_add(acked);
+            device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                50_001,
+                server_ip,
+                443,
+                dl_cseq,
+                dl_sseq,
+                TCP_ACK,
+                &[],
+            )));
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+        }
+        assert_eq!(sockets.get::<tcp::Socket>(dl_handle).send_queue(), 0);
+
+        // Flow B: upload promotion 512 KiB -> 2 MiB -> 4 MiB.
+        let (ul_handle, mut ul_cseq, ul_sseq) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            50_002,
+            server_ip,
+            443,
+            1500,
+            DESKTOP_TCP_BUFFER_SIZE,
+            DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let (ul_tx, mut ul_rx) = mpsc::channel(16);
+        flows.insert(ul_handle, test_tcp_flow(2, Some(ul_tx)));
+
+        let send_ul_chunk = |iface: &mut Interface,
+                             device: &mut PacketDevice,
+                             sockets: &mut SocketSet<'static>,
+                             cseq: &mut u32,
+                             payload: &[u8]| {
+            device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                50_002,
+                server_ip,
+                443,
+                *cseq,
+                ul_sseq,
+                TCP_ACK | 0x08,
+                payload,
+            )));
+            *cseq = cseq.wrapping_add(payload.len() as u32);
+            iface.poll(Instant::now(), device, sockets);
+        };
+
+        send_ul_chunk(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            &mut ul_cseq,
+            &[1u8; 1024],
+        );
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(ul_rx.try_recv().unwrap().data.len(), 1024);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(ul_handle).recv_capacity(),
+            DESKTOP_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&ul_handle].hot_recv_extra, 0);
+
+        flows.get_mut(&ul_handle).unwrap().rx_bytes = DESKTOP_HOT_TCP_PROMOTE_BYTES;
+        send_ul_chunk(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            &mut ul_cseq,
+            &[2u8; 1024],
+        );
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(ul_rx.try_recv().unwrap().data.len(), 1024);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(ul_handle).recv_capacity(),
+            DESKTOP_HOT_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&ul_handle].hot_recv_extra, hot_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), ultra_extra + hot_extra);
+
+        flows.get_mut(&ul_handle).unwrap().rx_bytes = DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES;
+        while device.pop_outbound().is_some() {}
+        send_ul_chunk(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            &mut ul_cseq,
+            &[3u8; 1024],
+        );
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(ul_rx.try_recv().unwrap().data.len(), 1024);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(ul_handle).recv_capacity(),
+            DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&ul_handle].hot_recv_extra, ultra_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), 2 * ultra_extra);
+
+        // Advertised scaled receive window hits the full WS=4 ceiling (2x base 512 KiB).
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        let ack_pkt = std::iter::from_fn(|| device.pop_outbound())
+            .last()
+            .expect("ACK after upload promotion");
+        let raw_window = usize::from(u16::from_be_bytes([ack_pkt[34], ack_pkt[35]]));
+        assert_eq!(raw_window << 4, usize::from(u16::MAX) << 4);
+
+        // Fill remaining global hot budget: 7 more ultra-hot download flows =>
+        // 9 total * 3.5 MiB = 31.5 MiB used out of 32 MiB (only 512 KiB left).
+        let mut extra_handles = Vec::new();
+        for idx in 0..7u16 {
+            let (h, _, _) = establish_scaled_tcp_socket(
+                &mut iface,
+                &mut device,
+                &mut sockets,
+                client_ip,
+                51_000 + idx,
+                server_ip,
+                443,
+                1500,
+                DESKTOP_TCP_BUFFER_SIZE,
+                DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+            );
+            let mut flow = test_tcp_flow(10 + u64::from(idx), None);
+            flow.tx_bytes = DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES;
+            flows.insert(h, flow);
+            enqueue_dl(&mut flows, &mut budget, h, TCP_DOWNLOAD_CHUNK_SIZE);
+            extra_handles.push(h);
+        }
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        for &h in &extra_handles {
+            assert_eq!(
+                sockets.get::<tcp::Socket>(h).send_capacity(),
+                DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE
+            );
+        }
+        assert_eq!(budget.hot_buffer_used_bytes(), 9 * ultra_extra);
+        assert!(budget.hot_buffer_used_bytes() <= DESKTOP_HOT_BUFFER_GLOBAL_BUDGET);
+
+        // A 10th qualifying flow MUST stay capped at base 512 KiB once budget is full.
+        let (capped_handle, _, _) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            52_000,
+            server_ip,
+            443,
+            1500,
+            DESKTOP_TCP_BUFFER_SIZE,
+            DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let mut capped_flow = test_tcp_flow(99, None);
+        capped_flow.tx_bytes = DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES;
+        flows.insert(capped_handle, capped_flow);
+        enqueue_dl(
+            &mut flows,
+            &mut budget,
+            capped_handle,
+            TCP_DOWNLOAD_CHUNK_SIZE,
+        );
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(capped_handle).send_capacity(),
+            DESKTOP_TCP_BUFFER_SIZE,
+            "extra hot flow must stay capped at 512 KiB when 32 MiB global budget is full"
+        );
+        assert_eq!(flows[&capped_handle].hot_send_extra, 0);
+        assert_eq!(budget.hot_buffer_used_bytes(), 9 * ultra_extra);
+
+        // Idle send shrink on Flow A immediately reclaims 3.5 MiB so the capped flow can promote.
+        let t0 = TokioInstant::now();
+        assert_eq!(
+            release_idle_tcp_send_buffers_with_budget(
+                &mut sockets,
+                &mut flows,
+                Some(&mut budget),
+                t0,
+            ),
+            Some(t0 + TCP_SEND_BUFFER_IDLE)
+        );
+        assert_eq!(
+            release_idle_tcp_send_buffers_with_budget(
+                &mut sockets,
+                &mut flows,
+                Some(&mut budget),
+                t0 + TCP_SEND_BUFFER_IDLE,
+            ),
+            None
+        );
+        assert_eq!(sockets.get::<tcp::Socket>(dl_handle).send_capacity(), 0);
+        assert_eq!(flows[&dl_handle].hot_send_extra, 0);
+        assert_eq!(budget.hot_buffer_used_bytes(), 8 * ultra_extra);
+
+        // A tiny keepalive ping on idle-shrunk Flow A only restores 512 KiB (no hot re-allocation).
+        enqueue_dl(&mut flows, &mut budget, dl_handle, 64);
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(dl_handle).send_capacity(),
+            DESKTOP_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&dl_handle].hot_send_extra, 0);
+
+        // The previously capped 10th flow now promotes cleanly to 4 MiB using the freed budget.
+        enqueue_dl(
+            &mut flows,
+            &mut budget,
+            capped_handle,
+            TCP_DOWNLOAD_CHUNK_SIZE,
+        );
+        write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(capped_handle).send_capacity(),
+            DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE
+        );
+        assert_eq!(flows[&capped_handle].hot_send_extra, ultra_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), 9 * ultra_extra);
+
+        // Closing all flows immediately releases both hot_send_extra and hot_recv_extra back to 0.
+        for &h in flows.keys() {
+            sockets.get_mut::<tcp::Socket>(h).abort();
+        }
+        cleanup_closed_tcp_flows(&mut sockets, &mut flows, &mut budget);
+        assert!(flows.is_empty());
+        assert_eq!(budget.hot_buffer_used_bytes(), 0);
+    }
+
+    #[test]
+    fn idle_desktop_flow_tightens_recv_window_to_compact_nonzero_floor_and_regrows_on_wakeup() {
+        assert_eq!(tcp_idle_rx_buffer_size(1500), TCP_IDLE_RX_BUFFER_SIZE);
+        assert_eq!(
+            tcp_idle_rx_buffer_size(9000),
+            4 * (9000 - TCP_IPV4_HEADERS_LEN)
+        );
+        assert!(tcp_idle_rx_buffer_size(1500) > 0);
+
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 16,
+        });
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(192, 0, 2, 88);
+        let mut device = PacketDevice::new(1500);
+        let mut iface = Interface::new(
+            InterfaceConfig::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
+
+        let (handle, mut cseq, sseq) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            53_001,
+            server_ip,
+            443,
+            1500,
+            DESKTOP_TCP_BUFFER_SIZE,
+            DESKTOP_TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let (to_remote, mut from_stack) = mpsc::channel(8);
+        let mut flows = HashMap::from([(handle, test_tcp_flow(1, Some(to_remote)))]);
+        let t0 = TokioInstant::now();
+
+        // A flow whose receive window was never expanded past pre-open schedules no idle turn.
+        assert_eq!(
+            release_idle_tcp_recv_buffers(&mut sockets, &mut flows, 1500, t0),
+            None
+        );
+
+        // Client uploads data -> opens full 512 KiB Desktop receive window.
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            53_001,
+            server_ip,
+            443,
+            cseq,
+            sseq,
+            TCP_ACK | 0x08,
+            b"hello",
+        )));
+        cseq += 5;
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(flows[&handle].recv_window_limit, DESKTOP_TCP_BUFFER_SIZE);
+
+        // Pending upload reservation holds the window open without starting the idle timer.
+        assert_eq!(
+            release_idle_tcp_recv_buffers(&mut sockets, &mut flows, 1500, t0),
+            None
+        );
+        assert_eq!(flows[&handle].recv_buffer_idle_since, None);
+        assert_eq!(from_stack.try_recv().unwrap().data.as_ref(), b"hello");
+        assert_eq!(flows[&handle].upload_pending.load(Ordering::SeqCst), 0);
+
+        // Once drained and idle, housekeeping schedules tightening at t0 + TCP_RECV_BUFFER_IDLE.
+        assert_eq!(
+            release_idle_tcp_recv_buffers(&mut sockets, &mut flows, 1500, t0),
+            Some(t0 + TCP_RECV_BUFFER_IDLE)
+        );
+        assert_eq!(
+            release_idle_tcp_recv_buffers(
+                &mut sockets,
+                &mut flows,
+                1500,
+                t0 + Duration::from_secs(3),
+            ),
+            Some(t0 + TCP_RECV_BUFFER_IDLE)
+        );
+        assert_eq!(flows[&handle].recv_window_limit, DESKTOP_TCP_BUFFER_SIZE);
+
+        // At deadline, receive window tightens to compact non-zero 32 KiB floor (never 0).
+        assert_eq!(
+            release_idle_tcp_recv_buffers(
+                &mut sockets,
+                &mut flows,
+                1500,
+                t0 + TCP_RECV_BUFFER_IDLE,
+            ),
+            None
+        );
+        assert_eq!(flows[&handle].recv_window_limit, TCP_IDLE_RX_BUFFER_SIZE);
+        assert_eq!(flows[&handle].recv_buffer_idle_since, None);
+
+        // Subsequent idle turns schedule no wakeups at all.
+        assert_eq!(
+            release_idle_tcp_recv_buffers(
+                &mut sockets,
+                &mut flows,
+                1500,
+                t0 + Duration::from_secs(60),
+            ),
+            None
+        );
+
+        // Traffic resumes on the quiet keepalive flow -> seamlessly restores full 512 KiB window.
+        while device.pop_outbound().is_some() {}
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            53_001,
+            server_ip,
+            443,
+            cseq,
+            sseq,
+            TCP_ACK | 0x08,
+            b"wake-up",
+        )));
+        cseq += 7;
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(from_stack.try_recv().unwrap().data.as_ref(), b"wake-up");
+        assert_eq!(flows[&handle].recv_window_limit, DESKTOP_TCP_BUFFER_SIZE);
+        assert_eq!(flows[&handle].recv_buffer_idle_since, None);
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        let ack_pkt = std::iter::from_fn(|| device.pop_outbound())
+            .last()
+            .expect("ACK restoring desktop window");
+        let raw_window = usize::from(u16::from_be_bytes([ack_pkt[34], ack_pkt[35]]));
+        assert_eq!(raw_window << 4, DESKTOP_TCP_BUFFER_SIZE);
+
+        // Hot-promoted upload flow tightens window on idle, keeps backing hot_recv_extra
+        // accounted until socket close, restores 4 MiB window on wakeup, and frees on close.
+        flows.get_mut(&handle).unwrap().rx_bytes = DESKTOP_ULTRA_HOT_TCP_PROMOTE_BYTES;
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            53_001,
+            server_ip,
+            443,
+            cseq,
+            sseq,
+            TCP_ACK | 0x08,
+            b"bulk",
+        )));
+        cseq += 4;
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(from_stack.try_recv().unwrap().data.as_ref(), b"bulk");
+        let ultra_extra = DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE - DESKTOP_TCP_BUFFER_SIZE;
+        assert_eq!(flows[&handle].hot_recv_extra, ultra_extra);
+        assert_eq!(budget.hot_buffer_used_bytes(), ultra_extra);
+
+        let t1 = t0 + Duration::from_secs(100);
+        assert_eq!(
+            release_idle_tcp_recv_buffers(&mut sockets, &mut flows, 1500, t1),
+            Some(t1 + TCP_RECV_BUFFER_IDLE)
+        );
+        assert_eq!(
+            release_idle_tcp_recv_buffers(
+                &mut sockets,
+                &mut flows,
+                1500,
+                t1 + TCP_RECV_BUFFER_IDLE,
+            ),
+            None
+        );
+        assert_eq!(flows[&handle].recv_window_limit, TCP_IDLE_RX_BUFFER_SIZE);
+        assert_eq!(budget.hot_buffer_used_bytes(), ultra_extra);
+
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            53_001,
+            server_ip,
+            443,
+            cseq,
+            sseq,
+            TCP_ACK | 0x08,
+            b"more",
+        )));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+        assert_eq!(from_stack.try_recv().unwrap().data.as_ref(), b"more");
+        assert_eq!(
+            flows[&handle].recv_window_limit,
+            DESKTOP_ULTRA_HOT_TCP_BUFFER_SIZE
+        );
+
+        sockets.get_mut::<tcp::Socket>(handle).abort();
+        cleanup_closed_tcp_flows(&mut sockets, &mut flows, &mut budget);
+        assert_eq!(budget.hot_buffer_used_bytes(), 0);
+    }
+
+    #[test]
+    fn mobile_and_low_memory_profiles_never_promote_hot_buffers_or_schedule_idle_recv_shrink() {
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 16,
+        });
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(192, 0, 2, 99);
+
+        for profile in [
+            TunRuntimeProfile::Mobile,
+            TunRuntimeProfile::MobilePlus,
+            TunRuntimeProfile::LowMemory,
+        ] {
+            let policy =
+                tun_runtime_policy_for_options(TunRuntimeOptions::with_profile(profile)).flows;
+            let mut budget = FlowBudgetState::new(policy);
+            assert_eq!(policy.tcp_buffer_size, TCP_BUFFER_SIZE);
+            assert_eq!(budget.hot_buffer_budget_bytes(), 0);
+
+            let mut device = PacketDevice::new(1500);
+            let mut iface = Interface::new(
+                InterfaceConfig::new(HardwareAddress::Ip),
+                &mut device,
+                Instant::now(),
+            );
+            iface.set_any_ip(true);
+            let mut sockets = SocketSet::new(Vec::new());
+            let (handle, cseq, sseq) = establish_scaled_tcp_socket(
+                &mut iface,
+                &mut device,
+                &mut sockets,
+                client_ip,
+                54_001,
+                server_ip,
+                443,
+                1500,
+                policy.tcp_buffer_size,
+                policy.tcp_initial_rx_buffer_size,
+            );
+            let (to_remote, mut from_stack) = mpsc::channel(8);
+            let mut flow = test_tcp_flow(1, Some(to_remote));
+            flow.tx_bytes = 10 * 1024 * 1024;
+            flow.rx_bytes = 10 * 1024 * 1024;
+            flow.pending_remote
+                .push_back(Bytes::from(vec![0x5a; TCP_BUFFER_SIZE]));
+            flow.pending_remote_bytes = TCP_BUFFER_SIZE;
+            budget.record_pending_remote_enqueue(0, TCP_BUFFER_SIZE);
+            let mut flows = HashMap::from([(handle, flow)]);
+
+            write_remote_data_to_sockets(&mut sockets, &mut flows, &mut budget);
+            assert_eq!(
+                sockets.get::<tcp::Socket>(handle).send_capacity(),
+                TCP_BUFFER_SIZE,
+                "{profile:?} must never promote send_buffer"
+            );
+
+            device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                54_001,
+                server_ip,
+                443,
+                cseq,
+                sseq,
+                TCP_ACK | 0x08,
+                &[0x3c; 1024],
+            )));
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+            read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+            assert_eq!(from_stack.try_recv().unwrap().data.len(), 1024);
+            assert_eq!(
+                sockets.get::<tcp::Socket>(handle).recv_capacity(),
+                TCP_BUFFER_SIZE,
+                "{profile:?} must never promote recv_buffer"
+            );
+            assert_eq!(flows[&handle].hot_send_extra, 0);
+            assert_eq!(flows[&handle].hot_recv_extra, 0);
+            assert_eq!(budget.hot_buffer_used_bytes(), 0);
+            assert_eq!(
+                release_idle_tcp_recv_buffers(&mut sockets, &mut flows, 1500, TokioInstant::now()),
+                None,
+                "{profile:?} must never schedule idle recv tightening"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_arena_and_scratch_handles_reuse_allocations_across_ticks_and_release_when_idle() {
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 16,
+        });
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(192, 0, 2, 101);
+        let mut device = PacketDevice::new(1500);
+        let mut iface = Interface::new(
+            InterfaceConfig::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut budget = FlowBudgetState::new(MOBILE_FLOW_BUDGET_POLICY);
+
+        // Two compact (32 KiB) flows exercise both multi-flow handle scratch reuse
+        // and smoltcp rx_buffer wrap-around coalescing through scratch_upload_arena.
+        let (h1, mut cseq1, sseq1) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            55_001,
+            server_ip,
+            443,
+            1500,
+            TCP_BUFFER_SIZE,
+            TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let (h2, mut cseq2, sseq2) = establish_scaled_tcp_socket(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            client_ip,
+            55_002,
+            server_ip,
+            443,
+            1500,
+            TCP_BUFFER_SIZE,
+            TCP_INITIAL_RX_BUFFER_SIZE,
+        );
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let mut flows = HashMap::from([
+            (h1, test_tcp_flow(1, Some(tx1))),
+            (h2, test_tcp_flow(2, Some(tx2))),
+        ]);
+
+        // Pump 40 KiB (> 32 KiB rx_buffer capacity) across ticks so the ring buffer wraps
+        // and scratch_upload_arena reclaims & reuses its single 64 KiB slab cleanly.
+        let mut sent_h1 = Vec::new();
+        let mut got_h1 = Vec::new();
+        for round in 0..30u8 {
+            let chunk = vec![round.wrapping_add(1); 1400];
+            sent_h1.extend_from_slice(&chunk);
+            device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                55_001,
+                server_ip,
+                443,
+                cseq1,
+                sseq1,
+                TCP_ACK | 0x08,
+                &chunk,
+            )));
+            cseq1 += chunk.len() as u32;
+            // Small interactive frame on flow 2 exercises the interactive scratch queue.
+            device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+                client_ip,
+                55_002,
+                server_ip,
+                443,
+                cseq2,
+                sseq2,
+                TCP_ACK | 0x08,
+                b"ping",
+            )));
+            cseq2 += 4;
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+            read_socket_data_to_remote(&tun, &mut sockets, &mut flows, &mut budget);
+            while let Ok(msg) = rx1.try_recv() {
+                got_h1.extend_from_slice(&msg.data);
+            }
+            assert_eq!(rx2.try_recv().unwrap().data.as_ref(), b"ping");
+        }
+        assert_eq!(got_h1, sent_h1);
+        assert!(budget.scratch_interactive_handles.capacity() >= 1);
+        assert!(budget.scratch_upload_arena.capacity() > 0);
+
+        // Reclaiming idle scratch drops all scratch allocations back to 0.
+        budget.release_idle_scratch();
+        assert_eq!(budget.scratch_interactive_handles.capacity(), 0);
+        assert_eq!(budget.scratch_bulk_handles.capacity(), 0);
+        assert_eq!(budget.scratch_closed_handles.capacity(), 0);
+        assert_eq!(budget.scratch_upload_arena.capacity(), 0);
     }
 }

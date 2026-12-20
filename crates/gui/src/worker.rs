@@ -33,6 +33,7 @@ pub enum Job {
     Lease,
     Export(PathBuf),
     Page(usize),
+    Wake,
     FetchFavicon {
         domain: String,
         persist: bool,
@@ -48,6 +49,7 @@ impl Job {
             self,
             Job::Import(_)
                 | Job::Page(_)
+                | Job::Wake
                 | Job::Explain { .. }
                 | Job::FetchFavicon { persist: false, .. }
         )
@@ -360,7 +362,7 @@ async fn lease(pid: u32, endpoint: std::net::SocketAddr) -> Result<()> {
 }
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const OFFLINE_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const GROUPS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const ENV_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -371,6 +373,37 @@ fn poll_interval(ipc_online: bool, window_visible: bool) -> Duration {
         VISIBLE_POLL_INTERVAL
     } else {
         OFFLINE_POLL_INTERVAL
+    }
+}
+
+pub fn set_window_visible(
+    window_visible: &AtomicBool,
+    jobs: &UnboundedSender<Job>,
+    visible: bool,
+) -> bool {
+    let was_visible = window_visible.swap(visible, Ordering::AcqRel);
+    if visible && !was_visible {
+        let _ = jobs.send(Job::Wake);
+    }
+    was_visible
+}
+
+enum PollWake {
+    Closed,
+    Job(Job),
+    Timer,
+}
+
+async fn wait_next_job(
+    jobs: &mut UnboundedReceiver<Job>,
+    ipc_online: bool,
+    window_visible: &AtomicBool,
+) -> PollWake {
+    let interval = poll_interval(ipc_online, window_visible.load(Ordering::Acquire));
+    match tokio::time::timeout(interval, jobs.recv()).await {
+        Ok(None) => PollWake::Closed,
+        Ok(Some(job)) => PollWake::Job(job),
+        Err(_) => PollWake::Timer,
     }
 }
 
@@ -413,6 +446,7 @@ fn job_mutates_groups(job: &Job) -> bool {
         | Job::Lease
         | Job::Export(_)
         | Job::Page(_)
+        | Job::Wake
         | Job::FetchFavicon { .. } => false,
     }
 }
@@ -456,10 +490,13 @@ impl GroupsCache {
         if self.force_refresh {
             return true;
         }
+        if !window_visible {
+            return false;
+        }
         let Some(last_at) = self.last_groups_at else {
             return true;
         };
-        window_visible && now.saturating_duration_since(last_at) >= GROUPS_REFRESH_INTERVAL
+        now.saturating_duration_since(last_at) >= GROUPS_REFRESH_INTERVAL
     }
 
     fn should_refresh(
@@ -469,6 +506,12 @@ impl GroupsCache {
         window_visible: bool,
         now: Instant,
     ) -> bool {
+        if self.force_refresh {
+            return true;
+        }
+        if !window_visible {
+            return false;
+        }
         self.should_prefetch(window_visible, now)
             || self.last_session != Some(session)
             || self.last_rule_revision != rule_revision
@@ -517,8 +560,12 @@ impl EnvCheckCache {
         ipc_online: bool,
         network_state: Option<NetworkState>,
         proxy_endpoint: Option<std::net::SocketAddr>,
+        window_visible: bool,
         now: Instant,
     ) -> bool {
+        if !window_visible {
+            return false;
+        }
         if self.force_refresh {
             return true;
         }
@@ -591,46 +638,53 @@ async fn sample(
     groups_cache: &mut GroupsCache,
 ) -> io::Result<ControlStatus> {
     let now = Instant::now();
-    let wants_groups_page = !matches!(page, 3 | 7);
-    let prefetch_groups = wants_groups_page && groups_cache.should_prefetch(window_visible, now);
-    let mut s = call(
-        pipe,
-        pid,
+    let wants_groups_page = window_visible && !matches!(page, 3 | 7);
+    let prefetch_groups = if window_visible {
+        wants_groups_page && groups_cache.should_prefetch(true, now)
+    } else {
+        groups_cache.force_refresh
+    };
+    let command = if !window_visible {
+        if prefetch_groups {
+            Control::Groups { offset: 0 }
+        } else {
+            Control::Diagnostics
+        }
+    } else {
         match page {
             3 => Control::Profiles,
             7 => Control::Diagnostics,
             _ if prefetch_groups => Control::Groups { offset: 0 },
             _ => Control::Diagnostics,
-        },
-    )
-    .await?;
+        }
+    };
+    let mut s = call(pipe, pid, command).await?;
     let online = s.network == NetworkState::Connected;
     if let Some(d) = s.details.as_mut() {
-        if wants_groups_page {
-            if prefetch_groups {
+        if prefetch_groups {
+            if window_visible {
+                paginate_groups(pipe, pid, page, d).await?;
+            }
+            groups_cache.store(d.session, d.metrics.rule_revision, &d.members, d.more, now);
+        } else if wants_groups_page
+            && groups_cache.should_refresh(d.session, d.metrics.rule_revision, window_visible, now)
+        {
+            if let Some(first) = call(pipe, pid, Control::Groups { offset: 0 })
+                .await?
+                .details
+                && d.session == first.session
+            {
+                d.members = first.members;
+                d.more = first.more;
                 paginate_groups(pipe, pid, page, d).await?;
                 groups_cache.store(d.session, d.metrics.rule_revision, &d.members, d.more, now);
-            } else if groups_cache.should_refresh(
-                d.session,
-                d.metrics.rule_revision,
-                window_visible,
-                now,
-            ) {
-                if let Some(first) = call(pipe, pid, Control::Groups { offset: 0 })
-                    .await?
-                    .details
-                    && d.session == first.session
-                {
-                    d.members = first.members;
-                    d.more = first.more;
-                    paginate_groups(pipe, pid, page, d).await?;
-                    groups_cache.store(d.session, d.metrics.rule_revision, &d.members, d.more, now);
-                }
-            } else {
-                groups_cache.apply_cached(d);
             }
-        } else if groups_cache.last_session == Some(d.session) && d.members.is_empty() {
-            d.members = clone_members(&groups_cache.cached_members);
+        } else if groups_cache.last_session == Some(d.session) {
+            groups_cache.apply_cached(d);
+        } else if !window_visible && groups_cache.last_session.is_some() {
+            // Session changed while hidden in tray; drop stale cached members instead of
+            // pulling full group pages in the background.
+            groups_cache.clear();
         }
         if online && window_visible && page == 1 {
             if let Ok(resp) = call(pipe, pid, Control::Connections { after: 0 }).await
@@ -701,7 +755,7 @@ async fn run(
             WorkerError::Notice(admin_notice(setup::classify_admin_error(&e.to_string())))
         })?,
         Job::Recover => system_proxy::recover(&journal())?,
-        Job::Page(_) | Job::FetchFavicon { .. } => {}
+        Job::Page(_) | Job::Wake | Job::FetchFavicon { .. } => {}
         job => {
             let pid = setup::pid().ok_or("offline")?;
             match job {
@@ -911,7 +965,7 @@ pub fn start(
                 let mut groups_cache = GroupsCache::default();
                 let mut env_cache = EnvCheckCache::default();
                 loop {
-                    let is_window_visible = window_visible.load(Ordering::Relaxed);
+                    let is_window_visible = window_visible.load(Ordering::Acquire);
                     let pid = if pipe == DEFAULT_PIPE {
                         setup::pid()
                     } else {
@@ -949,49 +1003,54 @@ pub fn start(
                     let network_state = s.as_ref().map(|v| v.network);
                     let proxy_endpoint = s.as_ref().and_then(|v| v.proxy_address);
                     let now = Instant::now();
-                    let (proxy, service_info) =
-                        if env_cache.should_refresh(ipc_online, network_state, proxy_endpoint, now)
-                        {
-                            let proxy = proxy_endpoint.is_some_and(|endpoint| {
-                                system_proxy::matches_endpoint(endpoint).unwrap_or(false)
-                            });
-                            let info = if pipe == DEFAULT_PIPE {
-                                setup::service_info()
-                            } else {
-                                None
-                            };
-                            env_cache.store(
-                                ipc_online,
-                                network_state,
-                                proxy_endpoint,
-                                proxy,
-                                info,
-                                now,
-                            );
-                            (proxy, info)
+                    let (proxy, service_info) = if env_cache.should_refresh(
+                        ipc_online,
+                        network_state,
+                        proxy_endpoint,
+                        is_window_visible,
+                        now,
+                    ) {
+                        let proxy = proxy_endpoint.is_some_and(|endpoint| {
+                            system_proxy::matches_endpoint(endpoint).unwrap_or(false)
+                        });
+                        let info = if pipe == DEFAULT_PIPE {
+                            setup::service_info()
                         } else {
-                            (env_cache.cached_proxy, env_cache.cached_service_info)
+                            None
                         };
+                        env_cache.store(
+                            ipc_online,
+                            network_state,
+                            proxy_endpoint,
+                            proxy,
+                            info,
+                            now,
+                        );
+                        (proxy, info)
+                    } else {
+                        (env_cache.cached_proxy, env_cache.cached_service_info)
+                    };
                     if tx
                         .send(Event::Sample(s, ipc_online, proxy, service_info))
                         .is_err()
                     {
                         break;
                     }
-                    match tokio::time::timeout(
-                        poll_interval(ipc_online, window_visible.load(Ordering::Relaxed)),
-                        jobs.recv(),
-                    )
-                    .await
-                    {
-                        Ok(None) => break,
-                        Ok(Some(Job::Page(p))) => page = p,
-                        Ok(Some(Job::FetchFavicon {
+                    match wait_next_job(&mut jobs, ipc_online, &window_visible).await {
+                        PollWake::Closed => break,
+                        PollWake::Job(Job::Wake) => {
+                            if window_visible.load(Ordering::Acquire) {
+                                groups_cache.mark_force_refresh();
+                                env_cache.mark_force_refresh();
+                            }
+                        }
+                        PollWake::Job(Job::Page(p)) => page = p,
+                        PollWake::Job(Job::FetchFavicon {
                             domain,
                             persist,
                             proxy_addr,
                             allow_network,
-                        })) => {
+                        }) => {
                             let sem = favicon_sem.clone();
                             let tx_fav = tx.clone();
                             let allow_persist = persist && pipe == DEFAULT_PIPE;
@@ -1056,12 +1115,12 @@ pub fn start(
                                 });
                             });
                         }
-                        Ok(Some(Job::Explain {
+                        PollWake::Job(Job::Explain {
                             host,
                             process,
                             port,
                             tcp,
-                        })) => {
+                        }) => {
                             let target_pid = if pipe == DEFAULT_PIPE {
                                 setup::pid()
                             } else {
@@ -1085,7 +1144,7 @@ pub fn start(
                                 let _ = tx.send(Event::Explained(decision));
                             }
                         }
-                        Ok(Some(job)) => {
+                        PollWake::Job(job) => {
                             let (job, background) = match job {
                                 Job::Sync(command) => (Job::Control(command), true),
                                 other => (other, false),
@@ -1119,7 +1178,7 @@ pub fn start(
                             }
                             let _ = tx.send(Event::Done(result.map(|_| success), background));
                         }
-                        Err(_) => {}
+                        PollWake::Timer => {}
                     }
                 }
             })
@@ -1178,6 +1237,7 @@ mod tests {
             .allowed_in_observer()
         );
         assert!(Job::Page(2).allowed_in_observer());
+        assert!(Job::Wake.allowed_in_observer());
     }
 
     #[test]
@@ -1282,8 +1342,46 @@ mod tests {
     fn poll_interval_slows_down_when_hidden_in_tray() {
         assert_eq!(poll_interval(true, true), Duration::from_secs(1));
         assert_eq!(poll_interval(false, true), Duration::from_secs(3));
-        assert_eq!(poll_interval(true, false), Duration::from_secs(5));
-        assert_eq!(poll_interval(false, false), Duration::from_secs(5));
+        assert_eq!(poll_interval(true, false), Duration::from_secs(15));
+        assert_eq!(poll_interval(false, false), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn hidden_window_poll_wakes_immediately_when_window_becomes_visible() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let visible = Arc::new(AtomicBool::new(false));
+            let (tx, mut rx) = unbounded_channel();
+
+            // Already hidden -> hiding again must not send a spurious wake job.
+            assert!(!set_window_visible(&visible, &tx, false));
+            assert!(rx.try_recv().is_err());
+
+            let visible_bg = Arc::clone(&visible);
+            let tx_bg = tx.clone();
+            let started = Instant::now();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let was_visible = set_window_visible(&visible_bg, &tx_bg, true);
+                assert!(!was_visible);
+            });
+
+            let wake = wait_next_job(&mut rx, true, &visible).await;
+            let elapsed = started.elapsed();
+            assert!(matches!(wake, PollWake::Job(Job::Wake)));
+            assert!(visible.load(Ordering::Acquire));
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "expected immediate wake on reopen instead of 15s tray sleep, got {elapsed:?}"
+            );
+
+            // Already visible -> repeated visibility set must not queue duplicate wakes.
+            assert!(set_window_visible(&visible, &tx, true));
+            assert!(rx.try_recv().is_err());
+        });
     }
 
     #[test]
@@ -1292,6 +1390,8 @@ mod tests {
         let mut cache = GroupsCache::default();
         assert!(cache.should_prefetch(true, t0));
         assert!(cache.should_refresh(10, Some(1), true, t0));
+        assert!(!cache.should_prefetch(false, t0));
+        assert!(!cache.should_refresh(10, Some(1), false, t0));
 
         let member = GroupMember {
             group: "PROXY".into(),
@@ -1310,9 +1410,12 @@ mod tests {
         assert!(!cache.should_refresh(10, Some(1), true, t_5s));
         assert!(!cache.should_refresh(10, Some(1), false, t_5s));
 
-        // Session or rule_revision change triggers immediate refresh.
+        // Session or rule_revision change triggers immediate refresh when visible,
+        // but skips background group pagination while hidden in tray.
         assert!(cache.should_refresh(11, Some(1), true, t_5s));
         assert!(cache.should_refresh(10, Some(2), true, t_5s));
+        assert!(!cache.should_refresh(11, Some(1), false, t_5s));
+        assert!(!cache.should_refresh(10, Some(2), false, t_5s));
 
         // 10s elapsed refreshes only while visible, stays cached when hidden in tray.
         let t_10s = t0 + Duration::from_secs(10);
@@ -1326,10 +1429,11 @@ mod tests {
         assert!(cache.should_prefetch(false, t_5s));
         assert!(cache.should_refresh(10, Some(1), false, t_5s));
 
-        // Clearing cache restores empty state and triggers refresh.
+        // Clearing cache restores empty state and refreshes once visible (not while hidden).
         cache.clear();
         assert!(cache.cached_members.is_empty());
-        assert!(cache.should_prefetch(false, t_5s));
+        assert!(!cache.should_prefetch(false, t_5s));
+        assert!(cache.should_prefetch(true, t_5s));
     }
 
     #[test]
@@ -1337,7 +1441,8 @@ mod tests {
         let t0 = Instant::now();
         let addr: std::net::SocketAddr = "127.0.0.1:17871".parse().unwrap();
         let mut cache = EnvCheckCache::default();
-        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), t0));
+        assert!(!cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), false, t0));
+        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), true, t0));
 
         let info = setup::ServiceInfoView {
             installed: true,
@@ -1355,22 +1460,42 @@ mod tests {
         );
 
         let t_4s = t0 + Duration::from_secs(4);
-        assert!(!cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), t_4s));
+        assert!(!cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), true, t_4s));
 
-        // IPC online/offline flip refreshes immediately.
-        assert!(cache.should_refresh(false, Some(NetworkState::Connected), Some(addr), t_4s));
-        // NetworkState transition refreshes immediately.
-        assert!(cache.should_refresh(true, Some(NetworkState::Disconnected), Some(addr), t_4s));
-        // Proxy endpoint change refreshes immediately.
-        assert!(cache.should_refresh(true, Some(NetworkState::Connected), None, t_4s));
+        // IPC online/offline flip refreshes immediately while visible.
+        assert!(cache.should_refresh(false, Some(NetworkState::Connected), Some(addr), true, t_4s));
+        // NetworkState transition refreshes immediately while visible.
+        assert!(cache.should_refresh(
+            true,
+            Some(NetworkState::Disconnected),
+            Some(addr),
+            true,
+            t_4s
+        ));
+        // Proxy endpoint change refreshes immediately while visible.
+        assert!(cache.should_refresh(true, Some(NetworkState::Connected), None, true, t_4s));
 
-        // 10s steady-state TTL refreshes.
+        // 10s steady-state TTL refreshes only while visible; skips SCM/registry while hidden.
         let t_10s = t0 + Duration::from_secs(10);
-        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), t_10s));
+        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), true, t_10s));
+        assert!(!cache.should_refresh(
+            true,
+            Some(NetworkState::Connected),
+            Some(addr),
+            false,
+            t_10s
+        ));
 
-        // Forced refresh (e.g. after Admin / Recover / Lease) triggers immediately.
+        // Forced refresh (e.g. after Admin / Recover / Lease / Wake) waits until visible.
         cache.mark_force_refresh();
-        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), t_4s));
+        assert!(!cache.should_refresh(
+            true,
+            Some(NetworkState::Connected),
+            Some(addr),
+            false,
+            t_4s
+        ));
+        assert!(cache.should_refresh(true, Some(NetworkState::Connected), Some(addr), true, t_4s));
     }
 
     #[test]
@@ -1400,12 +1525,14 @@ mod tests {
             assert!(job_mutates_groups(&job));
         }
         assert!(!job_mutates_groups(&Job::Page(1)));
+        assert!(!job_mutates_groups(&Job::Wake));
         assert!(!job_mutates_groups(&Job::Control(Control::CheckPrimary)));
 
         assert!(job_mutates_env(&Job::Admin("install")));
         assert!(job_mutates_env(&Job::Recover));
         assert!(job_mutates_env(&Job::Lease));
         assert!(job_mutates_env(&Job::Control(Control::Disconnect)));
+        assert!(!job_mutates_env(&Job::Wake));
         assert!(!job_mutates_env(&Job::Control(Control::ProbeGroups)));
     }
 }
