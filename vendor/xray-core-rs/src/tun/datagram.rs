@@ -57,16 +57,20 @@ pub(super) async fn bridge(
                     }
                 },
                 |_source, payload| {
-                    let stack = &context.stack_tx;
+                    let context = &context;
                     async move {
-                        stack
-                            .send(StackEvent::UdpDatagram {
-                                client: key.client.into_endpoint(),
-                                source: key.target.into_endpoint(),
-                                payload,
-                            })
+                        if context
+                            .send_udp_reply_direct(
+                                key.target.into_endpoint(),
+                                key.client.into_endpoint(),
+                                &payload,
+                            )
                             .await
-                            .map_err(|_| std::io::Error::other("TUN stack closed"))
+                        {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("TUN stack closed"))
+                        }
                     }
                 },
             )

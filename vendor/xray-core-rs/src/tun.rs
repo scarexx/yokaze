@@ -89,6 +89,9 @@ const DESKTOP_STACK_CONTROL_CHANNEL_DEPTH: usize = 128;
 const DESKTOP_STACK_BULK_DATA_CHANNEL_DEPTH: usize = 256;
 const STACK_CONTROL_DRAIN_PER_TICK: usize = 64;
 const STACK_BULK_DATA_DRAIN_PER_TICK: usize = 64;
+/// Tighter bulk chunk budget per tick while UDP flows are active so inbound
+/// gaming/voice packets are polled 2-3x more frequently without starving TCP.
+const STACK_BULK_DATA_DRAIN_UDP_ACTIVE: usize = 24;
 const TCP_BRIDGE_CHANNEL_DEPTH: usize = 256;
 const MOBILE_TCP_BRIDGE_CHANNEL_DEPTH: usize = 128;
 const LOW_MEMORY_TCP_BRIDGE_CHANNEL_DEPTH: usize = 64;
@@ -171,6 +174,10 @@ const MAX_DNS_UDP_TASKS: usize = 64;
 const MAX_DNS_TCP_FLOWS: usize = 32;
 const TCP_REMOTE_DRAIN_MAX_PASSES_PER_TICK: usize = 4;
 const TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK: usize = 4 * 1024 * 1024;
+/// Shorter TCP drain quantum when UDP flows are active (games/voice) so the
+/// stack event loop returns quickly to service inbound UDP/control traffic.
+const TCP_REMOTE_DRAIN_UDP_ACTIVE_MAX_PASSES: usize = 2;
+const TCP_REMOTE_DRAIN_UDP_ACTIVE_MAX_BYTES: usize = 512 * 1024;
 /// The least time between two housekeeping turns of the TUN loop: the
 /// close-wait sweep, the DNS connection pool prune and the buffer statistics.
 /// It is not a tick: see [`TunHousekeeping`].
@@ -1797,7 +1804,8 @@ pub(crate) async fn serve_tun_endpoint(
             }
         }
 
-        tcp_stack_dirty |= drain_split_stack_events(
+        let udp_active = !udp_flows.is_empty();
+        tcp_stack_dirty |= drain_split_stack_events_with_budget(
             &mut stack_rx,
             &mut bulk_data_rx,
             &mut delayed_stack_events,
@@ -1806,7 +1814,18 @@ pub(crate) async fn serve_tun_endpoint(
             &mut udp_flows,
             &mut device,
             Some(tun.as_ref()),
+            if udp_active {
+                STACK_BULK_DATA_DRAIN_UDP_ACTIVE
+            } else {
+                STACK_BULK_DATA_DRAIN_PER_TICK
+            },
         );
+        if matches!(
+            flush_priority_outbound(&tun, &mut device).await,
+            TunOutboundFlush::QueueClosed
+        ) {
+            break;
+        }
         let housekeeping_now = TokioInstant::now();
         let housekeeping_due = housekeeping.is_due(housekeeping_now);
         if housekeeping_due {
@@ -1826,6 +1845,7 @@ pub(crate) async fn serve_tun_endpoint(
         if !outbound_backpressured
             && (tcp_stack_dirty || (timer_expired && sleep_for.drive_tcp_stack_on_expiry))
         {
+            let udp_active = !udp_flows.is_empty();
             drive_tun_tcp_stack(
                 &tun,
                 &mut iface,
@@ -1838,11 +1858,17 @@ pub(crate) async fn serve_tun_endpoint(
                 shutdown.clone(),
                 &mut bridge_tasks,
                 tcp_stack_dirty,
+                udp_active,
             );
             tcp_stack_driven = true;
             tcp_stack_dirty = false;
 
-            if drain_split_stack_events(
+            let post_bulk_budget = if !udp_flows.is_empty() {
+                STACK_BULK_DATA_DRAIN_UDP_ACTIVE
+            } else {
+                STACK_BULK_DATA_DRAIN_PER_TICK
+            };
+            if drain_split_stack_events_with_budget(
                 &mut stack_rx,
                 &mut bulk_data_rx,
                 &mut delayed_stack_events,
@@ -1851,7 +1877,15 @@ pub(crate) async fn serve_tun_endpoint(
                 &mut udp_flows,
                 &mut device,
                 Some(tun.as_ref()),
+                post_bulk_budget,
             ) {
+                if matches!(
+                    flush_priority_outbound(&tun, &mut device).await,
+                    TunOutboundFlush::QueueClosed
+                ) {
+                    break;
+                }
+                let udp_active = !udp_flows.is_empty();
                 drive_tun_tcp_stack(
                     &tun,
                     &mut iface,
@@ -1864,8 +1898,14 @@ pub(crate) async fn serve_tun_endpoint(
                     shutdown.clone(),
                     &mut bridge_tasks,
                     true,
+                    udp_active,
                 );
                 tcp_stack_driven = true;
+            } else if matches!(
+                flush_priority_outbound(&tun, &mut device).await,
+                TunOutboundFlush::QueueClosed
+            ) {
+                break;
             }
         }
         if tcp_stack_driven {
@@ -1956,6 +1996,24 @@ enum TunOutboundFlush {
     QueueClosed,
 }
 
+/// Flushes only latency-sensitive priority outbound packets (UDP/ICMP) ahead
+/// of heavy TCP stack polling so replies leave immediately.
+async fn flush_priority_outbound(tun: &TunEndpoint, device: &mut PacketDevice) -> TunOutboundFlush {
+    while let Some(packet) = device.front_priority_outbound().cloned() {
+        match tun.push_outbound(packet).await {
+            Ok(()) => {
+                device.pop_priority_outbound();
+            }
+            Err(TunError::QueueFull) => return TunOutboundFlush::Backpressured,
+            Err(TunError::QueueClosed) => return TunOutboundFlush::QueueClosed,
+            Err(TunError::PacketTooLarge { .. }) => {
+                device.pop_priority_outbound();
+            }
+        }
+    }
+    TunOutboundFlush::Complete
+}
+
 async fn flush_tun_outbound(tun: &TunEndpoint, device: &mut PacketDevice) -> TunOutboundFlush {
     while let Some(packet) = device.front_outbound().cloned() {
         match tun.push_outbound(packet).await {
@@ -1988,9 +2046,29 @@ fn drive_tun_tcp_stack(
     shutdown: watch::Receiver<bool>,
     bridge_tasks: &mut JoinSet<()>,
     tcp_state_dirty: bool,
+    udp_active: bool,
 ) {
     if tcp_state_dirty || flow_budget_state.pending_total_bytes() > 0 {
-        drain_tcp_remote_data_to_sockets(iface, device, sockets, tcp_flows, flow_budget_state);
+        let (max_passes, max_bytes) = if udp_active {
+            (
+                TCP_REMOTE_DRAIN_UDP_ACTIVE_MAX_PASSES,
+                TCP_REMOTE_DRAIN_UDP_ACTIVE_MAX_BYTES,
+            )
+        } else {
+            (
+                TCP_REMOTE_DRAIN_MAX_PASSES_PER_TICK,
+                TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK,
+            )
+        };
+        drain_tcp_remote_data_to_sockets_with_quantum(
+            iface,
+            device,
+            sockets,
+            tcp_flows,
+            flow_budget_state,
+            max_passes,
+            max_bytes,
+        );
     }
 
     // Split `Interface::poll` around the socket reads. Egress builds the ACKs
@@ -2360,6 +2438,31 @@ fn dns_tcp_flow_limit(global_tcp_flow_limit: usize) -> usize {
 impl TunRuntimeContext {
     /// Sends priority DNS-over-TCP response frames on the control/UDP/DNS
     /// channel so DNS replies are never stalled behind bulk TCP downloads.
+    /// Direct UDP reply fast-lane: builds the IP/UDP datagram and pushes it
+    /// straight to `TunEndpoint` without waiting behind bulk TCP ticks in
+    /// `serve_tun_endpoint`. Preserves best-effort UDP semantics on `QueueFull`
+    /// and returns `false` only when the TUN endpoint has closed.
+    pub(super) async fn send_udp_reply_direct(
+        &self,
+        source: IpEndpoint,
+        client: IpEndpoint,
+        payload: &[u8],
+    ) -> bool {
+        let Some(packet) = build_udp_packet(source, client, payload) else {
+            return true;
+        };
+        match self.tun.push_outbound(packet).await {
+            Ok(()) => true,
+            Err(TunError::QueueFull) => {
+                self.tun.record_tun_fd_outbound_drops(1);
+                true
+            }
+            Err(TunError::PacketTooLarge { .. }) => true,
+            Err(TunError::QueueClosed) => false,
+        }
+    }
+
+    /// Sends TCP download data over the priority control channel (used by DNS-over-TCP)
     async fn send_remote_data(
         &self,
         handle: SocketHandle,
@@ -3275,9 +3378,10 @@ fn drain_stack_events(
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "split event drain operates on control, bulk, and stack state together"
+    reason = "test helper mirrors split event drain state"
 )]
 fn drain_split_stack_events(
     control_rx: &mut mpsc::Receiver<StackEvent>,
@@ -3288,6 +3392,34 @@ fn drain_split_stack_events(
     udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     device: &mut PacketDevice,
     tun: Option<&TunEndpoint>,
+) -> bool {
+    drain_split_stack_events_with_budget(
+        control_rx,
+        bulk_data_rx,
+        delayed_stack_events,
+        tcp_flows,
+        flow_budget_state,
+        udp_flows,
+        device,
+        tun,
+        STACK_BULK_DATA_DRAIN_PER_TICK,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split event drain operates on control, bulk, and stack state together"
+)]
+fn drain_split_stack_events_with_budget(
+    control_rx: &mut mpsc::Receiver<StackEvent>,
+    bulk_data_rx: &mut mpsc::Receiver<StackEvent>,
+    delayed_stack_events: &mut VecDeque<StackEvent>,
+    tcp_flows: &mut HashMap<SocketHandle, TcpFlow>,
+    flow_budget_state: &mut FlowBudgetState,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    device: &mut PacketDevice,
+    tun: Option<&TunEndpoint>,
+    bulk_limit: usize,
 ) -> bool {
     let mut tcp_stack_dirty = false;
 
@@ -3325,7 +3457,7 @@ fn drain_split_stack_events(
 
     // 3. Drain a bounded burst of bulk TCP `RemoteData` chunks so bulk streams
     //    make steady progress every tick without blocking priority events.
-    for _ in 0..STACK_BULK_DATA_DRAIN_PER_TICK {
+    for _ in 0..bulk_limit {
         let Ok(event) = bulk_data_rx.try_recv() else {
             break;
         };
@@ -3516,6 +3648,7 @@ fn record_flow_counts(
     );
 }
 
+#[cfg(test)]
 fn drain_tcp_remote_data_to_sockets(
     iface: &mut Interface,
     device: &mut PacketDevice,
@@ -3523,10 +3656,30 @@ fn drain_tcp_remote_data_to_sockets(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_budget_state: &mut FlowBudgetState,
 ) {
+    drain_tcp_remote_data_to_sockets_with_quantum(
+        iface,
+        device,
+        sockets,
+        flows,
+        flow_budget_state,
+        TCP_REMOTE_DRAIN_MAX_PASSES_PER_TICK,
+        TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK,
+    );
+}
+
+fn drain_tcp_remote_data_to_sockets_with_quantum(
+    iface: &mut Interface,
+    device: &mut PacketDevice,
+    sockets: &mut SocketSet<'static>,
+    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    flow_budget_state: &mut FlowBudgetState,
+    max_passes: usize,
+    max_bytes: usize,
+) {
     let mut drained_bytes = 0usize;
     let mut polled_after_stall = false;
 
-    for _ in 0..TCP_REMOTE_DRAIN_MAX_PASSES_PER_TICK {
+    for _ in 0..max_passes {
         let written = write_remote_data_to_sockets(sockets, flows, flow_budget_state);
         drained_bytes = drained_bytes.saturating_add(written);
 
@@ -3545,7 +3698,7 @@ fn drain_tcp_remote_data_to_sockets(
 
         iface.poll(Instant::now(), device, sockets);
 
-        if drained_bytes >= TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK {
+        if drained_bytes >= max_bytes {
             break;
         }
         polled_after_stall = written == 0;
@@ -6301,11 +6454,7 @@ async fn bridge_udp_dns_outbound_flow(
             biased;
             () = wait_for_connection_close(&mut connection_close) => false,
             changed = shutdown.changed() => changed.is_ok() && !*shutdown.borrow(),
-            sent = context.stack_tx.send(StackEvent::UdpDatagram {
-                client,
-                source: response_source,
-                payload: response,
-            }) => sent.is_ok(),
+            sent = context.send_udp_reply_direct(response_source, client, &response) => sent,
         };
         if !sent {
             break;
@@ -6712,15 +6861,9 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 timing.record_first_response(context.tun.as_ref(), &target, len);
                 context.tun.record_udp_remote_read(len);
                 traffic.record_downlink(len as u64);
-                if context
-                    .stack_tx
-                    .send(StackEvent::UdpDatagram {
-                        client,
-                        source: response_source,
-                        payload,
-                    })
+                if !context
+                    .send_udp_reply_direct(response_source, client, &payload)
                     .await
-                    .is_err()
                 {
                     break;
                 }
@@ -7099,16 +7242,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 .record_first_response(context.tun.as_ref(), &target, payload.len());
             context.tun.record_udp_remote_read(payload.len());
             traffic.record_downlink(payload.len() as u64);
-            if context
-                .stack_tx
-                .send(StackEvent::UdpDatagram {
-                    client,
-                    source,
-                    payload,
-                })
-                .await
-                .is_err()
-            {
+            if !context.send_udp_reply_direct(source, client, &payload).await {
                 return;
             }
         }
@@ -8390,6 +8524,14 @@ impl PacketDevice {
     #[cfg(test)]
     pub(crate) fn push_outbound(&mut self, packet: Bytes) {
         self.outbound.push_back(packet);
+    }
+
+    fn front_priority_outbound(&self) -> Option<&Bytes> {
+        self.priority_outbound.front()
+    }
+
+    fn pop_priority_outbound(&mut self) -> Option<Bytes> {
+        self.priority_outbound.pop_front()
     }
 
     fn front_outbound(&self) -> Option<&Bytes> {

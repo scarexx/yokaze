@@ -850,6 +850,26 @@ impl NetworkLifecycle {
         Some((profile.with_file_name(suffix), scope))
     }
 
+    /// Returns the effective PMTU clamp for `Core`'s local TUN stack.
+    ///
+    /// Local TCP-terminating transports (VLESS/XHTTP/Trojan) terminate TCP inside
+    /// `smoltcp` and open fresh OS sockets with native Windows PMTU, so keeping
+    /// local Wintun at jumbo MTU 9000 (`0` = no clamp) cuts local packet count
+    /// and CPU by ~6x. Encapsulating IP tunnels (AWG/WireGuard) clamp MSS to the
+    /// DPLPMTUD effective MTU to prevent outer UDP fragmentation and PMTU blackholes.
+    fn effective_tun_pmtu_for_core(&self, live: Option<&crate::policy::LivePolicy>) -> u16 {
+        let uses_encapsulating_tunnel = self.config.awg_profile.is_some()
+            || live.is_some_and(|p| {
+                p.primary_node(false)
+                    .is_some_and(|node| p.awg_outbounds().contains_key(&node))
+            });
+        if uses_encapsulating_tunnel {
+            self.pmtu.current_mtu()
+        } else {
+            0
+        }
+    }
+
     #[inline(never)]
     fn restore_fake_ip_cache(&self, core: &Core) {
         let Some((path, _)) = self.fake_ip_cache_target() else {
@@ -1324,7 +1344,7 @@ impl NetworkLifecycle {
                 active_policy = Some(tun_policy);
             }
             self.restore_fake_ip_cache(&core);
-            core.set_effective_pmtu(self.pmtu.current_mtu());
+            core.set_effective_pmtu(self.effective_tun_pmtu_for_core(live.as_deref()));
             set_connect_stage(ConnectStage::CoreStart);
             Box::pin(core.start()).await.map_err(core_error)?;
             if let Some(live) = &live
@@ -1505,7 +1525,7 @@ impl NetworkLifecycle {
             self.persist_fake_ip_cache(old_core);
         }
         self.restore_fake_ip_cache(&new_core);
-        new_core.set_effective_pmtu(self.pmtu.current_mtu());
+        new_core.set_effective_pmtu(self.effective_tun_pmtu_for_core(Some(new_live.as_ref())));
 
         self.clear_check().await;
         self.failover_probe.shutdown().await;
@@ -2218,7 +2238,7 @@ impl NetworkLifecycle {
                 self.pmtu
                     .reset_on_roam(uplink_mtu, std::time::Instant::now());
                 if let Some(core) = self.active.as_ref() {
-                    core.set_effective_pmtu(self.pmtu.current_mtu());
+                    core.set_effective_pmtu(self.effective_tun_pmtu_for_core(self.live.as_deref()));
                 }
                 write_service_log(
                     "pmtu",
