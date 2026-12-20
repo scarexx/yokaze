@@ -176,3 +176,29 @@ class RcPackage(unittest.TestCase):
         for line in workflow.splitlines():
             if "uses: " in line:
                 self.assertRegex(line, r"@[\da-f]{40}(?: |$)")
+
+    def test_signed_release_workflow_guards(self):
+        workflow = (rc.ROOT / ".github/workflows/release.yml").read_text("utf-8")
+        for forbidden in ("pull_request:", "pull_request_target", "actions/checkout@v", "actions/upload-artifact@v"):
+            self.assertNotIn(forbidden, workflow)
+        for required in (
+            "permissions: {}",
+            "needs: verify",
+            "if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')",
+            "YOKAZE_UPDATE_APP_CLIENT_ID",
+            "YOKAZE_UPDATE_TRUSTED_KEYS",
+            "YOKAZE_UPDATE_KEY_ID",
+            "YOKAZE_SIGNING_KEY_PKCS8_B64",
+            "yokaze-sign.exe pubkey",
+            "yokaze-sign.exe sign",
+            "yokaze-sign.exe verify",
+            "update-manifest.json",
+            "update-manifest.sig",
+            "Get-AuthenticodeSignature",
+            "Remove-Item -LiteralPath $keyFile -Force",
+            "Refusing to overwrite already-published release",
+        ):
+            self.assertIn(required, workflow)
+        for line in workflow.splitlines():
+            if "uses: " in line:
+                self.assertRegex(line, r"@[\da-f]{40}(?: |$)")

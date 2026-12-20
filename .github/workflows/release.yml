@@ -1,0 +1,272 @@
+name: Windows Signed Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_TEST_THREADS: 1
+  CARGO_PROFILE_TEST_DEBUG: 0
+  PYTHONUTF8: '1'
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check workspace, lockfile and tag
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Incorrect checkout' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python packaging/release.py --check-project --tag "$env:GITHUB_REF_NAME"
+          } else {
+            python packaging/release.py --check-project
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Project check failed' }
+      - name: Select pinned Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - run: cargo fmt --all -- --check
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p vpn-host --features experimental-awg-tx,experimental-awg-fair
+      - name: Require actual runtime and updater cases, not empty filters
+        run: |
+          function Check-Tests([string]$crate, [string]$filter) {
+            $cmd = @('test', '--locked', '-p', $crate)
+            if ($filter) { $cmd += $filter }
+            cargo @cmd | Tee-Object -Variable report
+            if ($LASTEXITCODE -ne 0 -or -not ($report -match 'test result: ok\. [1-9][0-9]* passed;')) {
+              throw "No passing test suite for $crate $filter"
+            }
+          }
+          Check-Tests 'vpn-ipc' 'awg_experiments_'
+          Check-Tests 'vpn-host' 'awg_runtime_'
+          Check-Tests 'vpn-host' 'inline_awg_netstack_outbound_relays_udp_over_loopback'
+          Check-Tests 'vpn-updater' ''
+      - run: python -m unittest discover -s tests -p "test_net01*.py"
+      - run: python -m unittest discover -s packaging
+      - run: git diff --exit-code -- Cargo.lock
+
+  publish:
+    needs: verify
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate tag and signing configuration (fail-closed)
+        env:
+          YOKAZE_UPDATE_APP_CLIENT_ID: ${{ vars.YOKAZE_UPDATE_APP_CLIENT_ID }}
+          YOKAZE_UPDATE_TRUSTED_KEYS: ${{ vars.YOKAZE_UPDATE_TRUSTED_KEYS }}
+          YOKAZE_UPDATE_KEY_ID: ${{ vars.YOKAZE_UPDATE_KEY_ID }}
+          YOKAZE_SIGNING_KEY_PKCS8_B64: ${{ secrets.YOKAZE_SIGNING_KEY_PKCS8_B64 }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Incorrect checkout' }
+          if ($env:GITHUB_REPOSITORY -cne 'scarexx/yokaze') { throw "Unexpected repository: $env:GITHUB_REPOSITORY" }
+          python packaging/release.py --check-project --tag "$env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw 'Tag does not match Cargo.toml / Cargo.lock' }
+          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_APP_CLIENT_ID)) { throw 'Missing repo variable YOKAZE_UPDATE_APP_CLIENT_ID' }
+          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_TRUSTED_KEYS)) { throw 'Missing repo variable YOKAZE_UPDATE_TRUSTED_KEYS' }
+          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_KEY_ID)) { throw 'Missing repo variable YOKAZE_UPDATE_KEY_ID' }
+          if ($env:YOKAZE_UPDATE_KEY_ID -cnotmatch '^[a-zA-Z0-9_-]{1,64}$') { throw 'Invalid YOKAZE_UPDATE_KEY_ID format' }
+          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_SIGNING_KEY_PKCS8_B64)) { throw 'Missing repo secret YOKAZE_SIGNING_KEY_PKCS8_B64' }
+          $rawKey = [Convert]::FromBase64String($env:YOKAZE_SIGNING_KEY_PKCS8_B64.Trim())
+          try {
+            if ($rawKey.Length -lt 1 -or $rawKey.Length -gt 4096) { throw 'Decoded PKCS#8 key size out of range' }
+          } finally {
+            [Array]::Clear($rawKey, 0, $rawKey.Length)
+          }
+      - run: rustup show active-toolchain
+      - name: Build yokaze-sign and verify signing key matches trusted pin
+        env:
+          YOKAZE_UPDATE_TRUSTED_KEYS: ${{ vars.YOKAZE_UPDATE_TRUSTED_KEYS }}
+          YOKAZE_UPDATE_KEY_ID: ${{ vars.YOKAZE_UPDATE_KEY_ID }}
+          YOKAZE_SIGNING_KEY_PKCS8_B64: ${{ secrets.YOKAZE_SIGNING_KEY_PKCS8_B64 }}
+        run: |
+          cargo build --release --locked -p vpn-updater --bin yokaze-sign
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build yokaze-sign' }
+          $keyFile = Join-Path $env:RUNNER_TEMP ("yokaze-key-" + [guid]::NewGuid().ToString('N') + '.pkcs8')
+          $rawKey = [Convert]::FromBase64String($env:YOKAZE_SIGNING_KEY_PKCS8_B64.Trim())
+          try {
+            [System.IO.File]::WriteAllBytes($keyFile, $rawKey)
+            $derivedPin = (& target/release/yokaze-sign.exe pubkey --key-id $env:YOKAZE_UPDATE_KEY_ID --key $keyFile).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($derivedPin)) {
+              throw 'yokaze-sign pubkey failed'
+            }
+          } finally {
+            [Array]::Clear($rawKey, 0, $rawKey.Length)
+            if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force }
+          }
+          $trusted = @($env:YOKAZE_UPDATE_TRUSTED_KEYS.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          if (-not ($trusted -ccontains $derivedPin)) {
+            throw "Derived public pin for key_id=$($env:YOKAZE_UPDATE_KEY_ID) is not present in YOKAZE_UPDATE_TRUSTED_KEYS"
+          }
+          "EXPECTED_SIGNING_PIN=$derivedPin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Create or reuse Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          YOKAZE_UPDATE_KEY_ID: ${{ vars.YOKAZE_UPDATE_KEY_ID }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $isPrerelease = $version -like '*-rc.*'
+          $existingJson = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to query GitHub releases' }
+          $existing = @($existingJson | ConvertFrom-Json | Where-Object { $_.tag_name -ceq $tag })
+          if ($existing.Count -gt 0) {
+            $rel = $existing[0]
+            if (-not $rel.draft) {
+              throw "Refusing to overwrite already-published release for tag $tag (id=$($rel.id))"
+            }
+            $releaseId = [uint64]$rel.id
+            Write-Host "Reusing existing draft release id=$releaseId for $tag"
+          } else {
+            $channelLabel = if ($isPrerelease) { 'Предварительный релиз (RC)' } else { 'Стабильный релиз' }
+            $bodyLines = @(
+              "# Yokaze $version · Windows x64"
+              ""
+              "- Канал: $channelLabel"
+              "- Подпись манифеста: Ed25519 (``key_id=$($env:YOKAZE_UPDATE_KEY_ID)``)"
+              "- Комплект: установщик MSI, портативный ZIP, подписанный ``update-manifest.json`` + ``update-manifest.sig`` и ``SHA256SUMS.txt``"
+              ""
+              "Проверьте целостность файлов по ``SHA256SUMS.txt`` или обновитесь через встроенный модуль обновлений Yokaze."
+            )
+            $payload = @{
+              tag_name         = $tag
+              target_commitish = $env:GITHUB_SHA
+              name             = "Yokaze $version"
+              body             = ($bodyLines -join "`n") + "`n"
+              draft            = $true
+              prerelease       = $isPrerelease
+            } | ConvertTo-Json -Depth 4
+            $payloadPath = Join-Path $env:RUNNER_TEMP 'draft-release.json'
+            [System.IO.File]::WriteAllText($payloadPath, $payload, [System.Text.UTF8Encoding]::new($false))
+            try {
+              $createdJson = gh api -X POST "repos/$env:GITHUB_REPOSITORY/releases" --input $payloadPath
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to create Draft GitHub Release' }
+            } finally {
+              if (Test-Path -LiteralPath $payloadPath) { Remove-Item -LiteralPath $payloadPath -Force }
+            }
+            $releaseId = [uint64](($createdJson | ConvertFrom-Json).id)
+            Write-Host "Created draft release id=$releaseId for $tag"
+          }
+          if ($releaseId -eq 0) { throw 'Invalid release_id 0' }
+          "RELEASE_ID=$releaseId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - run: dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/wix"
+      - name: Build provisioned MSI, portable ZIP and canonical manifest
+        env:
+          YOKAZE_UPDATE_APP_CLIENT_ID: ${{ vars.YOKAZE_UPDATE_APP_CLIENT_ID }}
+          YOKAZE_UPDATE_TRUSTED_KEYS: ${{ vars.YOKAZE_UPDATE_TRUSTED_KEYS }}
+          YOKAZE_UPDATE_KEY_ID: ${{ vars.YOKAZE_UPDATE_KEY_ID }}
+        run: |
+          python packaging/release.py `
+            --tag "$env:GITHUB_REF_NAME" `
+            --wix "$env:RUNNER_TEMP/wix/wix.exe" `
+            --draft-id "$env:RELEASE_ID" `
+            --key-id "$env:YOKAZE_UPDATE_KEY_ID"
+          if ($LASTEXITCODE -ne 0) { throw 'packaging/release.py failed' }
+      - name: Require valid Authenticode on pinned Wintun
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath 'target/release/wintun.dll'
+          if ($signature.Status -ne 'Valid') { throw 'Untrusted Wintun signature' }
+      - name: Sign and verify update-manifest.json
+        env:
+          YOKAZE_SIGNING_KEY_PKCS8_B64: ${{ secrets.YOKAZE_SIGNING_KEY_PKCS8_B64 }}
+        run: |
+          $keyFile = Join-Path $env:RUNNER_TEMP ("yokaze-sign-" + [guid]::NewGuid().ToString('N') + '.pkcs8')
+          $rawKey = [Convert]::FromBase64String($env:YOKAZE_SIGNING_KEY_PKCS8_B64.Trim())
+          try {
+            [System.IO.File]::WriteAllBytes($keyFile, $rawKey)
+            & target/release/yokaze-sign.exe sign `
+              --key $keyFile `
+              --manifest target/dist/update-manifest.json `
+              --out target/dist/update-manifest.sig `
+              --force
+            if ($LASTEXITCODE -ne 0) { throw 'yokaze-sign sign failed' }
+          } finally {
+            [Array]::Clear($rawKey, 0, $rawKey.Length)
+            if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force }
+          }
+          & target/release/yokaze-sign.exe verify `
+            --pin $env:EXPECTED_SIGNING_PIN `
+            --manifest target/dist/update-manifest.json `
+            --sig target/dist/update-manifest.sig
+          if ($LASTEXITCODE -ne 0) { throw 'yokaze-sign verify failed' }
+          $sigLen = (Get-Item -LiteralPath 'target/dist/update-manifest.sig').Length
+          if ($sigLen -ne 64) { throw "Expected 64-byte signature, got $sigLen" }
+      - name: Finalize and verify SHA256SUMS.txt
+        run: |
+          $ver = $env:RELEASE_VERSION
+          $names = @(
+            "yokaze-$ver-windows-x64-portable.zip"
+            "yokaze-$ver-windows-x64.msi"
+            'update-manifest.json'
+            'update-manifest.sig'
+          )
+          $entries = foreach ($name in $names) {
+            $path = Join-Path 'target/dist' $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release asset: $name" }
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sumsPath = (Resolve-Path 'target/dist').Path | Join-Path -ChildPath 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($entries -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          $lines = @(Get-Content -LiteralPath $sumsPath)
+          if ($lines.Count -ne 4) { throw "Expected 4 SHA256SUMS entries, got $($lines.Count)" }
+          foreach ($line in $lines) {
+            if ($line -cnotmatch '^([a-f0-9]{64})  ([a-z0-9.-]+)$') { throw "Invalid checksum line: $line" }
+            $actual = (Get-FileHash -LiteralPath (Join-Path 'target/dist' $Matches[2]) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $Matches[1]) { throw "Checksum mismatch for $($Matches[2])" }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-signed-${{ github.run_attempt }}
+          path: |
+            target/dist/*.msi
+            target/dist/*-portable.zip
+            target/dist/update-manifest.json
+            target/dist/update-manifest.sig
+            target/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload signed assets and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $env:RELEASE_VERSION
+          gh release upload $tag `
+            "target/dist/yokaze-$ver-windows-x64.msi" `
+            "target/dist/yokaze-$ver-windows-x64-portable.zip" `
+            'target/dist/update-manifest.json' `
+            'target/dist/update-manifest.sig' `
+            'target/dist/SHA256SUMS.txt' `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID" -F draft=false | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to publish GitHub Release' }

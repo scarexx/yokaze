@@ -105,6 +105,41 @@ cargo run --locked -p vpn-updater --bin yokaze-sign -- `
 
 ---
 
+## 4.1. Автоматический подписанный релиз через GitHub Actions
+
+В репозитории настроен отдельный workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) (при этом [`.github/workflows/windows.yml`](../.github/workflows/windows.yml) остаётся verify-only для PR).
+
+### Однократная настройка репозитория (`Settings → Secrets and variables → Actions`)
+
+**Variables (вкладка `Variables` — публичные значения):**
+- `YOKAZE_UPDATE_APP_CLIENT_ID` — Client ID GitHub App (например, `Iv23li...`).
+- `YOKAZE_UPDATE_KEY_ID` — идентификатор активного ключа подписи (например, `release-2026`).
+- `YOKAZE_UPDATE_TRUSTED_KEYS` — список доверенных публичных pin-ов через запятую (`release-2026=<64-hex>`).
+
+**Secrets (вкладка `Secrets` — закрытый ключ):**
+- `YOKAZE_SIGNING_KEY_PKCS8_B64` — содержимое файла `.pkcs8`, закодированное в Base64 одной строкой.
+
+Скопировать Base64 в буфер обмена на Windows **без вывода ключа на экран** можно командой:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\secrets\yokaze-release-2026.pkcs8")) | Set-Clipboard
+```
+
+После вставки в GitHub Secret очистите буфер обмена: `Set-Clipboard -Value $null`.
+
+### Как выпустить релиз
+
+1. Обновите версию в `Cargo.toml` и синхронизируйте `Cargo.lock` (`cargo check --workspace`), убедитесь что `python packaging/release.py --check-project --tag vX.Y.Z[-rc.N]` проходит.
+2. Поставьте тег `vX.Y.Z` (или `vX.Y.Z-rc.N`) и отправьте его в `origin`.
+3. Workflow `Windows Signed Release` автоматически:
+   - прогонит полный `verify` (`fmt`, `build --locked`, `test --locked`, `packaging` и `tests/test_net01*`);
+   - проверит, что закрытый ключ из `YOKAZE_SIGNING_KEY_PKCS8_B64` соответствует публичному pin в `YOKAZE_UPDATE_TRUSTED_KEYS`;
+   - создаст черновик GitHub Release (или откажется перезаписывать уже опубликованный);
+   - соберёт provisioned MSI и portable ZIP с проверкой подписи `wintun.dll`, сгенерирует и подпишет `update-manifest.json` → `update-manifest.sig`, перепроверит подпись и `SHA256SUMS.txt`;
+   - загрузит все 5 файлов в релиз и снимет флаг Draft.
+
+---
+
 ## 5. Проверка перед публикацией (изолированный стенд)
 
 - [ ] Авторизация Device Flow под тестовым аккаунтом с правами `Contents: Read`.
