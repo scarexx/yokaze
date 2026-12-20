@@ -2781,7 +2781,25 @@ impl Ui {
             );
         }
 
-        out.child(settings).child(self.experiments_panel(cx)).when(
+        out.child(settings)
+            .when(!self.awg_profile, |c| {
+                c.child(
+                    col()
+                        .min_w_0()
+                        .gap_1()
+                        .px_1()
+                        .child(caption(self.t(
+                            "В режиме «По правилам» загрузки игр (Steam, Epic, Battle.net, Riot) идут в обход TUN напрямую через сетевой адаптер, а торрент-клиенты по умолчанию работают через DIRECT.",
+                            "In Rules mode, game download CDNs (Steam, Epic, Battle.net, Riot) bypass TUN directly via the network adapter, and torrent clients default to DIRECT.",
+                        )))
+                        .child(caption(self.t(
+                            "Совет: привязка qBittorrent к физическому адаптеру Ethernet/Wi-Fi снижает нагрузку VPN на процессор до 0%.",
+                            "Tip: binding qBittorrent to your physical Ethernet/Wi-Fi adapter keeps VPN CPU usage at 0%.",
+                        ))),
+                )
+            })
+            .child(self.experiments_panel(cx))
+            .when(
             self.status.is_some()
                 && !self.online()
                 && !self.is_connecting()
