@@ -1404,28 +1404,73 @@ impl Ui {
         }
     }
 
+    fn sync_toast_lifecycle(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.message.is_empty() {
+            if !self.busy {
+                self.toast_timer_stamp = None;
+            }
+            return;
+        }
+        let stamp = self.feedback;
+        if self.toast_timer_stamp == Some(stamp) {
+            return;
+        }
+        self.toast_timer_stamp = Some(stamp);
+        if !self.reduced {
+            self.toast_enter = Slide::new(0.);
+            self.toast_enter.target(1., 0.20, self.now);
+        } else {
+            self.toast_enter = Slide::new(1.);
+        }
+        // Keep synthetic preview scenes pinned so visual regression frames stay deterministic.
+        if self.preview_scene.is_some() {
+            return;
+        }
+        let ttl = if self.failed {
+            std::time::Duration::from_secs(7)
+        } else {
+            std::time::Duration::from_millis(3500)
+        };
+        cx.spawn(async move |ui, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = ui.update(cx, |ui, cx| {
+                if !ui.busy && ui.toast_timer_stamp == Some(stamp) {
+                    ui.message.clear();
+                    ui.toast_timer_stamp = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn feedback(&self, cx: &Context<Self>) -> Div {
         let c = if self.failed { CORAL } else { GREEN };
-        let bg = if self.failed { DANGER_BG } else { 0x0e1310 };
-        let border = if self.failed {
+        let bg = if self.failed { DANGER_BG } else { PANEL_HI };
+        let border = if self.busy {
+            BORDER_CTRL
+        } else if self.failed {
             DANGER_BORDER
         } else {
             SUCCESS_BORDER
         };
+        let enter = self.toast_enter.value(self.now);
         row()
             .relative()
             .overflow_hidden()
+            .top(px(8. * (1. - enter)))
+            .opacity(if self.busy { 1. } else { 0.35 + 0.65 * enter })
             .gap(px(9.))
-            .max_w(px(580.))
+            .max_w(px(360.))
             .min_w_0()
             .bg(rgb(bg))
-            .border_1()
-            .border_color(rgb(if self.busy { BORDER_CTRL } else { border }))
-            .rounded(px(15.))
-            .pl(px(14.))
-            .pr(px(if self.busy { 14. } else { 8. }))
-            .min_h(px(44.))
-            .py_1()
+            .border(px(1.25))
+            .border_color(rgb(border))
+            .rounded(px(13.))
+            .pl(px(12.))
+            .pr(px(if self.busy { 12. } else { 7. }))
+            .min_h(px(40.))
+            .py(px(7.))
             .when(self.busy && !self.reduced, |s| {
                 s.child(art::signal(self.phase))
             })
@@ -1450,7 +1495,7 @@ impl Ui {
                     interactive(
                         row()
                             .justify_center()
-                            .size(px(34.))
+                            .size(px(26.))
                             .flex_shrink_0()
                             .rounded_full()
                             .text_color(rgb(MUTED))
@@ -1464,6 +1509,7 @@ impl Ui {
                     .child("×")
                     .on_click(cx.listener(|ui, _, _, cx| {
                         ui.message.clear();
+                        ui.toast_timer_stamp = None;
                         cx.notify()
                     })),
                 )
@@ -1629,6 +1675,7 @@ impl Render for Ui {
         self.filter_pos.target(self.filter as f32, 0.19, self.now);
 
         self.rail_pos.target(self.rail_index(), 0.24, self.now);
+        self.sync_toast_lifecycle(cx);
         let mut animate = false;
         for slide in [
             &mut self.rail_pos,
@@ -1638,6 +1685,7 @@ impl Render for Ui {
             &mut self.filter_pos,
             &mut self.modal_enter,
             &mut self.page_enter,
+            &mut self.toast_enter,
             &mut self.update_view.enter,
         ] {
             animate |= slide.step(self.now, moving);
@@ -1682,9 +1730,7 @@ impl Render for Ui {
         }
 
         let width = f32::from(w.viewport_size().width);
-        self.compact = f32::from(w.viewport_size().height) < 700.
-            || (f32::from(w.viewport_size().height) < 760.
-                && (self.busy || !self.message.is_empty()));
+        self.compact = f32::from(w.viewport_size().height) < 700.;
         self.rail_toggle = width >= 920.;
         self.rail_wide = self.rail_toggle && self.rail_open.unwrap_or(width >= 1060.);
         let narrow = width < if self.rail_wide { 1096. } else { 960. };
@@ -1742,6 +1788,11 @@ impl Render for Ui {
                 .into_any_element()
         };
 
+        let show_feedback = (self.busy || !self.message.is_empty())
+            && !(self.busy && self.page == 1 && self.showing_guide());
+        let update_toast = self.floating_update_toast(cx);
+        let has_bottom_toasts = show_feedback || update_toast.is_some();
+
         let stage = col()
             .relative()
             .flex_1()
@@ -1767,20 +1818,19 @@ impl Render for Ui {
                     .opacity(0.62 + 0.38 * self.page_enter.value(self.now))
                     .child(stage_body),
             )
-            .when(
-                (self.busy || !self.message.is_empty())
-                    && !(self.busy && self.page == 1 && self.showing_guide()),
-                |s| {
-                    s.child(
-                        row()
-                            .w_full()
-                            .justify_center()
-                            .px_5()
-                            .pb_3()
-                            .child(self.feedback(cx)),
-                    )
-                },
-            )
+            .when(has_bottom_toasts, |s| {
+                s.child(
+                    col()
+                        .absolute()
+                        .bottom(px(16.))
+                        .right(px(18.))
+                        .gap_2()
+                        .items_end()
+                        .max_w(px(360.))
+                        .when_some(update_toast, |c, toast| c.child(toast))
+                        .when(show_feedback, |c| c.child(self.feedback(cx))),
+                )
+            })
             .when_some(
                 if is_home
                     && !self.status.as_ref().is_some_and(|s| s.rollback_pending)

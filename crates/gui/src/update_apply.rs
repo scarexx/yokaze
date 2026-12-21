@@ -1641,6 +1641,155 @@ pub fn cleanup_stale_old_binaries(dir: &Path) -> usize {
     removed
 }
 
+const RECONNECT_MARKER_FILE: &str = "reconnect-after-update.json";
+const RECONNECT_MARKER_TTL_SECS: u64 = 180;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconnectAfterUpdateMarker {
+    expires_unix: u64,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn write_reconnect_marker_in(updates_root: &Path, now_unix: u64) -> io::Result<()> {
+    ensure_real_dir(updates_root)?;
+    let path = updates_root.join(RECONNECT_MARKER_FILE);
+    if path.exists() && is_reparse_point(&path).unwrap_or(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point for reconnect marker",
+        ));
+    }
+    let marker = ReconnectAfterUpdateMarker {
+        expires_unix: now_unix.saturating_add(RECONNECT_MARKER_TTL_SECS),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(io::Error::other)?;
+    fs::write(path, bytes)
+}
+
+fn clear_reconnect_marker_in(updates_root: &Path) {
+    let path = updates_root.join(RECONNECT_MARKER_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_file()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn consume_reconnect_marker_in(updates_root: &Path, now_unix: u64) -> bool {
+    let path = updates_root.join(RECONNECT_MARKER_FILE);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return false;
+    }
+    let raw = fs::read(&path).ok();
+    let _ = fs::remove_file(&path);
+    raw.and_then(|bytes| serde_json::from_slice::<ReconnectAfterUpdateMarker>(&bytes).ok())
+        .is_some_and(|marker| now_unix <= marker.expires_unix)
+}
+
+/// Persists a short-lived marker so the newly launched `yokaze.exe` reconnects
+/// VPN automatically after a user-initiated 1-click update while VPN was active.
+pub(crate) fn write_reconnect_after_update_marker() {
+    if let Ok(root) = updates_root_dir() {
+        let _ = write_reconnect_marker_in(&root, unix_now_secs());
+    }
+}
+
+/// Removes any pending auto-reconnect marker (e.g. if update was cancelled or rolled back).
+pub(crate) fn clear_reconnect_after_update_marker() {
+    if let Ok(root) = updates_root_dir() {
+        clear_reconnect_marker_in(&root);
+    }
+}
+
+/// Atomically reads and deletes the auto-reconnect marker on GUI startup.
+/// Returns `true` only if a fresh, unexpired marker was present.
+pub(crate) fn consume_reconnect_after_update_marker() -> bool {
+    let Ok(root) = updates_root_dir() else {
+        return false;
+    };
+    consume_reconnect_marker_in(&root, unix_now_secs())
+}
+
+/// Removes old terminal `tx-*` directories (keeping at most `keep_latest` newest
+/// terminal directories for diagnostics) and leftover `.tmp*` staging files.
+/// Never removes transactions whose journal still requires backup verification.
+pub(crate) fn prune_finished_transactions_in(updates_root: &Path, keep_latest: usize) -> usize {
+    if is_reparse_point(updates_root).unwrap_or(true) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(updates_root) else {
+        return 0;
+    };
+    let mut terminal: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("tx-") {
+            continue;
+        }
+        let tx_dir = entry.path();
+        if is_reparse_point(&tx_dir).unwrap_or(true) || !tx_dir.is_dir() {
+            continue;
+        }
+        let journal_dir = tx_dir.join("journal");
+        let is_terminal = match WindowsJournalIo::open_dir(journal_dir)
+            .ok()
+            .and_then(|mut io| Journal::load(&mut io).ok().flatten())
+        {
+            Some(journal) => journal.recovery() != JournalRecovery::RequireBackupVerification,
+            None => true,
+        };
+        if is_terminal {
+            let modified = fs::metadata(&tx_dir)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            terminal.push((modified, tx_dir));
+        }
+    }
+    terminal.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0usize;
+    for (_, tx_dir) in terminal.into_iter().skip(keep_latest) {
+        if fs::remove_dir_all(&tx_dir).is_ok() {
+            removed += 1;
+        }
+    }
+    let staging = updates_root.join("staging");
+    if !is_reparse_point(&staging).unwrap_or(true)
+        && let Ok(files) = fs::read_dir(&staging)
+    {
+        for entry in files.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(".tmp") {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_file()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Spawns the current executable path detached so an updated binary launches
 /// cleanly before the old GUI process exits.
 pub fn relaunch_current_exe() -> Result<(), String> {
@@ -1738,6 +1887,7 @@ pub(crate) fn reconcile_incomplete_transactions_in(
             restored_count += 1;
         }
     }
+    let _ = prune_finished_transactions_in(updates_root, 1);
     Ok(restored_count)
 }
 
@@ -2145,6 +2295,63 @@ mod tests {
         );
         assert_eq!(fs::read(scm_dir.join("wintun.dll")).unwrap(), b"old-wintun");
         assert_eq!(fs::read_to_string(&stamp_path).unwrap(), old_sha);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconnect_marker_round_trip_respects_ttl_and_clears_once() {
+        let root = std::env::temp_dir().join(format!("yokaze-reconn-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Fresh marker consumes once and returns true, then false on second read.
+        write_reconnect_marker_in(&root, 1_000).unwrap();
+        assert!(consume_reconnect_marker_in(&root, 1_060));
+        assert!(!consume_reconnect_marker_in(&root, 1_061));
+
+        // Expired marker returns false and is deleted.
+        write_reconnect_marker_in(&root, 1_000).unwrap();
+        assert!(!consume_reconnect_marker_in(
+            &root,
+            1_000 + RECONNECT_MARKER_TTL_SECS + 1
+        ));
+        assert!(!root.join(RECONNECT_MARKER_FILE).exists());
+
+        // Clear removes marker before consumption.
+        write_reconnect_marker_in(&root, 2_000).unwrap();
+        clear_reconnect_marker_in(&root);
+        assert!(!consume_reconnect_marker_in(&root, 2_010));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_finished_transactions_removes_old_terminal_dirs_and_stale_tmp_files() {
+        let root = std::env::temp_dir().join(format!("yokaze-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("staging")).unwrap();
+        fs::write(root.join("staging").join(".tmpLeftover"), b"partial").unwrap();
+        fs::write(root.join("staging").join("verified.zip"), b"keep-me").unwrap();
+
+        let tx_a = root.join("tx-aaaa");
+        let tx_b = root.join("tx-bbbb");
+        let tx_c = root.join("tx-cccc");
+        for dir in [&tx_a, &tx_b, &tx_c] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("tx-meta.json"), b"{}").unwrap();
+        }
+
+        let removed = prune_finished_transactions_in(&root, 1);
+        assert_eq!(removed, 3); // 2 old tx-* dirs + 1 .tmp* file
+        let remaining_tx: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("tx-"))
+            .collect();
+        assert_eq!(remaining_tx.len(), 1);
+        assert!(!root.join("staging").join(".tmpLeftover").exists());
+        assert!(root.join("staging").join("verified.zip").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
