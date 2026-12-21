@@ -14,9 +14,8 @@ pub(crate) use blackhole::{
     absorb_udp_datagrams, absorb_udp_datagrams_until, BlackholeOutbound, BLACKHOLE_RESPONSE_GRACE,
 };
 mod encryption;
-mod trojan;
-pub use trojan::TrojanOutbound;
 mod socks;
+mod trojan;
 pub use socks::SocksOutbound;
 mod http;
 pub use http::HttpOutbound;
@@ -58,7 +57,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -86,8 +85,9 @@ use xray_transport::stream::{
 };
 use xray_transport::{
     BoxedTransportStream, ConnectorConfig, DnsResolver, HappyEyeballsConfig, RealityClientConfig,
-    ResolvedTcpConnector, SystemDnsResolver, TlsClientConfig, TransportDialer, TransportError,
-    TransportStream,
+    RecordingDnsResolver, ResolvedTcpConnector, SocketProtector, SystemDnsResolver,
+    TlsClientConfig, TransportDialer, TransportError, TransportStream, WarmCarrierPool,
+    DEFAULT_MAX_WARM_CARRIERS, DEFAULT_WARM_CARRIER_TTL,
 };
 use zeroize::Zeroizing;
 
@@ -326,6 +326,232 @@ impl TransportStream for VisionOutboundStream {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmCarrierKind {
+    Tcp,
+    Reality,
+}
+
+struct CachedSockoptDialer {
+    source_protector: Option<Weak<dyn SocketProtector>>,
+    network_observer: tokio::sync::watch::Receiver<u64>,
+    source_happy_eyeballs: Option<HappyEyeballsConfig>,
+    dialer: TransportDialer,
+}
+
+struct WarmCarrierState {
+    pool: WarmCarrierPool,
+    kind: WarmCarrierKind,
+    socket_options: Option<Arc<xray_transport::SocketOptions>>,
+    cached_sockopt_dialer: Mutex<Option<CachedSockoptDialer>>,
+}
+
+impl std::fmt::Debug for WarmCarrierState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmCarrierState")
+            .field("pool", &self.pool)
+            .field("kind", &self.kind)
+            .field("socket_options", &self.socket_options.is_some())
+            .finish()
+    }
+}
+
+impl WarmCarrierState {
+    fn new(
+        kind: WarmCarrierKind,
+        socket_options: Option<Arc<xray_transport::SocketOptions>>,
+    ) -> Self {
+        Self {
+            pool: WarmCarrierPool::with_config(DEFAULT_MAX_WARM_CARRIERS, DEFAULT_WARM_CARRIER_TTL),
+            kind,
+            socket_options,
+            cached_sockopt_dialer: Mutex::new(None),
+        }
+    }
+
+    fn close(&self) {
+        self.pool.close();
+        *self
+            .cached_sockopt_dialer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn base_dialer(&self, dialer: &TransportDialer) -> TransportDialer {
+        let Some(options) = &self.socket_options else {
+            return dialer.clone();
+        };
+        if dialer
+            .socket_options()
+            .is_some_and(|existing| existing == options)
+        {
+            return dialer.clone();
+        }
+        let source_protector = dialer
+            .socket_protector_arc()
+            .map(|arc| Arc::downgrade(&arc));
+        let network_observer = dialer.network_changes().observe();
+        let source_happy_eyeballs = dialer.happy_eyeballs().copied();
+        let mut cache = self
+            .cached_sockopt_dialer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            let protector_matches = match (&cached.source_protector, &source_protector) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.upgrade().is_some() && Weak::ptr_eq(left, right),
+                _ => false,
+            };
+            if protector_matches
+                && cached.network_observer.same_channel(&network_observer)
+                && cached.source_happy_eyeballs == source_happy_eyeballs
+            {
+                return cached.dialer.clone();
+            }
+        }
+        let wrapped = dialer.clone().with_socket_options(Arc::clone(options));
+        *cache = Some(CachedSockoptDialer {
+            source_protector,
+            network_observer,
+            source_happy_eyeballs,
+            dialer: wrapped.clone(),
+        });
+        wrapped
+    }
+}
+
+fn warm_carrier_state_for_outbound(
+    outbound: &OutboundConfig,
+    carrier: &StreamCarrier,
+    pre_connections_zero: bool,
+) -> Option<WarmCarrierState> {
+    if !pre_connections_zero
+        || outbound.mux.is_some()
+        || outbound.proxy_settings.is_some()
+        || !matches!(carrier.transport_layer, TransportLayer::Raw)
+        || carrier.download.is_some()
+        || carrier.fragment.is_some()
+        || carrier.header_custom.is_some()
+        || carrier.sudoku.is_some()
+        || carrier.xmc.is_some()
+        || outbound.stream.tcp_fragment.is_some()
+        || outbound.stream.tcp_header_custom.is_some()
+        || outbound.stream.tcp_sudoku.is_some()
+        || outbound.stream.tcp_xmc.is_some()
+    {
+        return None;
+    }
+    let kind = match outbound.stream.security {
+        StreamSecurity::Reality(_) => WarmCarrierKind::Reality,
+        StreamSecurity::Tls(_) | StreamSecurity::None => WarmCarrierKind::Tcp,
+    };
+    Some(WarmCarrierState::new(kind, carrier.socket_options.clone()))
+}
+
+#[derive(Debug, Clone)]
+pub struct TrojanOutbound {
+    inner: trojan::TrojanOutbound,
+    warm_pool: Option<Arc<WarmCarrierState>>,
+}
+
+impl TrojanOutbound {
+    fn new(config: &OutboundConfig) -> Result<Self, CoreError> {
+        let inner = trojan::TrojanOutbound::new(config)?;
+        let warm_pool =
+            warm_carrier_state_for_outbound(config, inner.carrier(), true).map(Arc::new);
+        Ok(Self { inner, warm_pool })
+    }
+
+    fn close(&self) {
+        self.inner.close();
+        if let Some(warm_pool) = &self.warm_pool {
+            warm_pool.close();
+        }
+    }
+
+    async fn join(&self) {
+        self.inner.join().await;
+    }
+
+    fn pools_tcp_flows(&self) -> bool {
+        self.inner.pools_tcp_flows()
+    }
+
+    fn udp_uses_mux(&self, target: &Target) -> bool {
+        self.inner.udp_uses_mux(target)
+    }
+
+    pub fn server(&self) -> &Target {
+        self.inner.server()
+    }
+
+    fn carrier(&self) -> &carrier::StreamCarrier {
+        self.inner.carrier()
+    }
+
+    pub fn level(&self) -> u32 {
+        self.inner.level()
+    }
+
+    fn warm_pool_state(&self) -> Option<&WarmCarrierState> {
+        self.warm_pool.as_deref()
+    }
+
+    async fn open(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+    ) -> Result<BoxedTransportStream, CoreError> {
+        self.inner.open(target, resolver, dialer).await
+    }
+
+    async fn open_resolved(
+        &self,
+        target: &Target,
+        candidates: &[SocketAddr],
+        download: &[SocketAddr],
+        dialer: &TransportDialer,
+    ) -> Result<BoxedTransportStream, CoreError> {
+        self.inner
+            .open_resolved(target, candidates, download, dialer)
+            .await
+    }
+
+    async fn open_udp(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        flow_id: [u8; 8],
+    ) -> Result<trojan::UdpSession, CoreError> {
+        self.inner.open_udp(target, resolver, dialer, flow_id).await
+    }
+
+    async fn open_udp_with_mode(
+        &self,
+        target: &Target,
+        resolver: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        flow_id: [u8; 8],
+        requires_local_resolution: bool,
+    ) -> Result<trojan::UdpSession, CoreError> {
+        self.inner
+            .open_udp_with_mode(target, resolver, dialer, flow_id, requires_local_resolution)
+            .await
+    }
+
+    #[cfg(test)]
+    fn warm_pool(&self) -> Option<&WarmCarrierPool> {
+        self.warm_pool.as_deref().map(|warm| &warm.pool)
+    }
+
+    #[cfg(test)]
+    fn warm_pool_kind(&self) -> Option<WarmCarrierKind> {
+        self.warm_pool.as_deref().map(|warm| warm.kind)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VlessTcpOutbound {
     payload: Arc<VlessTcpOutboundPayload>,
@@ -339,6 +565,8 @@ struct VlessTcpOutboundPayload {
     mux: Option<mux::Runtime>,
     /// `testpre`: carrier connections opened ahead of requests.
     pre_connections: Option<preconnect::PreConnections>,
+    /// Lazily-activated bounded pre-warm carrier pool for standalone raw TCP/TLS/REALITY.
+    warm_pool: Option<WarmCarrierState>,
 }
 
 #[derive(Debug, Clone)]
@@ -760,6 +988,29 @@ impl VlessTcpOutbound {
         if let Some(pre_connections) = &self.payload.pre_connections {
             pre_connections.close();
         }
+        if let Some(warm_pool) = &self.payload.warm_pool {
+            warm_pool.close();
+        }
+    }
+
+    fn close_warm_pool(&self) {
+        if let Some(warm_pool) = &self.payload.warm_pool {
+            warm_pool.close();
+        }
+    }
+
+    fn warm_pool_state(&self) -> Option<&WarmCarrierState> {
+        self.payload.warm_pool.as_ref()
+    }
+
+    #[cfg(test)]
+    fn warm_pool(&self) -> Option<&WarmCarrierPool> {
+        self.payload.warm_pool.as_ref().map(|warm| &warm.pool)
+    }
+
+    #[cfg(test)]
+    fn warm_pool_kind(&self) -> Option<WarmCarrierKind> {
+        self.payload.warm_pool.as_ref().map(|warm| warm.kind)
     }
 
     pub(crate) async fn join(&self) {
@@ -4266,13 +4517,18 @@ impl OutboundFactory {
         let cached = self.entry(node)?.vless.get_or_init(|| {
             build_vless_tcp_outbound(configured).map_err(CachedOutboundError::from_core_error)
         });
-        // Only a Mux pool owns sessions; other VLESS opens keep their
-        // existing behaviour after shutdown begins.
-        if configured.mux.is_some() && self.sessions_closed.load(Ordering::Acquire) {
+        if self.sessions_closed.load(Ordering::Acquire) {
             if let Ok(outbound) = cached {
-                outbound.close();
+                outbound.close_warm_pool();
             }
-            return Err(CachedOutboundError::NoSupportedOutbound);
+            // Only a Mux pool owns sessions; other VLESS opens keep their
+            // existing behaviour after shutdown begins.
+            if configured.mux.is_some() {
+                if let Ok(outbound) = cached {
+                    outbound.close();
+                }
+                return Err(CachedOutboundError::NoSupportedOutbound);
+            }
         }
         match cached {
             Ok(outbound) => Ok(outbound.clone()),
@@ -4940,6 +5196,7 @@ fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutboun
     }
     let mux = mux::Runtime::new(&outbound.mux, &outbound.stream.transport)?;
     let pre_connections = preconnect::PreConnections::new(user.pre_connections);
+    let warm_pool = warm_carrier_state_for_outbound(outbound, &carrier, user.pre_connections == 0);
     Ok(VlessTcpOutbound {
         payload: Arc::new(VlessTcpOutboundPayload {
             carrier,
@@ -4947,6 +5204,7 @@ fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutboun
             encryption,
             mux,
             pre_connections,
+            warm_pool,
         }),
     })
 }
@@ -5117,13 +5375,17 @@ pub async fn open_tcp_stream_with_resolver_and_dialer(
     dns_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
 ) -> Result<BoxedTransportStream, CoreError> {
-    open_tcp_stream_with_resolvers_and_dialer(
+    // Public entrypoint stays cold so external callers (including `TcpRelay`'s own
+    // warm pool and `probe_all` across many candidate servers) never double-warm or
+    // open background sockets to unchosen outbounds.
+    open_tcp_stream_with_resolvers_and_dialer_inner(
         outbound,
         target,
         dns_resolver,
         dns_resolver,
         transport_dialer,
         None,
+        false,
     )
     .await
 }
@@ -5138,6 +5400,27 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
     source: Option<&InboundSource>,
+) -> Result<BoxedTransportStream, CoreError> {
+    open_tcp_stream_with_resolvers_and_dialer_inner(
+        outbound,
+        target,
+        destination_resolver,
+        bootstrap_resolver,
+        transport_dialer,
+        source,
+        true,
+    )
+    .await
+}
+
+async fn open_tcp_stream_with_resolvers_and_dialer_inner(
+    outbound: &TcpOutbound,
+    target: &Target,
+    destination_resolver: &dyn DnsResolver,
+    bootstrap_resolver: &dyn DnsResolver,
+    transport_dialer: &TransportDialer,
+    source: Option<&InboundSource>,
+    use_warm_pool: bool,
 ) -> Result<BoxedTransportStream, CoreError> {
     if let TcpOutbound::Chained { outbound, proxy } = outbound {
         let proxy_dialer = prepare_outbound_proxy_dialer(
@@ -5189,6 +5472,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
             &bootstrap,
             &proxy_dialer,
             requires_local_resolution,
+            false,
         )
         .await;
     }
@@ -5228,6 +5512,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
         bootstrap_resolver,
         transport_dialer,
         true,
+        use_warm_pool,
     )
     .await
 }
@@ -5289,10 +5574,23 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
     requires_local_resolution: bool,
+    use_warm_pool: bool,
 ) -> Result<BoxedTransportStream, CoreError> {
     match outbound {
         TcpOutbound::Trojan(outbound) => {
             if requires_local_resolution {
+                if use_warm_pool && !transport_dialer.carries_tcp_through_outbound() {
+                    if let Some(warm) = outbound.warm_pool_state() {
+                        return Box::pin(open_trojan_tcp_stream_with_warm_pool(
+                            outbound,
+                            warm,
+                            target,
+                            bootstrap_resolver,
+                            transport_dialer,
+                        ))
+                        .await;
+                    }
+                }
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
             } else {
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
@@ -5387,6 +5685,18 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 .await?)
         }
         TcpOutbound::Vless(outbound) if requires_local_resolution => {
+            if use_warm_pool && !transport_dialer.carries_tcp_through_outbound() {
+                if let Some(warm) = outbound.warm_pool_state() {
+                    return Box::pin(open_vless_tcp_stream_with_warm_pool(
+                        outbound,
+                        warm,
+                        target,
+                        bootstrap_resolver,
+                        transport_dialer,
+                    ))
+                    .await;
+                }
+            }
             open_vless_tcp_stream_with_resolver_and_dialer(
                 outbound,
                 target,
@@ -5409,6 +5719,68 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
             unreachable!("a chain wrapper is removed before opening its primary outbound")
         }
     }
+}
+
+async fn open_vless_tcp_stream_with_warm_pool(
+    outbound: &VlessTcpOutbound,
+    warm: &WarmCarrierState,
+    target: &Target,
+    bootstrap_resolver: &dyn DnsResolver,
+    transport_dialer: &TransportDialer,
+) -> Result<BoxedTransportStream, CoreError> {
+    let base_dialer = warm.base_dialer(transport_dialer);
+    let stream = match warm.kind {
+        WarmCarrierKind::Tcp => {
+            let warm_dialer = warm.pool.dialer_for_tcp(&base_dialer);
+            open_vless_tcp_stream_with_resolver_and_dialer(
+                outbound,
+                target,
+                bootstrap_resolver,
+                &warm_dialer,
+            )
+            .await?
+        }
+        WarmCarrierKind::Reality => {
+            let (recording_resolver, candidates) = RecordingDnsResolver::new(bootstrap_resolver);
+            let warm_dialer = warm.pool.dialer_for_reality(&base_dialer, candidates);
+            open_vless_tcp_stream_with_resolver_and_dialer(
+                outbound,
+                target,
+                &recording_resolver,
+                &warm_dialer,
+            )
+            .await?
+        }
+    };
+    warm.pool.on_flow_succeeded();
+    Ok(stream)
+}
+
+async fn open_trojan_tcp_stream_with_warm_pool(
+    outbound: &TrojanOutbound,
+    warm: &WarmCarrierState,
+    target: &Target,
+    bootstrap_resolver: &dyn DnsResolver,
+    transport_dialer: &TransportDialer,
+) -> Result<BoxedTransportStream, CoreError> {
+    let base_dialer = warm.base_dialer(transport_dialer);
+    let stream = match warm.kind {
+        WarmCarrierKind::Tcp => {
+            let warm_dialer = warm.pool.dialer_for_tcp(&base_dialer);
+            outbound
+                .open(target, bootstrap_resolver, &warm_dialer)
+                .await?
+        }
+        WarmCarrierKind::Reality => {
+            let (recording_resolver, candidates) = RecordingDnsResolver::new(bootstrap_resolver);
+            let warm_dialer = warm.pool.dialer_for_reality(&base_dialer, candidates);
+            outbound
+                .open(target, &recording_resolver, &warm_dialer)
+                .await?
+        }
+    };
+    warm.pool.on_flow_succeeded();
+    Ok(stream)
 }
 
 pub async fn open_vless_tcp_stream_with_resolver_and_dialer(
@@ -7435,6 +7807,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11207,6 +11580,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11254,6 +11628,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11319,6 +11694,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11409,6 +11785,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11494,6 +11871,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11566,6 +11944,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -11661,6 +12040,7 @@ mod tests {
             payload: Arc::new(VlessTcpOutboundPayload {
                 mux: None,
                 pre_connections: None,
+                warm_pool: None,
                 user: VlessUser {
                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
                     encryption: Default::default(),
@@ -12108,6 +12488,861 @@ mod tests {
         assert!(matches!(error, CoreError::InvalidXhttpConfiguration(_)));
         let _ = CachedOutboundError::from_core_error(error);
     }
+
+    #[test]
+    fn warm_carrier_pool_eligibility_matches_standalone_raw_vless_and_trojan_only() {
+        let parse_first = |raw: &str| -> TcpOutbound {
+            let parsed = xray_config::parse_xray_json(raw)
+                .unwrap_or_else(|error| panic!("parse failed: {:?}", error.diagnostics));
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "unexpected diagnostics: {:?}",
+                parsed.diagnostics
+            );
+            OutboundRouter::new(Arc::new(parsed.config))
+                .select_tcp_outbound()
+                .expect("compile outbound")
+        };
+
+        let pbk = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let uuid = "00010203-0405-0607-0809-0a0b0c0d0e0f";
+
+        // Standalone raw VLESS-TCP -> Tcp warm pool, lazy & unactivated.
+        let TcpOutbound::Vless(vless_tcp) = parse_first(&format!(
+            r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none"}}}}]}}"#
+        )) else {
+            panic!("expected VLESS outbound");
+        };
+        let pool = vless_tcp
+            .warm_pool()
+            .expect("VLESS-TCP must have warm pool");
+        assert_eq!(vless_tcp.warm_pool_kind(), Some(WarmCarrierKind::Tcp));
+        assert!(!pool.is_activated());
+        assert_eq!(pool.warm_count(), 0);
+
+        // Standalone raw VLESS-TLS -> Tcp warm pool.
+        let TcpOutbound::Vless(vless_tls) = parse_first(&format!(
+            r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"tls","tlsSettings":{{"serverName":"node.example"}}}}}}]}}"#
+        )) else {
+            panic!("expected VLESS outbound");
+        };
+        assert!(vless_tls.warm_pool().is_some());
+        assert_eq!(vless_tls.warm_pool_kind(), Some(WarmCarrierKind::Tcp));
+
+        // Standalone raw VLESS-REALITY + XTLS-Vision -> Reality warm pool, lazy & unactivated.
+        let TcpOutbound::Vless(vless_reality) = parse_first(&format!(
+            r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none","flow":"xtls-rprx-vision"}},"streamSettings":{{"network":"raw","security":"reality","realitySettings":{{"serverName":"example.com","fingerprint":"chrome","publicKey":"{pbk}","shortId":"01020304"}}}}}}]}}"#
+        )) else {
+            panic!("expected VLESS outbound");
+        };
+        let reality_pool = vless_reality
+            .warm_pool()
+            .expect("VLESS-REALITY Vision must have warm pool");
+        assert_eq!(
+            vless_reality.warm_pool_kind(),
+            Some(WarmCarrierKind::Reality)
+        );
+        assert!(!reality_pool.is_activated());
+        assert_eq!(reality_pool.warm_count(), 0);
+
+        // Standalone raw Trojan-TCP -> Tcp warm pool, lazy & unactivated.
+        let TcpOutbound::Trojan(trojan_tcp) = parse_first(
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"127.0.0.1","port":443,"password":"pw"},"streamSettings":{"network":"raw","security":"none"}}]}"#,
+        ) else {
+            panic!("expected Trojan outbound");
+        };
+        let trojan_pool = trojan_tcp
+            .warm_pool()
+            .expect("Trojan-TCP must have warm pool");
+        assert_eq!(trojan_tcp.warm_pool_kind(), Some(WarmCarrierKind::Tcp));
+        assert!(!trojan_pool.is_activated());
+        assert_eq!(trojan_pool.warm_count(), 0);
+
+        // Standalone raw Trojan-TLS -> Tcp warm pool.
+        let TcpOutbound::Trojan(trojan_tls) = parse_first(
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"node.example","port":443,"password":"pw"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"node.example"}}}]}"#,
+        ) else {
+            panic!("expected Trojan outbound");
+        };
+        assert!(trojan_tls.warm_pool().is_some());
+        assert_eq!(trojan_tls.warm_pool_kind(), Some(WarmCarrierKind::Tcp));
+
+        // Standalone raw Trojan-REALITY -> Reality warm pool.
+        let TcpOutbound::Trojan(trojan_reality) = parse_first(&format!(
+            r#"{{"outbounds":[{{"protocol":"trojan","settings":{{"address":"node.example","port":443,"password":"pw"}},"streamSettings":{{"network":"raw","security":"reality","realitySettings":{{"serverName":"example.com","fingerprint":"chrome","publicKey":"{pbk}","shortId":"01020304"}}}}}}]}}"#
+        )) else {
+            panic!("expected Trojan outbound");
+        };
+        assert!(trojan_reality.warm_pool().is_some());
+        assert_eq!(
+            trojan_reality.warm_pool_kind(),
+            Some(WarmCarrierKind::Reality)
+        );
+
+        // Excluded VLESS variants: XHTTP, WS, gRPC, HTTPUpgrade, RawHttpHeader, Mux, Chained, testpre, TCP masks.
+        for (label, raw) in [
+            (
+                "vless-xhttp",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"xhttp","security":"tls","tlsSettings":{{"serverName":"node.example"}},"xhttpSettings":{{"path":"/x","mode":"stream-one"}}}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-ws",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"ws","security":"tls","tlsSettings":{{"serverName":"node.example"}},"wsSettings":{{"path":"/ws"}}}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-grpc",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"grpc","security":"tls","tlsSettings":{{"serverName":"node.example"}},"grpcSettings":{{"serviceName":"tun"}}}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-httpupgrade",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"httpupgrade","security":"tls","tlsSettings":{{"serverName":"node.example"}},"httpupgradeSettings":{{"path":"/up"}}}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-raw-http-header",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none","rawSettings":{{"header":{{"type":"http"}}}}}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-mux",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none"}},"mux":{{"enabled":true,"concurrency":8}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-testpre",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none","testpre":2}},"streamSettings":{{"network":"raw","security":"none"}}}}]}}"#
+                ),
+            ),
+            (
+                "vless-fragment-mask",
+                format!(
+                    r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none","finalmask":{{"tcp":[{{"type":"fragment","settings":{{"packets":"1-3","length":"10-20","delay":"5-10"}}}}]}}}}}}]}}"#
+                ),
+            ),
+        ] {
+            let TcpOutbound::Vless(outbound) = parse_first(&raw) else {
+                panic!("{label}: expected VLESS outbound");
+            };
+            assert!(
+                outbound.warm_pool().is_none(),
+                "{label} must NOT construct an internal warm carrier pool"
+            );
+        }
+
+        // Chained VLESS (proxySettings / dialerProxy) must NOT construct a warm pool.
+        let TcpOutbound::Chained { outbound, .. } = parse_first(&format!(
+            r#"{{"outbounds":[{{"tag":"exit","protocol":"vless","settings":{{"address":"127.0.0.1","port":443,"id":"{uuid}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none","sockopt":{{"dialerProxy":"entry"}}}}}},{{"tag":"entry","protocol":"freedom"}}]}}"#
+        )) else {
+            panic!("expected Chained VLESS outbound");
+        };
+        let TcpOutbound::Vless(chained_vless) = outbound.as_ref() else {
+            panic!("expected VLESS primary inside chain");
+        };
+        assert!(chained_vless.warm_pool().is_none());
+
+        // Excluded Trojan variants: XHTTP, WS, gRPC, Mux, Fragment mask, Chained.
+        for (label, raw) in [
+            (
+                "trojan-xhttp",
+                r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"node.example","port":443,"password":"pw"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"node.example"},"xhttpSettings":{"path":"/x","mode":"stream-one"}}}]}"#,
+            ),
+            (
+                "trojan-ws",
+                r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"node.example","port":443,"password":"pw"},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"node.example"},"wsSettings":{"path":"/ws"}}}]}"#,
+            ),
+            (
+                "trojan-grpc",
+                r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"node.example","port":443,"password":"pw"},"streamSettings":{"network":"grpc","security":"tls","tlsSettings":{"serverName":"node.example"},"grpcSettings":{"serviceName":"tun"}}}]}"#,
+            ),
+            (
+                "trojan-mux",
+                r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"127.0.0.1","port":443,"password":"pw"},"streamSettings":{"network":"raw","security":"none"},"mux":{"enabled":true,"concurrency":8}}]}"#,
+            ),
+            (
+                "trojan-fragment-mask",
+                r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"127.0.0.1","port":443,"password":"pw"},"streamSettings":{"network":"raw","security":"none","finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":"10-20","delay":"5-10"}}]}}}]}"#,
+            ),
+        ] {
+            let TcpOutbound::Trojan(outbound) = parse_first(raw) else {
+                panic!("{label}: expected Trojan outbound");
+            };
+            assert!(
+                outbound.warm_pool().is_none(),
+                "{label} must NOT construct an internal warm carrier pool"
+            );
+        }
+
+        let TcpOutbound::Chained { outbound, .. } = parse_first(
+            r#"{"outbounds":[{"tag":"exit","protocol":"trojan","settings":{"address":"127.0.0.1","port":443,"password":"pw"},"streamSettings":{"network":"raw","security":"none","sockopt":{"dialerProxy":"entry"}}},{"tag":"entry","protocol":"freedom"}]}"#,
+        ) else {
+            panic!("expected Chained Trojan outbound");
+        };
+        let TcpOutbound::Trojan(chained_trojan) = outbound.as_ref() else {
+            panic!("expected Trojan primary inside chain");
+        };
+        assert!(chained_trojan.warm_pool().is_none());
+    }
+
+    #[tokio::test]
+    async fn data_plane_dial_lazily_warms_vless_tcp_serves_warm_hit_evicts_on_network_change_and_cleans_up_on_drop(
+    ) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let id = Uuid::new_v4();
+            let accepted_count = Arc::new(AtomicUsize::new(0));
+            let active_server_peers = Arc::new(AtomicUsize::new(0));
+
+            let accepted_ref = Arc::clone(&accepted_count);
+            let active_ref = Arc::clone(&active_server_peers);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepted_ref.fetch_add(1, Ordering::SeqCst);
+                    let active_peer = Arc::clone(&active_ref);
+                    active_peer.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 26];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&[0, 0]).await;
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                        active_peer.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+
+            let raw = format!(
+                r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"{}","port":{},"id":"{}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none","sockopt":{{"tcpKeepAliveIdle":30}}}}}}]}}"#,
+                address.ip(),
+                address.port(),
+                id,
+            );
+            let config = Arc::new(xray_config::parse_xray_json(&raw).unwrap().config);
+            let router = OutboundRouter::new(config);
+            let outbound = router.select_tcp_outbound().unwrap();
+            let dialer = TransportDialer::system().unwrap();
+            let target = Target::new(
+                RoutingTargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 33))),
+                8080,
+                RoutingNetwork::Tcp,
+            );
+
+            // 1. Lazy activation: idle outbound must NOT probe or pre-warm before first flow.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().expect("warm pool installed");
+                assert!(!pool.is_activated());
+                assert_eq!(pool.warm_count(), 0);
+                assert_eq!(accepted_count.load(Ordering::SeqCst), 0);
+            }
+
+            // 2. First data-plane flow dials cold and lazily populates DEFAULT_MAX_WARM_CARRIERS (2).
+            let mut s1 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &SystemDnsResolver,
+                &SystemDnsResolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            s1.write_all(b"one!").await.unwrap();
+            let mut out1 = Vec::new();
+            s1.read_to_end(&mut out1).await.unwrap();
+            assert_eq!(out1, b"one!");
+
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                assert!(pool.is_activated());
+                assert_eq!(pool.cold_dials(), 1);
+                assert_eq!(pool.warm_hits(), 0);
+                for _ in 0..40 {
+                    if pool.warm_count() == DEFAULT_MAX_WARM_CARRIERS {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(pool.warm_count(), DEFAULT_MAX_WARM_CARRIERS);
+                assert_eq!(
+                    accepted_count.load(Ordering::SeqCst),
+                    1 + DEFAULT_MAX_WARM_CARRIERS
+                );
+            }
+
+            // 3. Second data-plane flow hits warm carrier immediately with zero cold dial!
+            let mut s2 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &SystemDnsResolver,
+                &SystemDnsResolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                assert_eq!(pool.warm_hits(), 1);
+                assert_eq!(pool.cold_dials(), 1);
+            }
+            s2.write_all(b"two!").await.unwrap();
+            let mut out2 = Vec::new();
+            s2.read_to_end(&mut out2).await.unwrap();
+            assert_eq!(out2, b"two!");
+
+            // Wait for background replenish to refill before simulating a network change.
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                for _ in 0..40 {
+                    if pool.warm_count() == DEFAULT_MAX_WARM_CARRIERS && !pool.is_replenishing() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(pool.warm_count(), DEFAULT_MAX_WARM_CARRIERS);
+            }
+
+            // 4. OS network change bumps NetworkChanges generation -> stale carriers are evicted.
+            dialer.notify_network_change();
+            let mut s3 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &SystemDnsResolver,
+                &SystemDnsResolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            s3.write_all(b"net!").await.unwrap();
+            let mut out3 = Vec::new();
+            s3.read_to_end(&mut out3).await.unwrap();
+            assert_eq!(out3, b"net!");
+
+            let maybe_in_flight = {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                assert_eq!(pool.warm_hits(), 1);
+                assert_eq!(pool.cold_dials(), 2);
+                for _ in 0..40 {
+                    if pool.warm_count() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(active_server_peers.load(Ordering::SeqCst) > 0);
+                pool.in_flight_abort_handle()
+            };
+
+            // 5. Dropping outbound + OutboundRouter closes every idle carrier and aborts replenish.
+            drop(outbound);
+            drop(router);
+            for _ in 0..40 {
+                if active_server_peers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                active_server_peers.load(Ordering::SeqCst),
+                0,
+                "dropping OutboundRouter must close all pooled VLESS warm carriers immediately"
+            );
+            if let Some(handle) = maybe_in_flight {
+                assert!(
+                    handle.is_finished(),
+                    "dropping OutboundRouter must cancel any in-flight replenish task"
+                );
+            }
+
+            server_task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_plane_dial_lazily_warms_trojan_tcp_serves_warm_hit_and_cleans_up_on_drop() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let accepted_count = Arc::new(AtomicUsize::new(0));
+            let active_server_peers = Arc::new(AtomicUsize::new(0));
+            let target = Target::new(
+                RoutingTargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44))),
+                8080,
+                RoutingNetwork::Tcp,
+            );
+            let expected_header = xray_proxy::trojan::encode_request_header(
+                &xray_proxy::trojan::TrojanAuth::new("fixture-pw").unwrap(),
+                &target,
+            )
+            .unwrap();
+            let expected_header_len = expected_header.as_bytes().len();
+
+            let accepted_ref = Arc::clone(&accepted_count);
+            let active_ref = Arc::clone(&active_server_peers);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepted_ref.fetch_add(1, Ordering::SeqCst);
+                    let active_peer = Arc::clone(&active_ref);
+                    active_peer.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut header = vec![0u8; expected_header_len];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                        active_peer.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+
+            let raw = format!(
+                r#"{{"outbounds":[{{"protocol":"trojan","settings":{{"address":"{}","port":{},"password":"fixture-pw"}},"streamSettings":{{"network":"raw","security":"none"}}}}]}}"#,
+                address.ip(),
+                address.port(),
+            );
+            let config = Arc::new(xray_config::parse_xray_json(&raw).unwrap().config);
+            let router = OutboundRouter::new(config);
+            let outbound = router.select_tcp_outbound().unwrap();
+            let dialer = TransportDialer::system().unwrap();
+
+            // 1. Idle Trojan outbound stays unactivated with zero background sockets.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            {
+                let TcpOutbound::Trojan(trojan) = &outbound else {
+                    panic!("expected Trojan outbound");
+                };
+                let pool = trojan.warm_pool().expect("Trojan warm pool installed");
+                assert!(!pool.is_activated());
+                assert_eq!(pool.warm_count(), 0);
+                assert_eq!(accepted_count.load(Ordering::SeqCst), 0);
+            }
+
+            // 2. First data-plane flow dials cold and lazily warms up to DEFAULT_MAX_WARM_CARRIERS.
+            let mut s1 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &SystemDnsResolver,
+                &SystemDnsResolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            s1.write_all(b"trj1").await.unwrap();
+            let mut out1 = Vec::new();
+            s1.read_to_end(&mut out1).await.unwrap();
+            assert_eq!(out1, b"trj1");
+
+            {
+                let TcpOutbound::Trojan(trojan) = &outbound else {
+                    panic!("expected Trojan outbound");
+                };
+                let pool = trojan.warm_pool().unwrap();
+                assert!(pool.is_activated());
+                assert_eq!(pool.cold_dials(), 1);
+                assert_eq!(pool.warm_hits(), 0);
+                for _ in 0..40 {
+                    if pool.warm_count() == DEFAULT_MAX_WARM_CARRIERS {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(pool.warm_count(), DEFAULT_MAX_WARM_CARRIERS);
+                assert_eq!(
+                    accepted_count.load(Ordering::SeqCst),
+                    1 + DEFAULT_MAX_WARM_CARRIERS
+                );
+            }
+
+            // 3. Second data-plane flow serves from the warm pool immediately.
+            let mut s2 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &SystemDnsResolver,
+                &SystemDnsResolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let TcpOutbound::Trojan(trojan) = &outbound else {
+                    panic!("expected Trojan outbound");
+                };
+                let pool = trojan.warm_pool().unwrap();
+                assert_eq!(pool.warm_hits(), 1);
+                assert_eq!(pool.cold_dials(), 1);
+            }
+            s2.write_all(b"trj2").await.unwrap();
+            let mut out2 = Vec::new();
+            s2.read_to_end(&mut out2).await.unwrap();
+            assert_eq!(out2, b"trj2");
+
+            // 4. Wait for replenish, then drop outbound + router and verify zero leaked sockets.
+            {
+                let TcpOutbound::Trojan(trojan) = &outbound else {
+                    panic!("expected Trojan outbound");
+                };
+                let pool = trojan.warm_pool().unwrap();
+                for _ in 0..40 {
+                    if pool.warm_count() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(active_server_peers.load(Ordering::SeqCst) > 0);
+            }
+            drop(outbound);
+            drop(router);
+            for _ in 0..40 {
+                if active_server_peers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                active_server_peers.load(Ordering::SeqCst),
+                0,
+                "dropping OutboundRouter must close all pooled Trojan warm carriers immediately"
+            );
+
+            server_task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_plane_dial_lazily_warms_vless_reality_vision_and_preserves_vision_framing() {
+        #[derive(Debug, Default)]
+        struct MultiDuplexRealityEngine {
+            calls: AtomicUsize,
+            peers: Mutex<Vec<tokio::io::DuplexStream>>,
+        }
+
+        #[async_trait]
+        impl RealityTlsEngine for MultiDuplexRealityEngine {
+            async fn connect(
+                &self,
+                _config: &RealityClientConfig,
+                _target: &Target,
+            ) -> Result<BoxedTransportStream, TransportError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (client, server) = tokio::io::duplex(4096);
+                self.peers.lock().unwrap().push(server);
+                Ok(Box::new(client))
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let uuid = "00010203-0405-0607-0809-0a0b0c0d0e0f";
+            let pbk = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            let raw = format!(
+                r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"node.example","port":443,"id":"{uuid}","encryption":"none","flow":"xtls-rprx-vision"}},"streamSettings":{{"network":"raw","security":"reality","realitySettings":{{"serverName":"example.com","fingerprint":"chrome","publicKey":"{pbk}","shortId":"01020304"}}}}}}]}}"#,
+            );
+            let config = Arc::new(xray_config::parse_xray_json(&raw).unwrap().config);
+            let router = OutboundRouter::new(config);
+            let outbound = router.select_tcp_outbound().unwrap();
+            let engine = Arc::new(MultiDuplexRealityEngine::default());
+            let dialer = TransportDialer::system()
+                .unwrap()
+                .with_reality_engine(engine.clone());
+            let resolver = FakeDnsResolver::resolving_to(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)))
+                .expect_lookup("node.example", 443);
+            let target = Target::new(
+                RoutingTargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+                443,
+                RoutingNetwork::Tcp,
+            );
+
+            // 1. Idle REALITY Vision outbound stays unactivated.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+
+            // 2. First data-plane flow dials cold through RealityTlsEngine and preserves Vision framing.
+            let mut s1 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &resolver,
+                &resolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            s1.write_all(b"vis1").await.unwrap();
+            s1.flush().await.unwrap();
+
+            let user_id = Uuid::parse_str(uuid).unwrap();
+            let expected_header = encode_request_header(&VlessRequest {
+                user_id,
+                command: VlessCommand::Tcp,
+                target: target.clone(),
+                flow: Some(VISION_FLOW.to_owned()),
+            })
+            .unwrap();
+            let mut peer1 = engine.peers.lock().unwrap().remove(0);
+            let mut got_header1 = vec![0u8; expected_header.len()];
+            peer1.read_exact(&mut got_header1).await.unwrap();
+            assert_eq!(got_header1, expected_header);
+            let (frame1, len1, _) = read_vision_frame(&mut peer1, true).await;
+            assert_eq!(len1, 4);
+            let unpadded1 = unpad_vision_block(&frame1, user_id.as_bytes()).unwrap();
+            assert_eq!(&unpadded1.payload[..], b"vis1");
+
+            // Wait for background replenish to populate DEFAULT_MAX_WARM_CARRIERS (2) REALITY carriers.
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                assert!(pool.is_activated());
+                assert_eq!(pool.cold_dials(), 1);
+                assert_eq!(pool.warm_hits(), 0);
+                for _ in 0..40 {
+                    if pool.warm_count() == DEFAULT_MAX_WARM_CARRIERS && !pool.is_replenishing() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(pool.warm_count(), DEFAULT_MAX_WARM_CARRIERS);
+                assert_eq!(
+                    engine.calls.load(Ordering::SeqCst),
+                    1 + DEFAULT_MAX_WARM_CARRIERS
+                );
+            }
+
+            // 3. Second data-plane flow pops the warm REALITY carrier immediately (LIFO -> last peer).
+            let mut s2 = open_tcp_stream_with_resolvers_and_dialer(
+                &outbound,
+                &target,
+                &resolver,
+                &resolver,
+                &dialer,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let TcpOutbound::Vless(vless) = &outbound else {
+                    panic!("expected VLESS outbound");
+                };
+                let pool = vless.warm_pool().unwrap();
+                assert_eq!(pool.warm_hits(), 1);
+                assert_eq!(pool.cold_dials(), 1);
+            }
+            s2.write_all(b"vis2").await.unwrap();
+            s2.flush().await.unwrap();
+
+            // `pop_live_warm` pops LIFO, so the warm carrier served to Flow 2 is the second pooled peer.
+            let mut peer2 = engine.peers.lock().unwrap().remove(1);
+            let mut got_header2 = vec![0u8; expected_header.len()];
+            peer2.read_exact(&mut got_header2).await.unwrap();
+            assert_eq!(got_header2, expected_header);
+            let (frame2, len2, _) = read_vision_frame(&mut peer2, true).await;
+            assert_eq!(len2, 4);
+            let unpadded2 = unpad_vision_block(&frame2, user_id.as_bytes()).unwrap();
+            assert_eq!(&unpadded2.payload[..], b"vis2");
+
+            // 4. Dropping outbound + router closes the remaining pooled warm carriers (peer reads EOF).
+            drop(s1);
+            drop(s2);
+            drop(outbound);
+            drop(router);
+            let remaining: Vec<_> = engine.peers.lock().unwrap().drain(..).collect();
+            for mut peer in remaining {
+                let mut byte = [0u8; 1];
+                let n = peer.read(&mut byte).await.unwrap();
+                assert_eq!(
+                    n, 0,
+                    "dropping OutboundRouter must close remaining pooled REALITY carriers"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_open_tcp_stream_stays_cold_and_never_activates_internal_warm_pool() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let target = Target::new(
+                RoutingTargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))),
+                8080,
+                RoutingNetwork::Tcp,
+            );
+            let dialer = TransportDialer::system().unwrap();
+
+            // 1. VLESS-TCP through public `open_tcp_stream_with_resolver_and_dialer` stays cold.
+            let vless_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let vless_addr = vless_listener.local_addr().unwrap();
+            let vless_accepts = Arc::new(AtomicUsize::new(0));
+            let vless_accepts_ref = Arc::clone(&vless_accepts);
+            let vless_server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = vless_listener.accept().await else {
+                        break;
+                    };
+                    vless_accepts_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 26];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&[0, 0]).await;
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let vless_raw = format!(
+                r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"{}","port":{},"id":"{}","encryption":"none"}},"streamSettings":{{"network":"raw","security":"none"}}}}]}}"#,
+                vless_addr.ip(),
+                vless_addr.port(),
+                Uuid::new_v4(),
+            );
+            let vless_router =
+                OutboundRouter::new(Arc::new(xray_config::parse_xray_json(&vless_raw).unwrap().config));
+            let vless_outbound = vless_router.select_tcp_outbound().unwrap();
+
+            let mut s1 = open_tcp_stream_with_resolver_and_dialer(
+                &vless_outbound,
+                &target,
+                &SystemDnsResolver,
+                &dialer,
+            )
+            .await
+            .unwrap();
+            s1.write_all(b"cld1").await.unwrap();
+            let mut out1 = Vec::new();
+            s1.read_to_end(&mut out1).await.unwrap();
+            assert_eq!(out1, b"cld1");
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let TcpOutbound::Vless(vless) = &vless_outbound else {
+                panic!("expected VLESS outbound");
+            };
+            let vless_pool = vless.warm_pool().expect("VLESS warm pool present");
+            assert!(!vless_pool.is_activated());
+            assert_eq!(vless_pool.warm_count(), 0);
+            assert_eq!(vless_pool.cold_dials(), 0);
+            assert_eq!(vless_pool.warm_hits(), 0);
+            assert_eq!(vless_accepts.load(Ordering::SeqCst), 1);
+            vless_server.abort();
+
+            // 2. Trojan-TCP through public `open_tcp_stream_with_resolver_and_dialer` stays cold.
+            let trojan_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let trojan_addr = trojan_listener.local_addr().unwrap();
+            let trojan_accepts = Arc::new(AtomicUsize::new(0));
+            let trojan_accepts_ref = Arc::clone(&trojan_accepts);
+            let expected_header_len = xray_proxy::trojan::encode_request_header(
+                &xray_proxy::trojan::TrojanAuth::new("cold-pw").unwrap(),
+                &target,
+            )
+            .unwrap()
+            .as_bytes()
+            .len();
+            let trojan_server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = trojan_listener.accept().await else {
+                        break;
+                    };
+                    trojan_accepts_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut header = vec![0u8; expected_header_len];
+                        if stream.read_exact(&mut header).await.is_ok() {
+                            let mut payload = [0u8; 4];
+                            if stream.read_exact(&mut payload).await.is_ok() {
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let trojan_raw = format!(
+                r#"{{"outbounds":[{{"protocol":"trojan","settings":{{"address":"{}","port":{},"password":"cold-pw"}},"streamSettings":{{"network":"raw","security":"none"}}}}]}}"#,
+                trojan_addr.ip(),
+                trojan_addr.port(),
+            );
+            let trojan_router = OutboundRouter::new(Arc::new(
+                xray_config::parse_xray_json(&trojan_raw).unwrap().config,
+            ));
+            let trojan_outbound = trojan_router.select_tcp_outbound().unwrap();
+
+            let mut s2 = open_tcp_stream_with_resolver_and_dialer(
+                &trojan_outbound,
+                &target,
+                &SystemDnsResolver,
+                &dialer,
+            )
+            .await
+            .unwrap();
+            s2.write_all(b"cld2").await.unwrap();
+            let mut out2 = Vec::new();
+            s2.read_to_end(&mut out2).await.unwrap();
+            assert_eq!(out2, b"cld2");
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let TcpOutbound::Trojan(trojan) = &trojan_outbound else {
+                panic!("expected Trojan outbound");
+            };
+            let trojan_pool = trojan.warm_pool().expect("Trojan warm pool present");
+            assert!(!trojan_pool.is_activated());
+            assert_eq!(trojan_pool.warm_count(), 0);
+            assert_eq!(trojan_pool.cold_dials(), 0);
+            assert_eq!(trojan_pool.warm_hits(), 0);
+            assert_eq!(trojan_accepts.load(Ordering::SeqCst), 1);
+            trojan_server.abort();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
@@ -12128,6 +13363,7 @@ mod future_layout_tests {
             &SystemDnsResolver,
             &SystemDnsResolver,
             &dialer,
+            true,
             true,
         );
         let routed = open_tcp_stream_with_resolvers_and_dialer(
