@@ -4792,12 +4792,8 @@ async fn read_tun_tcp_sniff_payload(
                         }
                     },
                 };
-        let remaining = crate::sniffing::TCP_SNIFF_BUFFER_SIZE.saturating_sub(sniff_buffer.len());
-        let inspected = data.data.len().min(remaining);
-        sniff_buffer.extend_from_slice(&data.data[..inspected]);
+        let full = crate::sniffing::append_tcp_sniff_segment(&mut sniff_buffer, &data.data);
         initial_upload.push_back(data);
-
-        let full = sniff_buffer.len() >= crate::sniffing::TCP_SNIFF_BUFFER_SIZE;
         if let crate::sniffing::TcpSniff::Done(sniffed) = crate::sniffing::sniff_tcp_initial_payload(
             config,
             target,
@@ -7944,8 +7940,9 @@ fn add_tcp_listener_with_target(
     socket.set_ack_delay(None);
     // This socket terminates the host's local TUN link. Keep its existing
     // policy explicit when WireGuard enables smoltcp's Internet TCP features.
-    // It asks for neither the loss recovery nor the shorter retransmission
-    // timer that the WireGuard and MASQUE stacks set on their sockets.
+    // It asks for none of the loss recovery, the shorter retransmission timer
+    // and the ACK without delay in a gap the assembler dropped that the
+    // WireGuard and MASQUE stacks set on their sockets.
     socket.set_congestion_control(tcp::CongestionControl::None);
     if socket.listen(endpoint).is_ok() {
         listeners.insert(
@@ -10938,6 +10935,7 @@ mod tests {
         // own link keeps what it had.
         assert_eq!(socket.congestion_control(), tcp::CongestionControl::None);
         assert!(!socket.loss_recovery());
+        assert!(!socket.quick_ack());
     }
 
     #[tokio::test]

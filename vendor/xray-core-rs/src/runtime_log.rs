@@ -673,7 +673,7 @@ mod tests {
         // SAFETY: `fifo_path` is a live NUL-terminated filesystem path.
         assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
 
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let error = RuntimeLogger::new(RuntimeLogConfig::directory(&dir)).unwrap_err();
 
         assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
