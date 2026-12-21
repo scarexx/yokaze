@@ -436,6 +436,11 @@ impl KernelOffloadManager {
         self.active_count.load(Ordering::Acquire)
     }
 
+    /// Cheap read-only count of currently installed `/32` and `/128` offload routes.
+    pub fn active_count(&self) -> usize {
+        self.count()
+    }
+
     #[cfg(test)]
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.state
@@ -582,6 +587,7 @@ mod tests {
         assert!(!mgr.contains(custom_fake_ip));
         assert!(mgr.contains(steam_cdn));
         assert_eq!(mgr.count(), 1);
+        assert_eq!(mgr.active_count(), 1);
     }
 
     #[cfg(windows)]
@@ -692,6 +698,7 @@ mod tests {
         assert!(mgr.contains(ip2));
         assert!(!mgr.contains(ip3));
         assert_eq!(mgr.count(), 1);
+        assert_eq!(mgr.active_count(), 1);
         assert_eq!(mock.removals.load(Ordering::Relaxed), 2);
         assert_eq!(mock.snapshot().len(), 1);
         assert!(mock.snapshot().contains_key(&ip2));
@@ -700,6 +707,7 @@ mod tests {
         assert_eq!(mgr.prune_stale_at(t0 + Duration::from_secs(1499), ttl), 0);
         assert!(mgr.contains(ip2));
         assert_eq!(mgr.count(), 1);
+        assert_eq!(mgr.active_count(), 1);
 
         // At t0 + 1500s, ip2 has been idle for 900s and is pruned cleanly.
         assert_eq!(mgr.prune_stale_at(t0 + Duration::from_secs(1500), ttl), 1);

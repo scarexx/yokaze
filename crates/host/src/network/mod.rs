@@ -430,11 +430,13 @@ pub struct NetworkLifecycle {
     tun_policy: Option<Arc<tun_policy::TunPolicy>>,
     kernel_offload: Option<Arc<offload::KernelOffloadManager>>,
     pmtu: pmtu::PmtuProber,
+    effective_pmtu: Option<u32>,
     flow_meta: Arc<tun_policy::FlowMetaStore>,
     maintenance: JoinSet<()>,
     probes: JoinSet<()>,
     failover: failover::FailoverTracker,
     failover_probe: JoinSet<failover::FailoverProbeOutcome>,
+    failover_switches: u64,
     primary_checks: JoinSet<vpn_ipc::PrimaryCheck>,
     primary_result: Option<(String, vpn_ipc::PrimaryCheck)>,
     selected: Option<String>,
@@ -701,11 +703,13 @@ impl NetworkLifecycle {
                 None,
                 std::time::Instant::now(),
             ),
+            effective_pmtu: None,
             flow_meta: Arc::default(),
             maintenance: JoinSet::new(),
             probes: JoinSet::new(),
             failover: failover::FailoverTracker::new(),
             failover_probe: JoinSet::new(),
+            failover_switches: 0,
             primary_checks: JoinSet::new(),
             primary_result: None,
             selected: None,
@@ -867,6 +871,25 @@ impl NetworkLifecycle {
             self.pmtu.current_mtu()
         } else {
             0
+        }
+    }
+
+    fn active_effective_pmtu(&self, core_pmtu: u16) -> Option<u32> {
+        if !self.uses_wintun() {
+            return None;
+        }
+        Some(if core_pmtu == 0 {
+            9000
+        } else {
+            u32::from(core_pmtu)
+        })
+    }
+
+    fn refresh_active_core_pmtu(&mut self) {
+        if let Some(core) = self.active.as_ref() {
+            let core_pmtu = self.effective_tun_pmtu_for_core(self.live.as_deref());
+            core.set_effective_pmtu(core_pmtu);
+            self.effective_pmtu = self.active_effective_pmtu(core_pmtu);
         }
     }
 
@@ -1204,7 +1227,7 @@ impl NetworkLifecycle {
         self.flow_meta.clear();
         let protection = self.prepare_wintun_egress()?;
         let mut awg_mtu = None;
-        let (live, providers, active_policy, endpoint) = if let Some(path) =
+        let (live, providers, active_policy, endpoint, session_pmtu) = if let Some(path) =
             &self.config.awg_profile
         {
             if candidate.is_some() {
@@ -1228,8 +1251,15 @@ impl NetworkLifecycle {
             .await
             .map_err(|_| io::Error::other("AWG handshake deadline"))??;
             awg_mtu = Some(peer.mtu);
+            let session_pmtu = Some(u32::from(peer.mtu));
             self.awg = Some(peer.traffic.clone());
-            (None, None, None, wintun::Endpoint::Awg(Box::new(peer)))
+            (
+                None,
+                None,
+                None,
+                wintun::Endpoint::Awg(Box::new(peer)),
+                session_pmtu,
+            )
         } else {
             let mut profile = self
                 .profile
@@ -1351,7 +1381,9 @@ impl NetworkLifecycle {
                 active_policy = Some(tun_policy);
             }
             self.restore_fake_ip_cache(&core);
-            core.set_effective_pmtu(self.effective_tun_pmtu_for_core(live.as_deref()));
+            let core_pmtu = self.effective_tun_pmtu_for_core(live.as_deref());
+            core.set_effective_pmtu(core_pmtu);
+            let session_pmtu = self.active_effective_pmtu(core_pmtu);
             set_connect_stage(ConnectStage::CoreStart);
             Box::pin(core.start()).await.map_err(core_error)?;
             if let Some(live) = &live
@@ -1372,7 +1404,7 @@ impl NetworkLifecycle {
 
             let endpoint = wintun::Endpoint::Core(core.tun_handle());
             self.active = Some(core);
-            (live, providers, active_policy, endpoint)
+            (live, providers, active_policy, endpoint, session_pmtu)
         };
         if let Err(error) = self.attach_wintun(endpoint, awg_mtu, active_policy.clone()) {
             let stage = current_connect_stage();
@@ -1402,6 +1434,8 @@ impl NetworkLifecycle {
         self.session = rand::random();
         self.failover_probe.shutdown().await;
         self.failover.reset_session();
+        self.failover_switches = 0;
+        self.effective_pmtu = session_pmtu;
         self.connected_since = Some(std::time::Instant::now());
         self.refresh_pending = false;
         self.counts.connects += 1;
@@ -1532,11 +1566,14 @@ impl NetworkLifecycle {
             self.persist_fake_ip_cache(old_core);
         }
         self.restore_fake_ip_cache(&new_core);
-        new_core.set_effective_pmtu(self.effective_tun_pmtu_for_core(Some(new_live.as_ref())));
+        let core_pmtu = self.effective_tun_pmtu_for_core(Some(new_live.as_ref()));
+        new_core.set_effective_pmtu(core_pmtu);
+        let new_effective_pmtu = self.active_effective_pmtu(core_pmtu);
 
         self.clear_check().await;
         self.failover_probe.shutdown().await;
         self.failover.reset_session();
+        self.failover_switches = 0;
         // 2. Swap cleanly over the live Wintun adapter (or SystemProxy port).
         if self.uses_wintun() {
             Box::pin(new_core.start()).await.map_err(core_error)?;
@@ -1577,6 +1614,7 @@ impl NetworkLifecycle {
                 self.live = None;
                 self.tun_policy = None;
                 self.kernel_offload = None;
+                self.effective_pmtu = None;
                 self.dialer = None;
                 self.connected_since = None;
                 return Err(err);
@@ -1607,6 +1645,7 @@ impl NetworkLifecycle {
         }
         self.live = Some(new_live);
         self.tun_policy = Some(new_tun_policy);
+        self.effective_pmtu = new_effective_pmtu;
         self.refresh_pending = false;
         self.session = rand::random();
         write_service_log("reload_subscription", "hot_reloaded_in_place");
@@ -1653,6 +1692,7 @@ impl NetworkLifecycle {
                 .map(|core| core.recent_flow_failures(32))
                 .unwrap_or_default();
             self.failover.reset_on_manual_switch(&snapshot);
+            self.refresh_active_core_pmtu();
             self.selected = Some(outbound.into());
             self.counts.switches += 1;
         }
@@ -1803,6 +1843,8 @@ impl NetworkLifecycle {
             self.selected = Some(candidate.member.clone());
         }
         self.counts.switches += 1;
+        self.failover_switches = self.failover_switches.saturating_add(1);
+        self.refresh_active_core_pmtu();
         self.failover
             .on_auto_failover_committed(now, &resolved_node, &snapshot);
         self.record_with_reason(Operation::Switch, true, Some("auto_failover"));
@@ -1905,6 +1947,8 @@ impl NetworkLifecycle {
         self.clear_check().await;
         self.failover_probe.shutdown().await;
         self.failover.reset_session();
+        self.failover_switches = 0;
+        self.effective_pmtu = None;
         let stage_guard = ConnectStageGuard::new(ConnectStage::Idle);
         set_connect_stage(ConnectStage::Disconnect);
         let mut first_error: Option<io::Error> = None;
@@ -2268,11 +2312,7 @@ impl NetworkLifecycle {
                     let uplink_mtu = self.physical.as_ref().and_then(|p| p.current_mtu());
                     self.pmtu
                         .reset_on_roam(uplink_mtu, std::time::Instant::now());
-                    if let Some(core) = self.active.as_ref() {
-                        core.set_effective_pmtu(
-                            self.effective_tun_pmtu_for_core(self.live.as_deref()),
-                        );
-                    }
+                    self.refresh_active_core_pmtu();
                     write_service_log(
                         "pmtu",
                         &format!(
@@ -2576,6 +2616,7 @@ impl NetworkLifecycle {
                     .map(|core| core.recent_flow_failures(32))
                     .unwrap_or_default();
                 self.failover.reset_on_manual_switch(&snapshot);
+                self.refresh_active_core_pmtu();
                 if self.config.selector.as_ref() == Some(&group) {
                     self.selected = Some(member);
                 }
@@ -4964,5 +5005,111 @@ rules:
                 xray_config::SniffingDestination::Quic,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn details_surface_live_core_telemetry_and_reset_on_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(
+            &remnawave_profile,
+            format!(
+                r#"
+proxies:
+  - {{name: NL-01, type: vless, server: 127.0.0.1, port: 443, uuid: {id}, udp: true}}
+  - {{name: DE-01, type: vless, server: 127.0.0.1, port: 443, uuid: {id}, udp: true}}
+proxy-groups:
+  - {{name: PROXY, type: select, proxies: [NL-01, DE-01]}}
+rules:
+  - MATCH,PROXY
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "selector": "PROXY",
+                "health_url": "http://127.0.0.1:80/generate_204",
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Disconnected: all live telemetry options must be None.
+        let offline = manager.details(None, None, None);
+        assert_eq!(offline.effective_pmtu, None);
+        assert_eq!(offline.offload_routes, None);
+        assert_eq!(offline.failover_switches, None);
+        assert_eq!(offline.kernel_offload_routes, 0);
+
+        // SystemProxy does not report a TUN PMTU.
+        assert_eq!(manager.active_effective_pmtu(0), None);
+        assert_eq!(manager.active_effective_pmtu(1380), None);
+
+        manager.connect(None).await.unwrap();
+        let connected = manager.details(None, None, None);
+        assert_eq!(connected.effective_pmtu, None);
+        assert_eq!(connected.offload_routes, None);
+        assert_eq!(connected.failover_switches, Some(0));
+
+        // Attach mock offload manager: reports Some(0) when active with 0 routes, then Some(1).
+        let mock_offload = Arc::new(offload::MockOffloadBackend::new());
+        let offload_mgr = Arc::new(offload::KernelOffloadManager::with_backend(
+            mock_offload,
+            Some((
+                42,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+            )),
+            None,
+            Default::default(),
+        ));
+        manager.kernel_offload = Some(offload_mgr.clone());
+        manager.effective_pmtu = Some(9000);
+        assert_eq!(manager.details(None, None, None).offload_routes, Some(0));
+        assert_eq!(manager.details(None, None, None).effective_pmtu, Some(9000));
+
+        let direct_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(offload_mgr.offload_ips(&[direct_ip]), 1);
+        let with_route = manager.details(None, None, None);
+        assert_eq!(with_route.offload_routes, Some(1));
+        assert_eq!(with_route.kernel_offload_routes, 1);
+
+        // Committed auto-failover increments failover_switches.
+        let committed = manager.apply_failover_outcome(
+            failover::FailoverProbeOutcome {
+                session: manager.session,
+                group: "PROXY".into(),
+                from_node: "NL-01".into(),
+                selected: Some(failover::FailoverCandidate {
+                    member: "DE-01".into(),
+                    node: "DE-01".into(),
+                    delay_ms: Some(18),
+                }),
+                probed_count: 1,
+            },
+            std::time::Instant::now(),
+        );
+        assert!(committed);
+        assert_eq!(manager.details(None, None, None).failover_switches, Some(1));
+
+        // Disconnect resets all live telemetry back to None and clears failover_switches.
+        manager.disconnect().await.unwrap();
+        let after_disconnect = manager.details(None, None, None);
+        assert_eq!(after_disconnect.effective_pmtu, None);
+        assert_eq!(after_disconnect.offload_routes, None);
+        assert_eq!(after_disconnect.failover_switches, None);
+        assert_eq!(after_disconnect.kernel_offload_routes, 0);
+        assert_eq!(manager.failover_switches, 0);
     }
 }

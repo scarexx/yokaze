@@ -194,6 +194,8 @@ pub(super) struct UpdateView {
     notes_open: bool,
     waiting: Option<u64>,
     confirmation: Option<PendingInstall>,
+    auto_install_when_ready: bool,
+    auto_relaunch_attempted: bool,
     action_rejected: bool,
     device_expires_at: Option<Instant>,
     pub(super) enter: Slide,
@@ -330,6 +332,8 @@ impl UpdateView {
             notes_open: false,
             waiting: None,
             confirmation: None,
+            auto_install_when_ready: false,
+            auto_relaunch_attempted: false,
             action_rejected: false,
             device_expires_at,
             enter: Slide::new(1.),
@@ -398,7 +402,33 @@ impl UpdateView {
         {
             self.confirmation = None;
         }
+        if !matches!(
+            snapshot.state,
+            UpdateState::Available
+                | UpdateState::Downloading
+                | UpdateState::Verifying
+                | UpdateState::Ready
+        ) {
+            self.auto_install_when_ready = false;
+        }
+        if snapshot.state != UpdateState::Installed {
+            self.auto_relaunch_attempted = false;
+        }
         self.snapshot = snapshot;
+    }
+
+    fn take_auto_install_if_ready(&mut self) -> bool {
+        if self.auto_install_when_ready
+            && self.waiting.is_none()
+            && self.snapshot.state == UpdateState::Ready
+            && installable(&self.snapshot)
+            && self.snapshot.allows(&UpdateCommand::Install)
+        {
+            self.auto_install_when_ready = false;
+            true
+        } else {
+            false
+        }
     }
 
     fn request(&mut self, sender: &UpdateSender, command: UpdateCommand) {
@@ -427,6 +457,23 @@ impl Ui {
             && self.update_view.snapshot.allows(command)
     }
 
+    pub(super) fn handle_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
+        self.update_view.receive(event);
+        if self.readonly || self.update_view.preview {
+            return;
+        }
+        if self.update_view.take_auto_install_if_ready() {
+            self.updater_install_now();
+            return;
+        }
+        if can_restart_after_update(self.update_view.snapshot.state, self.readonly)
+            && !self.update_view.auto_relaunch_attempted
+        {
+            self.update_view.auto_relaunch_attempted = true;
+            self.relaunch_after_update(cx);
+        }
+    }
+
     fn updater_request(&mut self, command: UpdateCommand) {
         if !self.updater_action(&command) {
             return;
@@ -435,15 +482,28 @@ impl Ui {
         if matches!(command, UpdateCommand::Install) {
             return;
         }
+        if matches!(command, UpdateCommand::Cancel) {
+            self.update_view.auto_install_when_ready = false;
+        }
         if let Some(sender) = &self.update_requests {
             self.update_view.request(sender, command);
         }
     }
 
-    fn updater_confirm(&mut self) {
-        if self.updater_action(&UpdateCommand::Install) {
-            self.update_view.confirmation = PendingInstall::new(&self.update_view.snapshot);
+    fn updater_download_and_install(&mut self) {
+        if !self.updater_action(&UpdateCommand::Download) {
+            return;
         }
+        self.update_view.auto_install_when_ready = true;
+        if let Some(sender) = &self.update_requests {
+            self.update_view.request(sender, UpdateCommand::Download);
+        }
+    }
+
+    fn updater_install_now(&mut self) {
+        self.update_view.auto_install_when_ready = false;
+        self.update_view.confirmation = PendingInstall::new(&self.update_view.snapshot);
+        self.updater_install();
     }
 
     fn updater_install(&mut self) {
@@ -503,12 +563,6 @@ impl Ui {
                 false,
             ),
             (
-                UpdateCommand::Download,
-                "update-download",
-                self.t("Скачать", "Download"),
-                true,
-            ),
-            (
                 UpdateCommand::Cancel,
                 "update-cancel",
                 self.t("Отменить", "Cancel"),
@@ -522,17 +576,24 @@ impl Ui {
                 }));
             }
         }
-        if self.updater_action(&UpdateCommand::Install)
-            && installable(s)
-            && self.update_view.confirmation.is_none()
-        {
+        if self.updater_action(&UpdateCommand::Download) {
+            present = true;
+            actions = actions.child(button(
+                cx,
+                "update-download",
+                self.t("Обновить", "Update"),
+                true,
+                |ui, _| ui.updater_download_and_install(),
+            ));
+        }
+        if self.updater_action(&UpdateCommand::Install) && installable(s) {
             present = true;
             actions = actions.child(button(
                 cx,
                 "update-install",
-                self.t("Установить…", "Install…"),
+                self.t("Установить и перезапустить", "Install & restart"),
                 true,
-                |ui, _| ui.updater_confirm(),
+                |ui, _| ui.updater_install_now(),
             ));
         }
         if can_restart_after_update(s.state, self.readonly) {
@@ -1284,5 +1345,46 @@ mod tests {
         assert!(!can_restart_after_update(UpdateState::Installed, true));
         assert!(!can_restart_after_update(UpdateState::Ready, false));
         assert!(!can_restart_after_update(UpdateState::UpToDate, false));
+    }
+
+    #[test]
+    fn one_click_auto_install_fires_once_on_ready_and_clears_on_defer_or_error() {
+        let mut view = UpdateView::new(None);
+        view.auto_install_when_ready = true;
+        view.receive(UpdateEvent::Snapshot(UpdateSnapshot {
+            operation_id: 2,
+            state: UpdateState::Downloading,
+            target_version: Some("0.2.0-rc.3".into()),
+            ..Default::default()
+        }));
+        assert!(!view.take_auto_install_if_ready());
+        assert!(view.auto_install_when_ready);
+
+        view.receive(UpdateEvent::Snapshot(UpdateSnapshot {
+            operation_id: 3,
+            state: UpdateState::Ready,
+            target_version: Some("0.2.0-rc.3".into()),
+            actions: UpdateActions {
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        assert!(view.take_auto_install_if_ready());
+        assert!(!view.take_auto_install_if_ready());
+
+        // Deferral or rollback clears pending auto-install so it never loops.
+        view.auto_install_when_ready = true;
+        view.receive(UpdateEvent::Snapshot(UpdateSnapshot {
+            operation_id: 4,
+            state: UpdateState::DeferredVpn,
+            target_version: Some("0.2.0-rc.3".into()),
+            actions: UpdateActions {
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        assert!(!view.auto_install_when_ready);
     }
 }

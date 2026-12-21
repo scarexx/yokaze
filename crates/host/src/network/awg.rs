@@ -76,6 +76,13 @@ const DEFAULT_PORT_HOP_INTERVAL: Duration = Duration::from_secs(30);
 const AWG_RX_BATCH_LIMIT: usize = 32;
 const AWG_TX_BATCH_LIMIT: usize = 32;
 const AWG_INBOUND_SLAB_BYTES: usize = 64 * 1024;
+// Match msquic/quinn-udp's MAXUSHORT (65535) cap so coalesced datagrams always fit
+// cleanly within our 64 KiB `wire` buffer without triggering WSAEINVAL or WSAEMSGSIZE.
+const AWG_GRO_MAX_COALESCED_BYTES: u32 = u16::MAX as u32;
+const AWG_GSO_MAX_BATCH_BYTES: usize = u16::MAX as usize;
+const AWG_GSO_MAX_SEGMENTS: usize = 44;
+const AWG_CMSG_SEND_LEN: usize = 64;
+const AWG_CMSG_RECV_LEN: usize = 128;
 
 struct PortHopper {
     ranges: Vec<(u16, u16)>,
@@ -237,6 +244,7 @@ impl RebindRequest {
 
 pub(super) struct Peer {
     socket: UdpSocket,
+    offload: UdpOffload,
     endpoint: SocketAddr,
     hopper: Option<PortHopper>,
     tunnel: Tunn,
@@ -465,8 +473,10 @@ impl Peer {
         tune_udp_buffers(&socket);
         socket.set_nonblocking(true)?;
         socket.connect(endpoint)?;
+        let offload = UdpOffload::probe(&socket);
         let mut peer = Self {
             socket: UdpSocket::from_std(socket)?,
+            offload,
             endpoint,
             hopper,
             tunnel,
@@ -504,8 +514,10 @@ impl Peer {
         tune_udp_buffers(&socket);
         socket.set_nonblocking(true)?;
         socket.connect(endpoint)?;
+        let offload = UdpOffload::probe(&socket);
         let mut peer = Self {
             socket: UdpSocket::from_std(socket)?,
+            offload,
             endpoint,
             hopper,
             tunnel,
@@ -554,7 +566,9 @@ impl Peer {
         tune_udp_buffers(&socket);
         socket.set_nonblocking(true)?;
         socket.connect(self.endpoint)?;
+        let offload = UdpOffload::probe(&socket);
         self.socket = UdpSocket::from_std(socket)?;
+        self.offload = offload;
         Ok(())
     }
 
@@ -586,6 +600,195 @@ impl Peer {
                 Ok(())
             }
             Err(err) => Err(err),
+        }
+    }
+
+    fn try_send_gso(&self, bytes: &[u8], segment_size: usize) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SOCKET_ERROR, WSABUF, WSAEINVAL, WSAEOPNOTSUPP, WSAGetLastError, WSAMSG,
+        };
+
+        let Some(wsa_sendmsg) = self.offload.wsa_sendmsg else {
+            return Err(io::Error::from_raw_os_error(WSAEOPNOTSUPP));
+        };
+        if segment_size == 0 || bytes.len() <= segment_size {
+            return self.socket.try_send(bytes).map(|_| ());
+        }
+        let Ok(buf_len) = u32::try_from(bytes.len()) else {
+            return Err(io::Error::from_raw_os_error(WSAEINVAL));
+        };
+        let Ok(seg_u32) = u32::try_from(segment_size) else {
+            return Err(io::Error::from_raw_os_error(WSAEINVAL));
+        };
+        let raw = self.socket.as_raw_socket() as usize;
+        self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+            let mut ctrl_buf = AlignedCmsgBuf([0u8; AWG_CMSG_SEND_LEN]);
+            let ctrl_len = encode_gso_cmsg(&mut ctrl_buf, seg_u32);
+            let mut data = WSABUF {
+                len: buf_len,
+                buf: bytes.as_ptr().cast_mut(),
+            };
+            let ctrl = WSABUF {
+                len: ctrl_len as u32,
+                buf: ctrl_buf.0.as_mut_ptr(),
+            };
+            let wsa_msg = WSAMSG {
+                name: std::ptr::null_mut(),
+                namelen: 0,
+                lpBuffers: &mut data,
+                dwBufferCount: 1,
+                Control: ctrl,
+                dwFlags: 0,
+            };
+            let mut sent: u32 = 0;
+            // SAFETY: `raw` is the live connected UDP socket owned by `self.socket`.
+            // `wsa_msg` points to valid stack-allocated `WSABUF` and 8-byte-aligned
+            // `UDP_SEND_MSG_SIZE` control data; `WSASendMsg` only reads from `bytes`.
+            // `lpOverlapped = null_mut()` and `lpCompletionRoutine = None` perform a
+            // synchronous non-blocking send.
+            let rc =
+                unsafe { wsa_sendmsg(raw, &wsa_msg, 0, &mut sent, std::ptr::null_mut(), None) };
+            if rc == SOCKET_ERROR {
+                return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+            }
+            Ok(())
+        })
+    }
+
+    async fn send_wire_segments(&self, bytes: &[u8], segment_size: usize) -> io::Result<()> {
+        for pkt in gro_datagram_chunks(bytes, segment_size) {
+            self.send_wire(pkt).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_wire_gso(&mut self, bytes: &[u8], segment_size: usize) -> io::Result<()> {
+        if !self.offload.gso_enabled {
+            return self.send_wire_segments(bytes, segment_size).await;
+        }
+        loop {
+            match self.try_send_gso(bytes, segment_size) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.socket.writable().await?;
+                }
+                Err(err) if is_offload_unsupported_error(&err) => {
+                    self.offload.gso_enabled = false;
+                    return self.send_wire_segments(bytes, segment_size).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn flush_gso_batch(&mut self, gso: &mut GsoBatch) -> io::Result<()> {
+        if gso.is_empty() {
+            return Ok(());
+        }
+        let result = match gso.pending() {
+            None => Ok(()),
+            Some(GsoDispatch::Single(bytes)) => self.send_wire(bytes).await,
+            Some(GsoDispatch::Coalesced {
+                payload,
+                segment_size,
+            }) => self.send_wire_gso(payload, segment_size).await,
+        };
+        gso.clear();
+        result
+    }
+
+    fn try_recv_gro(&self, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SOCKET_ERROR, WSABUF, WSAGetLastError, WSAMSG,
+        };
+
+        let Some(wsa_recvmsg) = self.offload.wsa_recvmsg else {
+            return self.socket.try_recv(buf).map(|n| (n, 0));
+        };
+        let raw = self.socket.as_raw_socket() as usize;
+        self.socket.try_io(tokio::io::Interest::READABLE, || {
+            let mut ctrl_buf = AlignedCmsgBuf([0u8; AWG_CMSG_RECV_LEN]);
+            let mut data = WSABUF {
+                len: buf.len().min(u32::MAX as usize) as u32,
+                buf: buf.as_mut_ptr(),
+            };
+            let ctrl = WSABUF {
+                len: ctrl_buf.0.len() as u32,
+                buf: ctrl_buf.0.as_mut_ptr(),
+            };
+            let mut wsa_msg = WSAMSG {
+                name: std::ptr::null_mut(),
+                namelen: 0,
+                lpBuffers: &mut data,
+                dwBufferCount: 1,
+                Control: ctrl,
+                dwFlags: 0,
+            };
+            let mut received: u32 = 0;
+            // SAFETY: `raw` is the live connected UDP socket owned by `self.socket`.
+            // `wsa_msg` references valid stack-allocated `WSABUF` and 8-byte-aligned
+            // control buffer, and `lpOverlapped = null_mut()` + `lpCompletionRoutine = None`
+            // performs a synchronous non-blocking read.
+            let rc = unsafe {
+                wsa_recvmsg(raw, &mut wsa_msg, &mut received, std::ptr::null_mut(), None)
+            };
+            if rc == SOCKET_ERROR {
+                return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+            }
+            let total_len = (received as usize).min(buf.len());
+            let ctrl_len = (wsa_msg.Control.len as usize).min(ctrl_buf.0.len());
+            let segment_size = decode_gro_segment_size(&ctrl_buf.0[..ctrl_len]);
+            Ok((total_len, segment_size))
+        })
+    }
+
+    fn disable_gro(&mut self) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE, setsockopt,
+        };
+
+        self.offload.gro_enabled = false;
+        let disable: u32 = 0;
+        let raw = self.socket.as_raw_socket() as usize;
+        unsafe {
+            let _ = setsockopt(
+                raw,
+                IPPROTO_UDP,
+                UDP_RECV_MAX_COALESCED_SIZE,
+                (&raw const disable).cast(),
+                size_of::<u32>() as i32,
+            );
+        }
+    }
+
+    fn try_recv_wire(&mut self, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        if !self.offload.gro_enabled {
+            return self.socket.try_recv(buf).map(|n| (n, 0));
+        }
+        match self.try_recv_gro(buf) {
+            Ok(result) => Ok(result),
+            Err(err) if is_offload_unsupported_error(&err) => {
+                self.disable_gro();
+                self.socket.try_recv(buf).map(|n| (n, 0))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn recv_wire(&mut self, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        if !self.offload.gro_enabled {
+            return self.socket.recv(buf).await.map(|n| (n, 0));
+        }
+        loop {
+            self.socket.readable().await?;
+            match self.try_recv_wire(buf) {
+                Ok(result) => return Ok(result),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -664,6 +867,7 @@ impl Peer {
         Ok(!matches!(next, Next::Closed))
     }
 
+    #[cfg(test)]
     async fn drain_rx_batch(
         &mut self,
         wire: &mut [u8],
@@ -672,29 +876,49 @@ impl Peer {
         inbound_slab: &mut BytesMut,
         channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
     ) -> io::Result<(bool, usize)> {
+        self.drain_rx_batch_coalesced(wire, first_len, 0, out, inbound_slab, channels)
+            .await
+    }
+
+    async fn drain_rx_batch_coalesced(
+        &mut self,
+        wire: &mut [u8],
+        first_len: usize,
+        first_segment_size: usize,
+        out: &mut [u8],
+        inbound_slab: &mut BytesMut,
+        channels: &Option<(mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)>,
+    ) -> io::Result<(bool, usize)> {
         let endpoint = self.endpoint;
         let mut len = first_len;
+        let mut segment_size = first_segment_size;
         let mut processed = 0usize;
-        for i in 0..AWG_RX_BATCH_LIMIT {
-            let pkt = &wire[..len];
-            if !self
-                .handle_step(
-                    |tunnel, buf| tunnel.decapsulate_from(Some(endpoint), pkt, buf),
-                    out,
-                    inbound_slab,
-                    DrainMode::Decapsulate,
-                    channels,
-                )
-                .await?
-            {
-                return Ok((false, processed));
+        let mut reads = 0usize;
+        loop {
+            reads += 1;
+            for pkt in gro_datagram_chunks(&wire[..len], segment_size) {
+                if !self
+                    .handle_step(
+                        |tunnel, buf| tunnel.decapsulate_from(Some(endpoint), pkt, buf),
+                        out,
+                        inbound_slab,
+                        DrainMode::Decapsulate,
+                        channels,
+                    )
+                    .await?
+                {
+                    return Ok((false, processed));
+                }
+                processed += 1;
             }
-            processed += 1;
-            if i + 1 == AWG_RX_BATCH_LIMIT {
+            if processed >= AWG_RX_BATCH_LIMIT || reads >= AWG_RX_BATCH_LIMIT {
                 break;
             }
-            match self.socket.try_recv(wire) {
-                Ok(n) => len = n,
+            match self.try_recv_wire(wire) {
+                Ok((n, next_segment_size)) => {
+                    len = n;
+                    segment_size = next_segment_size;
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -759,6 +983,11 @@ impl Peer {
         let mut wire = vec![0; 65536];
         let mut out = vec![0; 65536];
         let mut inbound_slab = BytesMut::with_capacity(AWG_INBOUND_SLAB_BYTES);
+        let mut gso_batch = GsoBatch::new(
+            AWG_GSO_MAX_BATCH_BYTES,
+            AWG_GSO_MAX_SEGMENTS,
+            self.offload.gso_enabled,
+        );
         let mut initiate = channels.is_none();
         loop {
             if stop.as_ref().is_some_and(|s| *s.borrow()) {
@@ -768,7 +997,7 @@ impl Peer {
                 Stop,
                 Rebind,
                 Timer,
-                Wire(usize),
+                Wire(usize, usize),
                 Ignore,
                 Outbound(Bytes),
                 Closed,
@@ -808,8 +1037,8 @@ impl Peer {
                         }
                     } => Trigger::Rebind,
                     _ = &mut timer => Trigger::Timer,
-                    size = self.socket.recv(&mut wire) => match size {
-                        Ok(n) => Trigger::Wire(n),
+                    wire_recv = self.recv_wire(&mut wire) => match wire_recv {
+                        Ok((n, segment_size)) => Trigger::Wire(n, segment_size),
                         Err(err) if err.kind() == io::ErrorKind::ConnectionReset => Trigger::Ignore,
                         Err(err) => return Err(err),
                     },
@@ -857,11 +1086,12 @@ impl Peer {
                         return Ok(());
                     }
                 }
-                Trigger::Wire(first_len) => {
+                Trigger::Wire(first_len, first_segment_size) => {
                     let (keep_going, _) = self
-                        .drain_rx_batch(
+                        .drain_rx_batch_coalesced(
                             &mut wire,
                             first_len,
+                            first_segment_size,
                             &mut out,
                             &mut inbound_slab,
                             &channels,
@@ -928,17 +1158,69 @@ impl Peer {
                                 .sent
                                 .fetch_add(packet.len() as u64, Ordering::Relaxed);
                             let pkt = &packet[..];
-                            if !self
-                                .handle_step(
-                                    |tunnel, buf| tunnel.encapsulate(pkt, buf),
-                                    &mut out,
-                                    &mut inbound_slab,
-                                    DrainMode::None,
-                                    &channels,
-                                )
-                                .await?
-                            {
-                                return Ok(());
+                            if !self.offload.gso_enabled {
+                                if !self
+                                    .handle_step(
+                                        |tunnel, buf| tunnel.encapsulate(pkt, buf),
+                                        &mut out,
+                                        &mut inbound_slab,
+                                        DrainMode::None,
+                                        &channels,
+                                    )
+                                    .await?
+                                {
+                                    return Ok(());
+                                }
+                            } else {
+                                let tx_before = self.tunnel.stats().1;
+                                match self.tunnel.encapsulate(pkt, &mut out) {
+                                    TunnResult::WriteToNetwork(bytes) => {
+                                        let is_data_packet = self.tunnel.stats().1 != tx_before;
+                                        let needs_prelude = self
+                                            .prelude
+                                            .as_ref()
+                                            .is_some_and(|prelude| prelude.initiation(bytes));
+                                        if !is_data_packet || needs_prelude {
+                                            self.flush_gso_batch(&mut gso_batch).await?;
+                                            if needs_prelude && let Some(prelude) = &self.prelude {
+                                                prelude.send(&self.socket).await?;
+                                            }
+                                            self.send_wire(bytes).await?;
+                                        } else if gso_batch.can_append(bytes.len()) {
+                                            gso_batch.push(bytes);
+                                            if gso_batch.is_sealed() {
+                                                self.flush_gso_batch(&mut gso_batch).await?;
+                                            }
+                                        } else {
+                                            self.flush_gso_batch(&mut gso_batch).await?;
+                                            if self.offload.gso_enabled
+                                                && gso_batch.can_append(bytes.len())
+                                            {
+                                                gso_batch.push(bytes);
+                                                if gso_batch.is_sealed() {
+                                                    self.flush_gso_batch(&mut gso_batch).await?;
+                                                }
+                                            } else {
+                                                self.send_wire(bytes).await?;
+                                            }
+                                        }
+                                    }
+                                    TunnResult::WriteToTunnelV4(inner, _)
+                                    | TunnResult::WriteToTunnelV6(inner, _) => {
+                                        self.flush_gso_batch(&mut gso_batch).await?;
+                                        if !self
+                                            .deliver_inbound(inner, &mut inbound_slab, &channels)
+                                            .await
+                                        {
+                                            return Ok(());
+                                        }
+                                    }
+                                    TunnResult::Err(_) if self.tunnel.is_expired() => {
+                                        self.flush_gso_batch(&mut gso_batch).await?;
+                                        return Err(io::Error::other("AWG peer expired"));
+                                    }
+                                    TunnResult::Done | TunnResult::Err(_) => {}
+                                }
                             }
                         }
                         if i + 1 == AWG_TX_BATCH_LIMIT {
@@ -958,9 +1240,13 @@ impl Peer {
                         match rx.try_recv() {
                             Ok(next) => packet = next,
                             Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
                         }
                     }
+                    self.flush_gso_batch(&mut gso_batch).await?;
                     if disconnected {
                         return Ok(());
                     }
@@ -970,6 +1256,347 @@ impl Peer {
                 return Ok(());
             }
         }
+    }
+}
+
+#[repr(C, align(8))]
+struct AlignedCmsgBuf<const N: usize>([u8; N]);
+
+const fn cmsghdr_align(length: usize) -> usize {
+    let align = align_of::<windows_sys::Win32::Networking::WinSock::CMSGHDR>();
+    (length + align - 1) & !(align - 1)
+}
+
+const fn cmsgdata_align(length: usize) -> usize {
+    let align = align_of::<usize>();
+    (length + align - 1) & !(align - 1)
+}
+
+const fn cmsg_len(payload_len: usize) -> usize {
+    cmsgdata_align(size_of::<windows_sys::Win32::Networking::WinSock::CMSGHDR>()) + payload_len
+}
+
+const fn cmsg_space(payload_len: usize) -> usize {
+    cmsgdata_align(
+        size_of::<windows_sys::Win32::Networking::WinSock::CMSGHDR>() + cmsghdr_align(payload_len),
+    )
+}
+
+const _: () = {
+    use windows_sys::Win32::Networking::WinSock::CMSGHDR;
+    assert!(align_of::<CMSGHDR>() <= align_of::<AlignedCmsgBuf<8>>());
+    assert!(align_of::<u32>() <= align_of::<CMSGHDR>());
+    assert!(AWG_CMSG_SEND_LEN >= cmsg_space(size_of::<u32>()));
+    assert!(AWG_CMSG_RECV_LEN >= cmsg_space(size_of::<u32>()));
+};
+
+fn encode_gso_cmsg(buf: &mut AlignedCmsgBuf<AWG_CMSG_SEND_LEN>, segment_size: u32) -> usize {
+    use windows_sys::Win32::Networking::WinSock::{CMSGHDR, IPPROTO_UDP, UDP_SEND_MSG_SIZE};
+
+    buf.0.fill(0);
+    let hdr = CMSGHDR {
+        cmsg_len: cmsg_len(size_of::<u32>()),
+        cmsg_level: IPPROTO_UDP,
+        cmsg_type: UDP_SEND_MSG_SIZE,
+    };
+    let data_offset = cmsgdata_align(size_of::<CMSGHDR>());
+    // SAFETY: `AlignedCmsgBuf` is 8-byte aligned (>= align_of::<CMSGHDR>()) and
+    // compile-time assertions guarantee `buf.0.len() >= cmsg_space(size_of::<u32>())`.
+    unsafe {
+        buf.0.as_mut_ptr().cast::<CMSGHDR>().write(hdr);
+    }
+    buf.0[data_offset..data_offset + size_of::<u32>()].copy_from_slice(&segment_size.to_ne_bytes());
+    cmsg_space(size_of::<u32>())
+}
+
+fn decode_gro_segment_size(ctrl: &[u8]) -> usize {
+    use windows_sys::Win32::Networking::WinSock::{CMSGHDR, IPPROTO_UDP, UDP_COALESCED_INFO};
+
+    let hdr_size = size_of::<CMSGHDR>();
+    let data_rel = cmsgdata_align(hdr_size);
+    let mut offset = 0usize;
+    while offset + hdr_size <= ctrl.len() {
+        // SAFETY: `offset + hdr_size <= ctrl.len()`, and `read_unaligned` avoids
+        // any alignment requirement on arbitrary control slices.
+        let hdr = unsafe { ctrl.as_ptr().add(offset).cast::<CMSGHDR>().read_unaligned() };
+        if hdr.cmsg_len < hdr_size {
+            break;
+        }
+        let Some(end) = offset.checked_add(hdr.cmsg_len) else {
+            break;
+        };
+        if end > ctrl.len() {
+            break;
+        }
+        let data_start = offset + data_rel;
+        if hdr.cmsg_level == IPPROTO_UDP
+            && hdr.cmsg_type == UDP_COALESCED_INFO as i32
+            && data_start + size_of::<u32>() <= end
+        {
+            let bytes: [u8; 4] = ctrl[data_start..data_start + 4].try_into().unwrap();
+            return u32::from_ne_bytes(bytes) as usize;
+        }
+        let step = cmsghdr_align(hdr.cmsg_len);
+        if step == 0 {
+            break;
+        }
+        let Some(next) = offset.checked_add(step) else {
+            break;
+        };
+        offset = next;
+    }
+    0
+}
+
+/// Splits a coalesced UDP payload into individual datagrams using Windows'
+/// `UDP_COALESCED_INFO` / `UDP_SEND_MSG_SIZE` invariant: every segment has length
+/// `segment_size` except possibly the final segment (`<= segment_size`).
+fn gro_datagram_chunks(buf: &[u8], segment_size: usize) -> std::slice::Chunks<'_, u8> {
+    if buf.is_empty() {
+        buf.chunks(1)
+    } else if segment_size > 0 && segment_size < buf.len() {
+        buf.chunks(segment_size)
+    } else {
+        buf.chunks(buf.len())
+    }
+}
+
+fn is_offload_unsupported_error(err: &io::Error) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEINVAL, WSAEMSGSIZE, WSAENOPROTOOPT, WSAEOPNOTSUPP,
+    };
+
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == WSAEINVAL
+                || code == WSAEOPNOTSUPP
+                || code == WSAENOPROTOOPT
+                || code == WSAEMSGSIZE
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct UdpOffload {
+    wsa_sendmsg: windows_sys::Win32::Networking::WinSock::LPFN_WSASENDMSG,
+    wsa_recvmsg: windows_sys::Win32::Networking::WinSock::LPFN_WSARECVMSG,
+    gso_enabled: bool,
+    gro_enabled: bool,
+}
+
+impl UdpOffload {
+    fn probe(socket: &std::net::UdpSocket) -> Self {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            IPPROTO_UDP, LPFN_WSARECVMSG, LPFN_WSASENDMSG, SIO_GET_EXTENSION_FUNCTION_POINTER,
+            UDP_RECV_MAX_COALESCED_SIZE, UDP_SEND_MSG_SIZE, WSAID_WSARECVMSG, WSAID_WSASENDMSG,
+            WSAIoctl, getsockopt, setsockopt,
+        };
+
+        let raw = socket.as_raw_socket() as usize;
+
+        let mut wsa_sendmsg: LPFN_WSASENDMSG = None;
+        let mut returned: u32 = 0;
+        let send_guid = WSAID_WSASENDMSG;
+        let send_rc = unsafe {
+            WSAIoctl(
+                raw,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                (&raw const send_guid).cast(),
+                size_of::<windows_sys::core::GUID>() as u32,
+                (&raw mut wsa_sendmsg).cast(),
+                size_of::<LPFN_WSASENDMSG>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if send_rc != 0 || returned as usize != size_of::<LPFN_WSASENDMSG>() {
+            wsa_sendmsg = None;
+        }
+
+        let mut wsa_recvmsg: LPFN_WSARECVMSG = None;
+        let mut returned: u32 = 0;
+        let recv_guid = WSAID_WSARECVMSG;
+        let recv_rc = unsafe {
+            WSAIoctl(
+                raw,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                (&raw const recv_guid).cast(),
+                size_of::<windows_sys::core::GUID>() as u32,
+                (&raw mut wsa_recvmsg).cast(),
+                size_of::<LPFN_WSARECVMSG>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if recv_rc != 0 || returned as usize != size_of::<LPFN_WSARECVMSG>() {
+            wsa_recvmsg = None;
+        }
+
+        // Probe Windows UDP GSO (`UDP_SEND_MSG_SIZE`) safely via getsockopt +
+        // setsockopt(1500) (mirroring quinn-udp), then immediately restore 0 so
+        // plain single-packet send()/try_send() calls never inherit socket-level GSO.
+        let gso_enabled = if wsa_sendmsg.is_some() {
+            let mut current: u32 = 0;
+            let mut optlen: i32 = size_of::<u32>() as i32;
+            let probe_size: u32 = 1500;
+            let disable: u32 = 0;
+            let get_ok = unsafe {
+                getsockopt(
+                    raw,
+                    IPPROTO_UDP,
+                    UDP_SEND_MSG_SIZE,
+                    (&raw mut current).cast(),
+                    &mut optlen,
+                ) == 0
+            };
+            let set_ok = get_ok
+                && unsafe {
+                    setsockopt(
+                        raw,
+                        IPPROTO_UDP,
+                        UDP_SEND_MSG_SIZE,
+                        (&raw const probe_size).cast(),
+                        size_of::<u32>() as i32,
+                    ) == 0
+                };
+            if set_ok {
+                unsafe {
+                    setsockopt(
+                        raw,
+                        IPPROTO_UDP,
+                        UDP_SEND_MSG_SIZE,
+                        (&raw const disable).cast(),
+                        size_of::<u32>() as i32,
+                    ) == 0
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Enable Windows UDP GRO (`UDP_RECV_MAX_COALESCED_SIZE`) only when BOTH
+        // WSARecvMsg resolved and setsockopt succeeds on this socket.
+        let gro_enabled = if wsa_recvmsg.is_some() {
+            let max_coalesced = AWG_GRO_MAX_COALESCED_BYTES;
+            unsafe {
+                setsockopt(
+                    raw,
+                    IPPROTO_UDP,
+                    UDP_RECV_MAX_COALESCED_SIZE,
+                    (&raw const max_coalesced).cast(),
+                    size_of::<u32>() as i32,
+                ) == 0
+            }
+        } else {
+            false
+        };
+
+        Self {
+            wsa_sendmsg,
+            wsa_recvmsg,
+            gso_enabled,
+            gro_enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GsoDispatch<'a> {
+    Single(&'a [u8]),
+    Coalesced {
+        payload: &'a [u8],
+        segment_size: usize,
+    },
+}
+
+struct GsoBatch {
+    buf: Vec<u8>,
+    segment_size: usize,
+    packets: usize,
+    has_short_tail: bool,
+    max_batch_bytes: usize,
+    max_segments: usize,
+}
+
+impl GsoBatch {
+    fn new(max_batch_bytes: usize, max_segments: usize, preallocate: bool) -> Self {
+        Self {
+            buf: Vec::with_capacity(if preallocate { max_batch_bytes } else { 0 }),
+            segment_size: 0,
+            packets: 0,
+            has_short_tail: false,
+            max_batch_bytes,
+            max_segments,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets == 0
+    }
+
+    fn effective_max_bytes(&self) -> usize {
+        self.max_batch_bytes
+            .min(self.segment_size.saturating_mul(self.max_segments))
+    }
+
+    fn can_append(&self, frame_len: usize) -> bool {
+        if frame_len == 0 || frame_len > self.max_batch_bytes || self.max_segments == 0 {
+            return false;
+        }
+        if self.packets == 0 {
+            return true;
+        }
+        if self.has_short_tail || frame_len > self.segment_size || self.packets >= self.max_segments
+        {
+            return false;
+        }
+        self.buf.len().saturating_add(frame_len) <= self.effective_max_bytes()
+    }
+
+    fn push(&mut self, frame: &[u8]) {
+        debug_assert!(self.can_append(frame.len()));
+        if self.buf.capacity() < self.max_batch_bytes {
+            self.buf.reserve(self.max_batch_bytes - self.buf.len());
+        }
+        if self.packets == 0 {
+            self.segment_size = frame.len();
+        } else if frame.len() < self.segment_size {
+            self.has_short_tail = true;
+        }
+        self.buf.extend_from_slice(frame);
+        self.packets += 1;
+    }
+
+    fn is_sealed(&self) -> bool {
+        if self.packets == 0 {
+            return false;
+        }
+        self.has_short_tail
+            || self.packets >= self.max_segments
+            || self.buf.len() >= self.effective_max_bytes()
+    }
+
+    fn pending(&self) -> Option<GsoDispatch<'_>> {
+        match self.packets {
+            0 => None,
+            1 => Some(GsoDispatch::Single(&self.buf)),
+            _ => Some(GsoDispatch::Coalesced {
+                payload: &self.buf,
+                segment_size: self.segment_size,
+            }),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.segment_size = 0;
+        self.packets = 0;
+        self.has_short_tail = false;
     }
 }
 
@@ -1167,6 +1794,7 @@ struct AwgOwner {
 pub struct AwgNetstackOutbound(Arc<AwgOwner>);
 
 impl AwgNetstackOutbound {
+    #[cfg(test)]
     pub fn new(
         config: Standalone,
         default_protector: Option<Arc<dyn SocketProtector>>,
@@ -1550,6 +2178,7 @@ mod tests {
         socket.connect(endpoint).await.unwrap();
         Peer {
             socket,
+            offload: UdpOffload::default(),
             endpoint,
             hopper: None,
             tunnel: tunnel(&c).unwrap(),
@@ -2464,5 +3093,405 @@ mod tests {
         assert_eq!(count, 1);
         let pkt = inbound_rx.try_recv().expect("missing single packet");
         assert_eq!(u32::from_be_bytes(pkt[28..32].try_into().unwrap()), 9999);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedGsoSend {
+        Single(Vec<u8>),
+        Coalesced {
+            payload: Vec<u8>,
+            segment_size: usize,
+        },
+    }
+
+    fn flush_recorded(batch: &mut GsoBatch, out: &mut Vec<RecordedGsoSend>) {
+        match batch.pending() {
+            None => {}
+            Some(GsoDispatch::Single(bytes)) => {
+                out.push(RecordedGsoSend::Single(bytes.to_vec()));
+            }
+            Some(GsoDispatch::Coalesced {
+                payload,
+                segment_size,
+            }) => {
+                out.push(RecordedGsoSend::Coalesced {
+                    payload: payload.to_vec(),
+                    segment_size,
+                });
+            }
+        }
+        batch.clear();
+    }
+
+    fn run_gso_state_machine(batch: &mut GsoBatch, frames: &[Vec<u8>]) -> Vec<RecordedGsoSend> {
+        let mut sent = Vec::new();
+        for frame in frames {
+            if batch.can_append(frame.len()) {
+                batch.push(frame);
+                if batch.is_sealed() {
+                    flush_recorded(batch, &mut sent);
+                }
+            } else {
+                flush_recorded(batch, &mut sent);
+                if batch.can_append(frame.len()) {
+                    batch.push(frame);
+                    if batch.is_sealed() {
+                        flush_recorded(batch, &mut sent);
+                    }
+                } else {
+                    sent.push(RecordedGsoSend::Single(frame.clone()));
+                }
+            }
+        }
+        flush_recorded(batch, &mut sent);
+        sent
+    }
+
+    fn pattern_frame(len: usize, tag: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| tag.wrapping_add((i % 251) as u8))
+            .collect()
+    }
+
+    #[test]
+    fn gso_batch_coalesces_equal_frames_attaches_shorter_tail_and_flushes() {
+        let frames = vec![
+            pattern_frame(1200, 1),
+            pattern_frame(1200, 2),
+            pattern_frame(1200, 3),
+            pattern_frame(450, 4),
+            pattern_frame(1200, 5),
+            pattern_frame(1200, 6),
+        ];
+        let mut batch = GsoBatch::new(AWG_GSO_MAX_BATCH_BYTES, AWG_GSO_MAX_SEGMENTS, true);
+        let sent = run_gso_state_machine(&mut batch, &frames);
+
+        assert_eq!(sent.len(), 2);
+        match &sent[0] {
+            RecordedGsoSend::Coalesced {
+                payload,
+                segment_size,
+            } => {
+                assert_eq!(*segment_size, 1200);
+                assert_eq!(payload.len(), 1200 * 3 + 450);
+                let chunks: Vec<&[u8]> = gro_datagram_chunks(payload, *segment_size).collect();
+                assert_eq!(chunks.len(), 4);
+                assert_eq!(chunks[0], frames[0].as_slice());
+                assert_eq!(chunks[1], frames[1].as_slice());
+                assert_eq!(chunks[2], frames[2].as_slice());
+                assert_eq!(chunks[3], frames[3].as_slice());
+            }
+            other => panic!("expected first send to be Coalesced, got {other:?}"),
+        }
+        match &sent[1] {
+            RecordedGsoSend::Coalesced {
+                payload,
+                segment_size,
+            } => {
+                assert_eq!(*segment_size, 1200);
+                assert_eq!(payload.len(), 1200 * 2);
+                let chunks: Vec<&[u8]> = gro_datagram_chunks(payload, *segment_size).collect();
+                assert_eq!(chunks.len(), 2);
+                assert_eq!(chunks[0], frames[4].as_slice());
+                assert_eq!(chunks[1], frames[5].as_slice());
+            }
+            other => panic!("expected second send to be Coalesced, got {other:?}"),
+        }
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn gso_batch_flushes_on_larger_frame_and_bypasses_gso_for_single_packets() {
+        let mut batch = GsoBatch::new(AWG_GSO_MAX_BATCH_BYTES, AWG_GSO_MAX_SEGMENTS, true);
+
+        // Single packet never invokes GSO.
+        let single = vec![pattern_frame(64, 10)];
+        assert_eq!(
+            run_gso_state_machine(&mut batch, &single),
+            vec![RecordedGsoSend::Single(single[0].clone())]
+        );
+
+        // Larger second frame forces immediate single-packet flush before starting fresh batch.
+        let growing = vec![pattern_frame(400, 11), pattern_frame(1200, 12)];
+        assert_eq!(
+            run_gso_state_machine(&mut batch, &growing),
+            vec![
+                RecordedGsoSend::Single(growing[0].clone()),
+                RecordedGsoSend::Single(growing[1].clone()),
+            ]
+        );
+
+        // A packet following a short tail cannot append to the sealed batch.
+        let after_short_tail = vec![
+            pattern_frame(1000, 21),
+            pattern_frame(300, 22),
+            pattern_frame(300, 23),
+        ];
+        let sent = run_gso_state_machine(&mut batch, &after_short_tail);
+        assert_eq!(sent.len(), 2);
+        match &sent[0] {
+            RecordedGsoSend::Coalesced {
+                payload,
+                segment_size,
+            } => {
+                assert_eq!(*segment_size, 1000);
+                let chunks: Vec<&[u8]> = gro_datagram_chunks(payload, *segment_size).collect();
+                assert_eq!(
+                    chunks,
+                    vec![
+                        after_short_tail[0].as_slice(),
+                        after_short_tail[1].as_slice()
+                    ]
+                );
+            }
+            other => panic!("expected Coalesced for [1000, 300], got {other:?}"),
+        }
+        assert_eq!(
+            sent[1],
+            RecordedGsoSend::Single(after_short_tail[2].clone())
+        );
+    }
+
+    #[test]
+    fn gso_batch_enforces_caps_and_fallback_emits_exact_individual_frames() {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAECONNRESET, WSAEINVAL, WSAEMSGSIZE, WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAEWOULDBLOCK,
+        };
+
+        // Max-bytes cap flushes before appending a frame that would overflow.
+        let mut capped = GsoBatch::new(3000, 44, true);
+        let three_1200 = vec![
+            pattern_frame(1200, 1),
+            pattern_frame(1200, 2),
+            pattern_frame(1200, 3),
+        ];
+        let sent = run_gso_state_machine(&mut capped, &three_1200);
+        assert_eq!(sent.len(), 2);
+        match &sent[0] {
+            RecordedGsoSend::Coalesced {
+                payload,
+                segment_size,
+            } => {
+                assert_eq!(*segment_size, 1200);
+                assert_eq!(payload.len(), 2400);
+            }
+            other => panic!("expected 2-packet Coalesced batch, got {other:?}"),
+        }
+        assert_eq!(sent[1], RecordedGsoSend::Single(three_1200[2].clone()));
+
+        // A shorter tail that lands exactly on max_batch_bytes still coalesces.
+        let exact_fit = vec![
+            pattern_frame(1200, 4),
+            pattern_frame(1200, 5),
+            pattern_frame(600, 6),
+        ];
+        let sent = run_gso_state_machine(&mut capped, &exact_fit);
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            RecordedGsoSend::Coalesced {
+                payload,
+                segment_size,
+            } => {
+                assert_eq!(*segment_size, 1200);
+                assert_eq!(payload.len(), 3000);
+            }
+            other => panic!("expected exact-fit 3-packet Coalesced batch, got {other:?}"),
+        }
+
+        // Max-segments cap forces flush at the segment limit.
+        let mut seg_capped = GsoBatch::new(65535, 3, true);
+        let five_small: Vec<Vec<u8>> = (0..5).map(|i| pattern_frame(100, i as u8)).collect();
+        let sent = run_gso_state_machine(&mut seg_capped, &five_small);
+        assert_eq!(sent.len(), 2);
+        match (&sent[0], &sent[1]) {
+            (
+                RecordedGsoSend::Coalesced {
+                    payload: p0,
+                    segment_size: s0,
+                },
+                RecordedGsoSend::Coalesced {
+                    payload: p1,
+                    segment_size: s1,
+                },
+            ) => {
+                assert_eq!((*s0, p0.len()), (100, 300));
+                assert_eq!((*s1, p1.len()), (100, 200));
+            }
+            other => panic!("expected 3 + 2 Coalesced batches, got {other:?}"),
+        }
+
+        // Oversized frame flushes pending batch and bypasses GSO directly.
+        let mixed = vec![pattern_frame(500, 7), pattern_frame(3500, 8)];
+        let sent = run_gso_state_machine(&mut capped, &mixed);
+        assert_eq!(
+            sent,
+            vec![
+                RecordedGsoSend::Single(mixed[0].clone()),
+                RecordedGsoSend::Single(mixed[1].clone()),
+            ]
+        );
+
+        // Runtime auto-disable error classification + lossless per-frame fallback slicing.
+        for code in [WSAEINVAL, WSAEOPNOTSUPP, WSAENOPROTOOPT, WSAEMSGSIZE] {
+            assert!(is_offload_unsupported_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for code in [WSAEWOULDBLOCK, WSAECONNRESET] {
+            assert!(!is_offload_unsupported_error(
+                &io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!is_offload_unsupported_error(&io::Error::other("other")));
+
+        let mut gso_enabled = true;
+        let burst = vec![
+            pattern_frame(1400, 31),
+            pattern_frame(1400, 32),
+            pattern_frame(517, 33),
+        ];
+        let mut batch = GsoBatch::new(AWG_GSO_MAX_BATCH_BYTES, AWG_GSO_MAX_SEGMENTS, false);
+        let dispatches = run_gso_state_machine(&mut batch, &burst);
+        assert_eq!(dispatches.len(), 1);
+        let mut emitted = Vec::new();
+        if let RecordedGsoSend::Coalesced {
+            payload,
+            segment_size,
+        } = &dispatches[0]
+        {
+            let simulated_err = io::Error::from_raw_os_error(WSAEOPNOTSUPP);
+            if is_offload_unsupported_error(&simulated_err) {
+                gso_enabled = false;
+                for pkt in gro_datagram_chunks(payload, *segment_size) {
+                    emitted.push(pkt.to_vec());
+                }
+            }
+        }
+        assert!(!gso_enabled);
+        assert_eq!(emitted, burst);
+    }
+
+    #[test]
+    fn gro_slicing_and_cmsg_codec_handle_coalesced_tail_and_single_datagrams() {
+        use windows_sys::Win32::Networking::WinSock::{
+            CMSGHDR, IPPROTO_UDP, SOL_SOCKET, UDP_COALESCED_INFO, UDP_SEND_MSG_SIZE,
+        };
+
+        // Exact multiple of segment_size.
+        let mut exact = Vec::new();
+        let a = pattern_frame(1200, 1);
+        let b = pattern_frame(1200, 2);
+        let c = pattern_frame(1200, 3);
+        exact.extend_from_slice(&a);
+        exact.extend_from_slice(&b);
+        exact.extend_from_slice(&c);
+        let slices: Vec<&[u8]> = gro_datagram_chunks(&exact, 1200).collect();
+        assert_eq!(slices, vec![a.as_slice(), b.as_slice(), c.as_slice()]);
+
+        // Shorter final chunk.
+        let mut with_tail = Vec::new();
+        let tail = pattern_frame(333, 4);
+        with_tail.extend_from_slice(&a);
+        with_tail.extend_from_slice(&b);
+        with_tail.extend_from_slice(&tail);
+        let slices: Vec<&[u8]> = gro_datagram_chunks(&with_tail, 1200).collect();
+        assert_eq!(slices, vec![a.as_slice(), b.as_slice(), tail.as_slice()]);
+
+        // Zero / missing / >= total_len segment_size treated as a single datagram.
+        let single = pattern_frame(777, 9);
+        assert_eq!(
+            gro_datagram_chunks(&single, 0).collect::<Vec<_>>(),
+            vec![single.as_slice()]
+        );
+        assert_eq!(
+            gro_datagram_chunks(&single, 777).collect::<Vec<_>>(),
+            vec![single.as_slice()]
+        );
+        assert_eq!(
+            gro_datagram_chunks(&single, 1500).collect::<Vec<_>>(),
+            vec![single.as_slice()]
+        );
+        assert!(gro_datagram_chunks(&[], 0).next().is_none());
+        assert!(gro_datagram_chunks(&[], 1200).next().is_none());
+
+        // Verify GSO cmsg encoding layout against WinSock CMSGHDR ABI.
+        let mut send_ctrl = AlignedCmsgBuf([0xAAu8; AWG_CMSG_SEND_LEN]);
+        let used = encode_gso_cmsg(&mut send_ctrl, 1380);
+        assert_eq!(used, cmsg_space(size_of::<u32>()));
+        let encoded_hdr = unsafe { send_ctrl.0.as_ptr().cast::<CMSGHDR>().read() };
+        assert_eq!(encoded_hdr.cmsg_level, IPPROTO_UDP);
+        assert_eq!(encoded_hdr.cmsg_type, UDP_SEND_MSG_SIZE);
+        assert_eq!(encoded_hdr.cmsg_len, cmsg_len(size_of::<u32>()));
+        let data_off = cmsgdata_align(size_of::<CMSGHDR>());
+        assert_eq!(
+            u32::from_ne_bytes(send_ctrl.0[data_off..data_off + 4].try_into().unwrap()),
+            1380
+        );
+
+        // Verify GRO cmsg decoding skips unrelated control messages and handles malformed buffers.
+        let mut recv_ctrl = AlignedCmsgBuf([0u8; AWG_CMSG_RECV_LEN]);
+        let first_space = cmsg_space(size_of::<u32>());
+        let second_space = cmsg_space(size_of::<u32>());
+        let dummy_hdr = CMSGHDR {
+            cmsg_len: cmsg_len(size_of::<u32>()),
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: 1,
+        };
+        let gro_hdr = CMSGHDR {
+            cmsg_len: cmsg_len(size_of::<u32>()),
+            cmsg_level: IPPROTO_UDP,
+            cmsg_type: UDP_COALESCED_INFO as i32,
+        };
+        unsafe {
+            recv_ctrl.0.as_mut_ptr().cast::<CMSGHDR>().write(dummy_hdr);
+            recv_ctrl
+                .0
+                .as_mut_ptr()
+                .add(first_space)
+                .cast::<CMSGHDR>()
+                .write(gro_hdr);
+        }
+        recv_ctrl.0[first_space + data_off..first_space + data_off + 4]
+            .copy_from_slice(&1380u32.to_ne_bytes());
+        assert_eq!(
+            decode_gro_segment_size(&recv_ctrl.0[..first_space + second_space]),
+            1380
+        );
+        assert_eq!(decode_gro_segment_size(&recv_ctrl.0[..first_space]), 0);
+        assert_eq!(decode_gro_segment_size(&[]), 0);
+        assert_eq!(decode_gro_segment_size(&[0u8; 4]), 0);
+        assert_eq!(decode_gro_segment_size(&[0u8; 32]), 0);
+    }
+
+    #[test]
+    fn udp_offload_probe_is_fail_safe_and_restores_socket_gso_default() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{IPPROTO_UDP, UDP_SEND_MSG_SIZE, getsockopt};
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp_buffers(&sock);
+        let offload = UdpOffload::probe(&sock);
+        if offload.gso_enabled {
+            assert!(offload.wsa_sendmsg.is_some());
+            let mut val: u32 = 9999;
+            let mut optlen: i32 = size_of::<u32>() as i32;
+            let rc = unsafe {
+                getsockopt(
+                    sock.as_raw_socket() as usize,
+                    IPPROTO_UDP,
+                    UDP_SEND_MSG_SIZE,
+                    (&raw mut val).cast(),
+                    &mut optlen,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(
+                val, 0,
+                "GSO probe must restore socket UDP_SEND_MSG_SIZE to 0"
+            );
+        }
+        if offload.gro_enabled {
+            assert!(offload.wsa_recvmsg.is_some());
+        }
     }
 }

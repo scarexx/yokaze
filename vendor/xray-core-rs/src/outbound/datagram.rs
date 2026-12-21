@@ -5,6 +5,10 @@ use xray_transport::hysteria::{HysteriaError, HysteriaUdpSession};
 pub(crate) enum Session {
     /// Only a pooled XUDP child: VLESS native UDP keeps its own relay.
     VlessMux(super::mux::UdpSession),
+    /// VLESS native UDP as a `dialerProxy` hop carries it: XUDP framing.
+    VlessXudp(super::xudp::Session),
+    /// VLESS native UDP as a `dialerProxy` hop carries it: a length prefix.
+    VlessUdp(VlessUdpSession),
     Trojan(trojan::UdpSession),
     Socks(socks::UdpSession),
     Vmess(vmess::UdpSession),
@@ -35,63 +39,6 @@ pub(crate) async fn open(
     dialer: &TransportDialer,
     global_id: [u8; 8],
 ) -> Result<Session, CoreError> {
-    if let UdpOutbound::Chained { outbound, proxy } = outbound {
-        let proxy_dialer = prepare_outbound_proxy_dialer(proxy, bootstrap, dialer, None).await?;
-        let strategy = match proxy.primary() {
-            TcpOutbound::Freedom(freedom) => freedom.domain_strategy(),
-            _ => DomainStrategy::AsIs,
-        };
-        let bootstrap = DomainStrategyResolver::new(bootstrap, strategy);
-        let requires_local_resolution = proxy_chain_requires_local_resolution(proxy);
-        return match outbound.primary() {
-            UdpOutbound::Vless(outbound) => Ok(Session::VlessMux(
-                outbound
-                    .open_mux_udp_with_mode(
-                        target,
-                        &bootstrap,
-                        &proxy_dialer,
-                        global_id,
-                        requires_local_resolution,
-                    )
-                    .await?,
-            )),
-            UdpOutbound::Trojan(outbound) => Ok(Session::Trojan(
-                outbound
-                    .open_udp_with_mode(
-                        target,
-                        &bootstrap,
-                        &proxy_dialer,
-                        global_id,
-                        requires_local_resolution,
-                    )
-                    .await?,
-            )),
-            UdpOutbound::Vmess(outbound) => Ok(Session::Vmess(
-                outbound
-                    .open_udp_with_mode(
-                        target,
-                        &bootstrap,
-                        &proxy_dialer,
-                        global_id,
-                        requires_local_resolution,
-                    )
-                    .await?,
-            )),
-            UdpOutbound::Shadowsocks2022(outbound) => Ok(Session::Shadowsocks2022(Box::new(
-                outbound
-                    .open_udp_with_mode(
-                        target,
-                        &bootstrap,
-                        &proxy_dialer,
-                        global_id,
-                        requires_local_resolution,
-                        true,
-                    )
-                    .await?,
-            ))),
-            _ => Err(CoreError::UnsupportedOutboundProxyNetwork("UDP")),
-        };
-    }
     match outbound {
         UdpOutbound::Vless(outbound) => Ok(Session::VlessMux(
             outbound
@@ -104,7 +51,9 @@ pub(crate) async fn open(
                 .await?,
         )),
         UdpOutbound::Socks(outbound) => Ok(Session::Socks(
-            outbound.open_udp(target, bootstrap, dialer).await?,
+            outbound
+                .open_udp(target, bootstrap, dialer, global_id)
+                .await?,
         )),
         UdpOutbound::Vmess(outbound) => Ok(Session::Vmess(
             outbound
@@ -151,8 +100,7 @@ pub(crate) async fn open_within_handshake(
     dialer: &TransportDialer,
     global_id: [u8; 8],
 ) -> Result<Session, CoreError> {
-    let primary = outbound.primary();
-    let level = match primary {
+    let level = match outbound {
         UdpOutbound::Vless(outbound) => outbound.user().level,
         UdpOutbound::Trojan(outbound) => outbound.level(),
         UdpOutbound::Socks(outbound) => outbound.level(),
@@ -162,11 +110,13 @@ pub(crate) async fn open_within_handshake(
         | UdpOutbound::Wireguard(_)
         | UdpOutbound::Masque(_)
         | UdpOutbound::External(_) => 0,
-        UdpOutbound::Freedom(_) => return Err(CoreError::UnsupportedOutboundNetwork),
-        UdpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
+        // A chain opens through `UdpOutbound::into_flow` first.
+        UdpOutbound::Freedom(_) | UdpOutbound::Chained { .. } => {
+            return Err(CoreError::UnsupportedOutboundNetwork)
+        }
     };
     let mut handshake = effective_policy_for_level(config, Some(level)).handshake;
-    if matches!(primary, UdpOutbound::Masque(_)) {
+    if matches!(outbound, UdpOutbound::Masque(_)) {
         handshake = super::masque::open_timeout(handshake);
     }
     within_handshake(
@@ -198,7 +148,9 @@ impl Session {
     /// the flow.
     pub(crate) fn max_payload(&self, target: &Target) -> usize {
         match self {
-            Self::VlessMux(_) => xray_proxy::mux::MAX_PAYLOAD,
+            Self::VlessMux(_) | Self::VlessXudp(_) | Self::VlessUdp(_) => {
+                xray_proxy::mux::MAX_PAYLOAD
+            }
             Self::Trojan(_) => xray_proxy::trojan::MAX_UDP_PAYLOAD_LENGTH,
             Self::Vmess(session) => session.max_payload(),
             Self::Wireguard { session, .. } => session.max_payload(),
@@ -209,7 +161,8 @@ impl Session {
             Self::Shadowsocks2022(session) => session.max_payload(target),
             // SOCKS carries what fits one IP datagram, and Hysteria fragments
             // a datagram across QUIC datagrams.
-            Self::Socks(_) | Self::Hysteria(_) => usize::MAX,
+            Self::Socks(session) => session.max_payload(target),
+            Self::Hysteria(_) => usize::MAX,
         }
     }
     /// Whether a datagram of this session can be lost on its way with
@@ -217,7 +170,11 @@ impl Session {
     /// datagrams. The others ride a stream.
     pub(crate) fn loses_datagrams(&self) -> bool {
         match self {
-            Self::VlessMux(_) | Self::Trojan(_) | Self::Vmess(_) => false,
+            Self::VlessMux(_)
+            | Self::VlessXudp(_)
+            | Self::VlessUdp(_)
+            | Self::Trojan(_)
+            | Self::Vmess(_) => false,
             Self::Shadowsocks2022(session) => session.loses_datagrams(),
             Self::Socks(_)
             | Self::Hysteria(_)
@@ -229,6 +186,8 @@ impl Session {
     pub(crate) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
         match self {
             Self::VlessMux(session) => session.send(target, payload).await,
+            Self::VlessXudp(session) => session.send(target, payload).await,
+            Self::VlessUdp(session) => session.send(payload).await,
             Self::Trojan(session) => session.send(target, payload).await,
             Self::Socks(session) => session.send(target, payload).await,
             Self::Vmess(session) => session.send(target, payload).await,
@@ -258,6 +217,8 @@ impl Session {
     pub(crate) async fn recv(&self) -> Result<Datagram, CoreError> {
         match self {
             Self::VlessMux(session) => session.recv().await,
+            Self::VlessXudp(session) => session.recv().await,
+            Self::VlessUdp(session) => session.recv().await,
             Self::Trojan(session) => session.recv().await,
             Self::Socks(session) => session.recv().await,
             Self::Vmess(session) => session.recv().await,
@@ -303,6 +264,61 @@ impl Session {
                     payload: session.datagram_payload(received),
                 })
             }
+        }
+    }
+}
+
+/// VLESS UDP in its length-prefixed framing, to the one target the stream
+/// was opened for. Reads keep what they took, so a cancelled read loses no
+/// datagram.
+pub(crate) struct VlessUdpSession {
+    target: Target,
+    reader: tokio::sync::Mutex<(tokio::io::ReadHalf<BoxedTransportStream>, Vec<u8>)>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<BoxedTransportStream>>,
+}
+
+impl VlessUdpSession {
+    pub(crate) fn new(stream: BoxedTransportStream, target: Target) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            target,
+            reader: tokio::sync::Mutex::new((reader, Vec::new())),
+            writer: tokio::sync::Mutex::new(writer),
+        }
+    }
+
+    pub(super) async fn send(&self, payload: &[u8]) -> Result<(), CoreError> {
+        let frame = xray_proxy::vless::encode_udp_packet(payload)?;
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    pub(super) async fn recv(&self) -> Result<Datagram, CoreError> {
+        use tokio::io::AsyncReadExt;
+        let mut guard = self.reader.lock().await;
+        let (reader, pending) = &mut *guard;
+        loop {
+            if let [high, low, rest @ ..] = pending.as_slice() {
+                let len = usize::from(u16::from_be_bytes([*high, *low]));
+                if rest.len() >= len {
+                    let payload = rest[..len].to_vec();
+                    pending.drain(..2 + len);
+                    return Ok(Datagram {
+                        source: self.target.clone(),
+                        payload,
+                    });
+                }
+            }
+            let mut chunk = [0; 4096];
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "VLESS UDP closed").into(),
+                );
+            }
+            pending.extend_from_slice(&chunk[..read]);
         }
     }
 }

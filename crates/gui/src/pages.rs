@@ -3110,10 +3110,41 @@ impl Ui {
                     }
                 },
             ));
+        let core_telemetry = if self.online() {
+            self.details().and_then(|d| {
+                let mut parts = Vec::with_capacity(3);
+                if let Some(pmtu) = d.effective_pmtu {
+                    parts.push(format!("PMTU {pmtu}"));
+                }
+                if let Some(routes) = d.offload_routes {
+                    parts.push(format!(
+                        "{} {routes}",
+                        self.t("Обход TUN", "Direct offload")
+                    ));
+                }
+                if let Some(switches) = d.failover_switches {
+                    parts.push(format!(
+                        "{} {switches}",
+                        self.t("Автопереключения", "Auto-failover")
+                    ));
+                }
+                (!parts.is_empty()).then(|| {
+                    item().child(label(
+                        "diag-core-telemetry",
+                        self.t("Телеметрия ядра", "Core telemetry"),
+                        parts.join("   ·   "),
+                    ))
+                })
+            })
+        } else {
+            None
+        };
+
         out = out.child(
             panel
                 .child(wininet)
                 .child(protection)
+                .when_some(core_telemetry, |p, row| p.child(row))
                 .child(check)
                 .child(diag_copy)
                 .child(updates),

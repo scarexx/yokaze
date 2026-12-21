@@ -18,6 +18,7 @@ pub enum Policy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FlowId(pub u64);
 
+#[allow(dead_code)] // Contract API verified by tests/net01_egress_queue.rs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Occupancy {
     pub packets: usize,
@@ -36,6 +37,7 @@ pub enum Unadmitted<T> {
 enum State {
     Open,
     Drain,
+    #[allow(dead_code)] // Constructed via cancel() in tests/net01_egress_queue.rs.
     Cancelled,
 }
 
@@ -76,10 +78,12 @@ impl<T: AsRef<[u8]>> EgressQueue<T> {
 
     /// A fragment or unknown transport cannot be safely assigned a flow.
     /// Preserve the order of the entire ready batch, including prior offers.
+    #[allow(dead_code)] // Used by network/awg.rs; file is also included via #[path] in tests/net01_egress_queue.rs.
     pub(super) fn preserve_order(&mut self) {
         self.policy = Policy::Fifo;
     }
 
+    #[allow(dead_code)] // Contract API verified by tests/net01_egress_queue.rs.
     pub fn occupancy(&self) -> Occupancy {
         Occupancy {
             packets: self.pending.len(),
@@ -164,6 +168,7 @@ impl<T: AsRef<[u8]>> EgressQueue<T> {
 
     /// Cancel, not drain: return the count actually discarded, and emit no
     /// remaining packets. Idempotent. Does not affect an in-flight send.
+    #[allow(dead_code)] // Contract API verified by tests/net01_egress_queue.rs.
     pub fn cancel(&mut self) -> Occupancy {
         self.state = State::Cancelled;
         let discarded = self.occupancy();

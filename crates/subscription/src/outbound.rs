@@ -203,6 +203,7 @@ struct MihomoXhttpDownloadOpts {
     reuse_settings: Option<XhttpReuse>,
     xmux: Option<XhttpReuse>,
     download_settings: Option<Value>,
+    finalmask: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +231,7 @@ struct VlessNode {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "udp")]
     _udp: Option<bool>,
     #[serde(rename = "packet-encoding")]
@@ -265,6 +267,7 @@ struct TrojanNode {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "udp")]
     _udp: Option<bool>,
     #[serde(rename = "tfo")]
@@ -301,6 +304,7 @@ struct VmessNode {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "global-padding")]
     _global_padding: Option<bool>,
     #[serde(rename = "udp")]
@@ -328,6 +332,7 @@ struct ShadowsocksNode {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "udp")]
     _udp: Option<bool>,
     #[serde(rename = "udp-over-tcp")]
@@ -358,6 +363,7 @@ struct Hysteria2Node {
     skip_cert_verify: Option<bool>,
     #[serde(alias = "detour")]
     dialer_proxy: Option<String>,
+    finalmask: Option<Value>,
     #[serde(rename = "up")]
     _up: Option<Value>,
     #[serde(rename = "down")]
@@ -392,6 +398,7 @@ struct WireguardNode {
     dns: Option<Vec<String>>,
     #[serde(alias = "detour")]
     dialer_proxy: Option<String>,
+    finalmask: Option<Value>,
     #[serde(rename = "remote-dns-resolve")]
     _remote_dns_resolve: Option<bool>,
     #[serde(rename = "udp")]
@@ -422,6 +429,7 @@ struct Socks5Node {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "udp")]
     _udp: Option<bool>,
     #[serde(rename = "tfo")]
@@ -451,6 +459,7 @@ struct HttpNode {
     smux: Option<SmuxOpts>,
     #[serde(alias = "fragment")]
     tls_fragment: Option<TlsFragmentOpts>,
+    finalmask: Option<Value>,
     #[serde(rename = "tfo")]
     _tfo: Option<bool>,
     #[serde(rename = "mptcp")]
@@ -533,15 +542,6 @@ fn apply_dialer_proxy(outbound: &mut Value, dialer_proxy: Option<String>) -> io:
     if matches!(protocol, "hysteria" | "wireguard") {
         return Err(invalid(
             "dialer-proxy chaining is unsupported for Hysteria2 and WireGuard outbounds",
-        ));
-    }
-    if outbound
-        .pointer("/streamSettings/security")
-        .and_then(Value::as_str)
-        == Some("reality")
-    {
-        return Err(invalid(
-            "dialer-proxy chaining is unsupported for REALITY outbounds",
         ));
     }
     let obj = outbound.as_object_mut().expect("outbound JSON object");
@@ -725,14 +725,233 @@ fn apply_tls_fragment(outbound: &mut Value, fragment: Option<TlsFragmentOpts>) -
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .expect("finalmask object");
-    finalmask.insert(
-        "tcp".into(),
-        json!([{
-            "type": "fragment",
-            "settings": settings,
-        }]),
-    );
+    let fragment_mask = json!({
+        "type": "fragment",
+        "settings": settings,
+    });
+    match finalmask.get_mut("tcp").and_then(Value::as_array_mut) {
+        Some(existing) => {
+            if !existing.iter().any(|mask| mask_type_eq(mask, "fragment")) {
+                if existing.len() >= MAX_FINALMASK_ENTRIES {
+                    return Err(invalid("finalmask mask list exceeds limit"));
+                }
+                existing.insert(0, fragment_mask);
+            }
+        }
+        None => {
+            finalmask.insert("tcp".into(), Value::Array(vec![fragment_mask]));
+        }
+    }
     Ok(())
+}
+
+const MAX_FINALMASK_ENTRIES: usize = 16;
+
+fn mask_type_eq(entry: &Value, expected: &str) -> bool {
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(expected))
+}
+
+fn validate_mask_list(raw: Value) -> io::Result<Option<Vec<Value>>> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Value::Array(items) = raw else {
+        return Err(invalid("invalid finalmask mask list"));
+    };
+    if items.len() > MAX_FINALMASK_ENTRIES {
+        return Err(invalid("finalmask mask list exceeds limit"));
+    }
+    for item in &items {
+        let Some(entry) = item.as_object() else {
+            return Err(invalid("invalid finalmask mask entry"));
+        };
+        if entry
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "settings"))
+        {
+            return Err(invalid("unsupported finalmask mask entry field"));
+        }
+        if entry
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind.trim().is_empty())
+        {
+            return Err(invalid("finalmask mask entry requires a type"));
+        }
+        if let Some(settings) = entry.get("settings")
+            && !settings.is_null()
+            && !settings.is_object()
+        {
+            return Err(invalid("invalid finalmask mask settings"));
+        }
+    }
+    Ok(Some(items))
+}
+
+pub(crate) fn validate_finalmask(raw: Value) -> io::Result<Map<String, Value>> {
+    let Value::Object(mut obj) = raw else {
+        return Err(invalid("invalid finalmask settings"));
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "tcp" | "udp" | "quicParams") {
+            return Err(invalid("unsupported finalmask field"));
+        }
+    }
+    let tcp = obj
+        .remove("tcp")
+        .map(validate_mask_list)
+        .transpose()?
+        .flatten()
+        .filter(|items| !items.is_empty());
+    let udp = obj
+        .remove("udp")
+        .map(validate_mask_list)
+        .transpose()?
+        .flatten()
+        .filter(|items| !items.is_empty());
+    let quic_params = match obj.remove("quicParams") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(qp)) => Some(qp),
+        Some(_) => return Err(invalid("invalid finalmask quicParams")),
+    };
+    let mut normalized = Map::new();
+    if let Some(items) = tcp {
+        normalized.insert("tcp".into(), Value::Array(items));
+    }
+    if let Some(items) = udp {
+        normalized.insert("udp".into(), Value::Array(items));
+    }
+    if let Some(qp) = quic_params {
+        normalized.insert("quicParams".into(), Value::Object(qp));
+    }
+    Ok(normalized)
+}
+
+fn merge_tcp_masks(existing: Vec<Value>, incoming: Vec<Value>) -> io::Result<Vec<Value>> {
+    let incoming_has_fragment = incoming.iter().any(|mask| mask_type_eq(mask, "fragment"));
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    for mask in existing {
+        if incoming_has_fragment && mask_type_eq(&mask, "fragment") {
+            continue;
+        }
+        merged.push(mask);
+    }
+    if merged.len() + incoming.len() > MAX_FINALMASK_ENTRIES {
+        return Err(invalid("finalmask mask list exceeds limit"));
+    }
+    merged.extend(incoming);
+    Ok(merged)
+}
+
+fn merge_udp_masks(existing: Vec<Value>, incoming: Vec<Value>) -> io::Result<Vec<Value>> {
+    let incoming_has_salamander = incoming.iter().any(|mask| mask_type_eq(mask, "salamander"));
+    let incoming_has_udphop = incoming.iter().any(|mask| mask_type_eq(mask, "udphop"));
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    for mask in existing {
+        if mask_type_eq(&mask, "udphop") {
+            if !incoming_has_udphop {
+                tail.push(mask);
+            }
+        } else if mask_type_eq(&mask, "salamander") {
+            if !incoming_has_salamander {
+                head.push(mask);
+            }
+        } else {
+            head.push(mask);
+        }
+    }
+    if head.len() + incoming.len() + tail.len() > MAX_FINALMASK_ENTRIES {
+        return Err(invalid("finalmask mask list exceeds limit"));
+    }
+    let mut merged = Vec::with_capacity(head.len() + incoming.len() + tail.len());
+    merged.extend(head);
+    merged.extend(incoming);
+    merged.extend(tail);
+    Ok(merged)
+}
+
+fn apply_normalized_finalmask_to_stream(
+    stream: &mut Value,
+    mut normalized: Map<String, Value>,
+) -> io::Result<()> {
+    let stream_obj = stream.as_object_mut().expect("streamSettings JSON object");
+    let target = stream_obj
+        .entry("finalmask")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("finalmask JSON object");
+    if let Some(Value::Array(incoming_tcp)) = normalized.remove("tcp") {
+        let existing_tcp = target
+            .remove("tcp")
+            .and_then(|v| match v {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let merged = merge_tcp_masks(existing_tcp, incoming_tcp)?;
+        target.insert("tcp".into(), Value::Array(merged));
+    }
+    if let Some(Value::Array(incoming_udp)) = normalized.remove("udp") {
+        let existing_udp = target
+            .remove("udp")
+            .and_then(|v| match v {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let merged = merge_udp_masks(existing_udp, incoming_udp)?;
+        target.insert("udp".into(), Value::Array(merged));
+    }
+    if let Some(Value::Object(incoming_quic)) = normalized.remove("quicParams") {
+        match target.get_mut("quicParams").and_then(Value::as_object_mut) {
+            Some(existing_quic) => {
+                for (key, value) in incoming_quic {
+                    existing_quic.insert(key, value);
+                }
+            }
+            None => {
+                target.insert("quicParams".into(), Value::Object(incoming_quic));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_finalmask_to_stream(stream: &mut Value, finalmask: Option<Value>) -> io::Result<()> {
+    let Some(raw) = finalmask else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let normalized = validate_finalmask(raw)?;
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    apply_normalized_finalmask_to_stream(stream, normalized)
+}
+
+fn apply_finalmask(outbound: &mut Value, finalmask: Option<Value>) -> io::Result<()> {
+    let Some(raw) = finalmask else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let normalized = validate_finalmask(raw)?;
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    let stream = outbound
+        .as_object_mut()
+        .expect("outbound JSON object")
+        .entry("streamSettings")
+        .or_insert_with(|| json!({}));
+    apply_normalized_finalmask_to_stream(stream, normalized)
 }
 
 fn apply_smux(
@@ -1025,6 +1244,9 @@ fn compile_xhttp_download_settings(raw: Value) -> io::Result<Value> {
         {
             return Err(bad());
         }
+        if let Some(fm) = raw.get("finalmask").filter(|v| !v.is_null()) {
+            validate_finalmask(fm.clone())?;
+        }
         let _ = (address, port);
         return Ok(raw);
     }
@@ -1098,6 +1320,7 @@ fn compile_xhttp_download_settings(raw: Value) -> io::Result<Value> {
         },
         "xhttp-download",
     )?;
+    apply_finalmask_to_stream(&mut stream, dl.finalmask)?;
     let map = stream.as_object_mut().expect("stream object");
     map.insert("address".into(), json!(dl.server));
     map.insert("port".into(), json!(dl.port));
@@ -1337,6 +1560,7 @@ fn compile_vless(node_name: &str, config: Map<String, Value>) -> io::Result<Valu
         "streamSettings": stream,
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, flow_active, true)?;
     Ok(outbound)
@@ -1379,6 +1603,7 @@ fn compile_trojan(node_name: &str, config: Map<String, Value>) -> io::Result<Val
         "streamSettings": stream,
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, false, true)?;
     Ok(outbound)
@@ -1428,6 +1653,7 @@ fn compile_vmess(node_name: &str, config: Map<String, Value>) -> io::Result<Valu
         "streamSettings": stream,
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, false, true)?;
     Ok(outbound)
@@ -1457,6 +1683,7 @@ fn compile_shadowsocks(node_name: &str, config: Map<String, Value>) -> io::Resul
         },
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, false, true)?;
     Ok(outbound)
@@ -1547,6 +1774,7 @@ fn compile_hysteria2(node_name: &str, config: Map<String, Value>) -> io::Result<
         },
         "streamSettings": stream,
     });
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     Ok(outbound)
 }
@@ -1618,6 +1846,7 @@ fn compile_wireguard(node_name: &str, config: Map<String, Value>) -> io::Result<
         "protocol": "wireguard",
         "settings": settings,
     });
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     Ok(outbound)
 }
@@ -1673,6 +1902,7 @@ fn compile_socks5(node_name: &str, config: Map<String, Value>) -> io::Result<Val
         "streamSettings": stream,
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, false, false)?;
     Ok(outbound)
@@ -1723,6 +1953,7 @@ fn compile_http(node_name: &str, config: Map<String, Value>) -> io::Result<Value
         "streamSettings": stream,
     });
     apply_tls_fragment(&mut outbound, node.tls_fragment)?;
+    apply_finalmask(&mut outbound, node.finalmask)?;
     apply_dialer_proxy(&mut outbound, dialer_proxy)?;
     apply_smux(&mut outbound, node.smux, false, false)?;
     Ok(outbound)
@@ -1983,27 +2214,59 @@ proxies:
     server: http.example
     port: 8080
     dialer-proxy: n-socks
+  - name: n-vless-reality
+    type: vless
+    server: reality.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: cover.example
+    client-fingerprint: chrome
+    reality-opts: {public-key: fixture-key, short-id: "0123"}
+    udp: true
+    dialer-proxy: n-socks
+  - name: n-trojan-reality
+    type: trojan
+    server: trojan-reality.example
+    port: 443
+    password: secret-trojan-password
+    tls: true
+    servername: cover.example
+    client-fingerprint: chrome
+    reality-opts: {public-key: fixture-key, short-id: "0123"}
+    udp: true
+    detour: n-vless-reality
 rules:
-  - MATCH,n-http
+  - MATCH,n-trojan-reality
 "#;
         let compiled = RoutingSource::from_bytes(yaml)
             .unwrap()
             .compiled_outbounds()
             .unwrap();
-        assert_eq!(compiled.dialer_proxies.len(), 4);
+        assert_eq!(compiled.dialer_proxies.len(), 6);
         for (node, target) in [
             ("n-vmess", "base"),
             ("n-ss", "n-vmess"),
             ("n-socks", "n-ss"),
             ("n-http", "n-socks"),
+            ("n-vless-reality", "n-socks"),
+            ("n-trojan-reality", "n-vless-reality"),
         ] {
             assert_eq!(
                 compiled.xray_nodes[node]["streamSettings"]["sockopt"]["dialerProxy"],
                 target
             );
         }
+        assert_eq!(
+            compiled.xray_nodes["n-vless-reality"]["streamSettings"]["security"],
+            "reality"
+        );
+        assert_eq!(
+            compiled.xray_nodes["n-trojan-reality"]["streamSettings"]["security"],
+            "reality"
+        );
 
-        // WireGuard, VLESS+REALITY, and Trojan+REALITY must fail closed on dialer-proxy/detour.
+        // WireGuard and Hysteria2 still fail closed on dialer-proxy/detour.
         let unsupported_cases: &[(&str, &[u8])] = &[
             (
                 "wireguard",
@@ -2026,47 +2289,21 @@ rules:
 "#,
             ),
             (
-                "vless-reality",
+                "hysteria2",
                 br#"
 proxies:
   - name: entry
     type: socks5
     server: entry.example
     port: 1080
-  - name: n-reality
-    type: vless
-    server: reality.example
+  - name: n-hy
+    type: hysteria2
+    server: hy.example
     port: 443
-    uuid: 11111111-2222-3333-4444-555555555555
-    tls: true
-    servername: cover.example
-    client-fingerprint: chrome
-    reality-opts: {public-key: fixture-key, short-id: "0123"}
-    dialer-proxy: entry
-rules:
-  - MATCH,n-reality
-"#,
-            ),
-            (
-                "trojan-reality",
-                br#"
-proxies:
-  - name: entry
-    type: socks5
-    server: entry.example
-    port: 1080
-  - name: n-trojan-reality
-    type: trojan
-    server: reality.example
-    port: 443
-    password: secret-trojan-password
-    tls: true
-    servername: cover.example
-    client-fingerprint: chrome
-    reality-opts: {public-key: fixture-key, short-id: "0123"}
+    password: secret-hy-password
     detour: entry
 rules:
-  - MATCH,n-trojan-reality
+  - MATCH,n-hy
 "#,
             ),
         ];
@@ -2081,6 +2318,357 @@ rules:
                 err.contains("dialer-proxy"),
                 "unexpected error for {label}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn compiles_tcp_finalmask_and_merges_with_tls_fragment() {
+        let yaml = br#"
+proxies:
+  - name: vless-merged
+    type: vless
+    server: v.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: v.example
+    tls-fragment:
+      packets: tlshello
+      length: "10-50"
+      interval: "5-15"
+    finalmask:
+      tcp:
+        - type: header-custom
+          settings:
+            clients:
+              - - type: str
+                  packet: "GET / HTTP/1.1\r\n\r\n"
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+            ascii: entropy
+            paddingMin: 5
+            paddingMax: 15
+  - name: vless-dedup-frag
+    type: vless
+    server: v2.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: v2.example
+    tls-fragment:
+      packets: tlshello
+      length: "10-20"
+    finalmask:
+      tcp:
+        - type: fragment
+          settings:
+            packets: tlshello
+            length: "30-60"
+            delay: "1-5"
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+  - name: trojan-xmc
+    type: trojan
+    server: t.example
+    port: 443
+    password: fixture-trojan-password
+    tls: true
+    sni: t.example
+    finalmask:
+      tcp:
+        - type: xmc
+          settings:
+            hostname: mc.example
+            password: xmc-fixture-password
+            profiles:
+              - username: player_one
+                uuid: 11111111-2222-3333-4444-555555555555
+                texturesValue: dGVzdA==
+                texturesSignature: c2ln
+  - name: ss-sudoku
+    type: ss
+    server: ss.example
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: fixture-ss-password
+    finalmask:
+      tcp:
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+  - name: vmess-sudoku
+    type: vmess
+    server: vm.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: vm.example
+    finalmask:
+      tcp:
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+  - name: socks-sudoku
+    type: socks5
+    server: s5.example
+    port: 1080
+    finalmask:
+      tcp:
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+  - name: http-sudoku
+    type: http
+    server: hp.example
+    port: 8080
+    finalmask:
+      tcp:
+        - type: sudoku
+          settings:
+            password: sudoku-fixture-password
+rules:
+  - MATCH,vless-merged
+"#;
+        let compiled = RoutingSource::from_bytes(yaml)
+            .unwrap()
+            .compiled_outbounds()
+            .unwrap();
+
+        let merged_tcp = compiled.xray_nodes["vless-merged"]["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(merged_tcp.len(), 3);
+        assert_eq!(merged_tcp[0]["type"], "fragment");
+        assert_eq!(merged_tcp[0]["settings"]["packets"], "tlshello");
+        assert_eq!(merged_tcp[0]["settings"]["length"], "10-50");
+        assert_eq!(merged_tcp[1]["type"], "header-custom");
+        assert_eq!(merged_tcp[2]["type"], "sudoku");
+        assert_eq!(
+            merged_tcp[2]["settings"]["password"],
+            "sudoku-fixture-password"
+        );
+
+        let dedup_tcp =
+            compiled.xray_nodes["vless-dedup-frag"]["streamSettings"]["finalmask"]["tcp"]
+                .as_array()
+                .unwrap();
+        assert_eq!(dedup_tcp.len(), 2);
+        assert_eq!(dedup_tcp[0]["type"], "fragment");
+        assert_eq!(dedup_tcp[0]["settings"]["length"], "30-60");
+        assert_eq!(dedup_tcp[1]["type"], "sudoku");
+
+        let xmc_tcp = compiled.xray_nodes["trojan-xmc"]["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(xmc_tcp.len(), 1);
+        assert_eq!(xmc_tcp[0]["type"], "xmc");
+        assert_eq!(xmc_tcp[0]["settings"]["hostname"], "mc.example");
+
+        for name in ["ss-sudoku", "vmess-sudoku", "socks-sudoku", "http-sudoku"] {
+            let tcp = compiled.xray_nodes[name]["streamSettings"]["finalmask"]["tcp"]
+                .as_array()
+                .unwrap();
+            assert_eq!(tcp.len(), 1, "unexpected tcp masks on {name}");
+            assert_eq!(tcp[0]["type"], "sudoku");
+        }
+    }
+
+    #[test]
+    fn compiles_udp_finalmask_and_quic_params_merging_hysteria2_xhttp_h3_and_wireguard() {
+        let yaml = br#"
+proxies:
+  - name: hy-merged
+    type: hysteria2
+    server: hy.example
+    ports: "20000-30000"
+    hop-interval: 30
+    password: secret-hy-password
+    sni: hy.example
+    obfs: salamander
+    obfs-password: secret-obfs-password
+    finalmask:
+      udp:
+        - type: noise
+          settings:
+            reset: 0
+            noise:
+              - type: rand
+                packet: "16-32"
+                delay: "0"
+      quicParams:
+        congestion: brutal
+        bbrProfile: aggressive
+        brutalUp: "100 mbps"
+        brutalDown: "200 mbps"
+        disableChromeParrot: true
+  - name: hy-gecko-xicmp
+    type: hysteria2
+    server: hy2.example
+    port: 443
+    password: secret-hy-password
+    sni: hy2.example
+    obfs: salamander
+    obfs-password: secret-obfs-password
+    finalmask:
+      udp:
+        - type: salamander
+          settings:
+            password: secret-obfs-password
+            packetSize: "100-200"
+        - type: xicmp
+          settings:
+            dgram: true
+            ips: ["198.51.100.1"]
+      quicParams:
+        bbrProfile: conservative
+        disableChromeParrot: false
+  - name: xhttp-h3
+    type: vless
+    server: h3.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: xhttp
+    tls: true
+    servername: h3.example
+    alpn: [h3]
+    xhttp-opts:
+      path: /h3
+      mode: stream-one
+    finalmask:
+      udp:
+        - type: noise
+          settings:
+            reset: 0
+            noise:
+              - type: rand
+                packet: "10-20"
+                delay: "0"
+        - type: xdns
+          settings:
+            domains:
+              - names: ["t.example"]
+            resolvers:
+              - addrs: ["1.1.1.1:53"]
+      quicParams:
+        congestion: bbr
+        bbrProfile: aggressive
+        brutalUp: "50 mbps"
+        brutalDown: "150 mbps"
+        disableChromeParrot: true
+  - name: wg-udp
+    type: wireguard
+    server: 198.51.100.2
+    port: 51820
+    private-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+    public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+    ip: 10.0.0.2/32
+    finalmask:
+      udp:
+        - type: noise
+          settings:
+            reset: 0
+            noise:
+              - type: rand
+                packet: "8-16"
+                delay: "0"
+        - type: xicmp
+          settings:
+            dgram: true
+rules:
+  - MATCH,hy-merged
+"#;
+        let compiled = RoutingSource::from_bytes(yaml)
+            .unwrap()
+            .compiled_outbounds()
+            .unwrap();
+
+        let hy_fm = &compiled.xray_nodes["hy-merged"]["streamSettings"]["finalmask"];
+        let hy_udp = hy_fm["udp"].as_array().unwrap();
+        assert_eq!(hy_udp.len(), 3);
+        assert_eq!(hy_udp[0]["type"], "salamander");
+        assert_eq!(hy_udp[1]["type"], "noise");
+        assert_eq!(hy_udp[2]["type"], "udphop");
+        assert_eq!(hy_udp[2]["settings"]["remotePorts"], "20000-30000");
+        assert_eq!(hy_fm["quicParams"]["bbrProfile"], "aggressive");
+        assert_eq!(hy_fm["quicParams"]["brutalUp"], "100 mbps");
+        assert_eq!(hy_fm["quicParams"]["brutalDown"], "200 mbps");
+        assert_eq!(hy_fm["quicParams"]["disableChromeParrot"], true);
+
+        let gecko_fm = &compiled.xray_nodes["hy-gecko-xicmp"]["streamSettings"]["finalmask"];
+        let gecko_udp = gecko_fm["udp"].as_array().unwrap();
+        assert_eq!(gecko_udp.len(), 2);
+        assert_eq!(gecko_udp[0]["type"], "salamander");
+        assert_eq!(gecko_udp[0]["settings"]["packetSize"], "100-200");
+        assert_eq!(gecko_udp[1]["type"], "xicmp");
+        assert_eq!(gecko_fm["quicParams"]["bbrProfile"], "conservative");
+
+        let h3_fm = &compiled.xray_nodes["xhttp-h3"]["streamSettings"]["finalmask"];
+        let h3_udp = h3_fm["udp"].as_array().unwrap();
+        assert_eq!(h3_udp.len(), 2);
+        assert_eq!(h3_udp[0]["type"], "noise");
+        assert_eq!(h3_udp[1]["type"], "xdns");
+        assert_eq!(h3_fm["quicParams"]["congestion"], "bbr");
+        assert_eq!(h3_fm["quicParams"]["bbrProfile"], "aggressive");
+        assert_eq!(h3_fm["quicParams"]["brutalUp"], "50 mbps");
+        assert_eq!(h3_fm["quicParams"]["brutalDown"], "150 mbps");
+        assert_eq!(h3_fm["quicParams"]["disableChromeParrot"], true);
+
+        let wg_stream = compiled.xray_nodes["wg-udp"]["streamSettings"]
+            .as_object()
+            .unwrap();
+        assert_eq!(wg_stream.len(), 1);
+        assert!(wg_stream.contains_key("finalmask"));
+        let wg_udp = wg_stream["finalmask"]["udp"].as_array().unwrap();
+        assert_eq!(wg_udp.len(), 2);
+        assert_eq!(wg_udp[0]["type"], "noise");
+        assert_eq!(wg_udp[1]["type"], "xicmp");
+    }
+
+    #[test]
+    fn rejects_malformed_finalmask_without_leaking_credentials() {
+        let too_many: Vec<Value> = (0..17)
+            .map(|_| json!({"type": "filter", "settings": {}}))
+            .collect();
+        let cases = [
+            json!("secret-fm-token"),
+            json!(["secret-fm-token"]),
+            json!(42),
+            json!({"bogusKey": "secret-fm-token"}),
+            json!({"tcp": "secret-fm-token"}),
+            json!({"udp": "secret-fm-token"}),
+            json!({"tcp": ["secret-fm-token"]}),
+            json!({"tcp": [{"type": "sudoku", "secretExtra": "secret-fm-token"}]}),
+            json!({"tcp": [{"settings": {"password": "secret-fm-token"}}]}),
+            json!({"tcp": [{"type": "sudoku", "settings": "secret-fm-token"}]}),
+            json!({"tcp": too_many}),
+            json!({"quicParams": "secret-fm-token"}),
+            json!({"quicParams": ["secret-fm-token"]}),
+        ];
+        for bad_fm in cases {
+            let doc = json!({
+                "proxies": [{
+                    "name": "bad-node",
+                    "type": "vless",
+                    "server": "v.example",
+                    "port": 443,
+                    "uuid": "secret-vless-uuid",
+                    "tls": true,
+                    "servername": "v.example",
+                    "finalmask": bad_fm,
+                }],
+                "rules": ["MATCH,bad-node"],
+            });
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let err = compile_one(&bytes, "bad-node").unwrap_err().to_string();
+            assert!(
+                err.contains("finalmask"),
+                "expected finalmask error, got: {err}"
+            );
+            assert!(!err.contains("secret-vless-uuid"), "leaked uuid: {err}");
+            assert!(!err.contains("secret-fm-token"), "leaked secret: {err}");
+            assert!(!err.contains("bogusKey"), "leaked key: {err}");
         }
     }
 }

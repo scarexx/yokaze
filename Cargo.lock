@@ -8262,7 +8262,6 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xray-config"
 version = "0.11.0"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -8483,8 +8482,9 @@ dependencies = [
 
 [[package]]
 name = "xray-smoltcp"
-version = "0.14.1"
-source = "git+https://github.com/aimalygin/xray-rust.git?rev=fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb#fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1397921170c221b37e7a4b170856c46b3f71871a80ef994267aed9b30859716e"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",

@@ -1096,13 +1096,17 @@ where
     let deadline = tokio::time::Instant::now() + crate::sniffing::TCP_SNIFF_WAIT;
     let mut buffer = Vec::with_capacity(crate::sniffing::TCP_SNIFF_BUFFER_SIZE);
 
-    while buffer.len() < crate::sniffing::TCP_SNIFF_BUFFER_SIZE {
+    loop {
+        let remaining = crate::sniffing::tcp_sniff_limit(&buffer) - buffer.len();
+        if remaining == 0 {
+            break;
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
         }
 
-        let mut chunk = vec![0; crate::sniffing::TCP_SNIFF_BUFFER_SIZE - buffer.len()];
+        let mut chunk = vec![0; remaining];
         let read = tokio::time::timeout(deadline - now, inbound.read(&mut chunk)).await;
         let len = match read {
             Ok(Ok(len)) if len > 0 => len,
@@ -1591,7 +1595,7 @@ fn remove_socks_udp_flow_by_task_id(
 
 async fn bridge_socks_udp_flow(
     target: Target,
-    context: SocksUdpFlowContext,
+    mut context: SocksUdpFlowContext,
     mut from_client: mpsc::Receiver<Bytes>,
     mut shutdown: watch::Receiver<bool>,
     pending_open_permit: OwnedSemaphorePermit,
@@ -1855,34 +1859,39 @@ async fn bridge_socks_udp_flow(
         .await;
         return;
     }
-    let outbound = match outbound.into_vless_native_udp(&dial_target) {
-        Ok((outbound, proxy)) => {
+    // A chain's outbound opens through its hops, with this flow's dialer.
+    let outbound = if context.is_reverse() {
+        outbound.for_reverse(&dial_target)
+    } else {
+        outbound
+    };
+    let outbound = match outbound
+        .into_flow(
+            &dial_target,
+            context.dns_resolvers.bootstrap.as_ref(),
+            &context.transport_dialer,
+            // The flow's client, as the TCP path names its own.
+            context.source().map(InboundSource::udp),
+        )
+        .await
+    {
+        Ok((outbound, None)) => outbound,
+        Ok((outbound, Some(chained))) => {
+            context.transport_dialer = Arc::new(chained);
+            outbound
+        }
+        Err(error) => {
             if context.runtime_logger.is_enabled() {
                 let source = context.client_label();
-                crate::debug_log::log_access_accepted(
+                crate::debug_log::log_access_rejected(
                     &context.runtime_logger,
                     &source,
                     &dial_target,
-                    "vless",
+                    error,
                 );
             }
-            bridge_socks_udp_vless_flow(
-                dial_target,
-                client_visible_target,
-                outbound,
-                proxy,
-                context,
-                from_client,
-                shutdown,
-                first_payload,
-                pending_open_permit,
-                connection,
-                connection_close,
-            )
-            .await;
             return;
         }
-        Err(outbound) => outbound,
     };
     match outbound {
         UdpOutbound::Freedom(freedom) => {
@@ -1916,6 +1925,30 @@ async fn bridge_socks_udp_flow(
                 client_visible_target,
                 domain_strategy,
                 freedom,
+                context,
+                from_client,
+                shutdown,
+                first_payload,
+                pending_open_permit,
+                connection,
+                connection_close,
+            )
+            .await;
+        }
+        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&dial_target) => {
+            if context.runtime_logger.is_enabled() {
+                let source = context.client_label();
+                crate::debug_log::log_access_accepted(
+                    &context.runtime_logger,
+                    &source,
+                    &dial_target,
+                    "vless",
+                );
+            }
+            bridge_socks_udp_vless_flow(
+                dial_target,
+                client_visible_target,
+                outbound,
                 context,
                 from_client,
                 shutdown,
@@ -2345,7 +2378,6 @@ async fn bridge_socks_udp_vless_flow(
     target: Target,
     client_visible_target: Option<Target>,
     outbound: Box<VlessTcpOutbound>,
-    proxy: Option<Box<TcpOutbound>>,
     context: SocksUdpFlowContext,
     mut from_client: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
@@ -2361,13 +2393,11 @@ async fn bridge_socks_udp_vless_flow(
         () = wait_for_connection_close(&mut connection_close) => return,
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
-            crate::outbound::open_vless_udp_stream_with_proxy(
+            crate::open_vless_udp_stream_with_resolver_and_dialer(
                 &outbound,
-                proxy.as_deref(),
                 &target,
                 context.dns_resolvers.bootstrap.as_ref(),
                 context.transport_dialer.as_ref(),
-                crate::outbound::VlessUdpOpenOptions::default(),
             ),
         ) => result,
     };

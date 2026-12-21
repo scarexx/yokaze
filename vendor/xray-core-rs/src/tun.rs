@@ -46,9 +46,10 @@ use crate::dns_outbound_runtime::{FakeIpTargetProvenance, RestoredClientTarget};
 use crate::fake_dns::FakeIpMapper;
 use crate::outbound::{
     absorb_udp_datagrams_until, final_rules, open_tcp_stream_with_resolvers_and_dialer,
-    proxy_protocol, DnsOutbound, DomainStrategyResolver, FreedomOutbound, InboundSource,
-    OutboundNodeId, TcpOutbound, TcpSessionOutbound, UdpOutbound, UdpSessionOutbound,
-    VlessTcpOutbound, VlessUdpFraming, VlessUdpOpenOptions,
+    open_vless_udp_stream_with_resolver_dialer_and_options, proxy_protocol, DnsOutbound,
+    DomainStrategyResolver, FreedomOutbound, InboundSource, OutboundNodeId, TcpOutbound,
+    TcpSessionOutbound, UdpOutbound, UdpSessionOutbound, VlessTcpOutbound, VlessUdpFraming,
+    VlessUdpOpenOptions,
 };
 use crate::policy::{effective_policy_for_level, EffectivePolicy};
 use crate::udp_ingress::{sniff_udp_flow, QueuedBytes, QueuedDatagram, UdpIngress};
@@ -4792,12 +4793,8 @@ async fn read_tun_tcp_sniff_payload(
                         }
                     },
                 };
-        let remaining = crate::sniffing::TCP_SNIFF_BUFFER_SIZE.saturating_sub(sniff_buffer.len());
-        let inspected = data.data.len().min(remaining);
-        sniff_buffer.extend_from_slice(&data.data[..inspected]);
+        let full = crate::sniffing::append_tcp_sniff_segment(&mut sniff_buffer, &data.data);
         initial_upload.push_back(data);
-
-        let full = sniff_buffer.len() >= crate::sniffing::TCP_SNIFF_BUFFER_SIZE;
         if let crate::sniffing::TcpSniff::Done(sniffed) = crate::sniffing::sniff_tcp_initial_payload(
             config,
             target,
@@ -6393,7 +6390,7 @@ async fn bridge_udp_flow(
     target: Target,
     provenance: FakeIpTargetProvenance,
     first_packet: Bytes,
-    context: TunRuntimeContext,
+    mut context: TunRuntimeContext,
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
     udp_timing_start: Option<StdInstant>,
@@ -6548,8 +6545,37 @@ async fn bridge_udp_flow(
         }
     };
 
+    // A chain's outbound opens through its hops, with this flow's dialer.
+    let outbound = match outbound
+        .into_flow(
+            &dial_target,
+            context.bootstrap_dns_resolver(),
+            &context.transport_dialer,
+            // The flow's client, as the TCP path names its own.
+            Some(InboundSource::udp(key.client.socket_addr())),
+        )
+        .await
+    {
+        Ok((outbound, None)) => outbound,
+        Ok((outbound, Some(chained))) => {
+            context.transport_dialer = Arc::new(chained);
+            outbound
+        }
+        Err(error) => {
+            if context.runtime_logger.is_enabled() {
+                crate::debug_log::log_access_rejected(
+                    &context.runtime_logger,
+                    "tun",
+                    &dial_target,
+                    error,
+                );
+            }
+            context.tun.record_udp_open_error();
+            return;
+        }
+    };
     if dial_target.port == 443 {
-        if let UdpOutbound::Vless(outbound) = outbound.primary() {
+        if let UdpOutbound::Vless(outbound) = &outbound {
             if outbound.blocks_udp443() && !outbound.udp_uses_mux(&dial_target) {
                 if let Some(reply) = icmp_port_unreachable_reply(&first_packet) {
                     let _ = context.tun.push_outbound(reply).await;
@@ -6577,30 +6603,6 @@ async fn bridge_udp_flow(
     // for minutes.
     drop(first_packet);
 
-    let outbound = match outbound.into_vless_native_udp(&dial_target) {
-        Ok((outbound, proxy)) => {
-            bridge_udp_vless_flow(
-                key,
-                generation,
-                dial_target,
-                provenance,
-                outbound,
-                proxy,
-                selected.node,
-                context,
-                from_stack,
-                shutdown,
-                udp_timing_start,
-                first_payload,
-                connection,
-                connection_close,
-            )
-            .await;
-            return;
-        }
-        Err(outbound) => outbound,
-    };
-
     match outbound {
         UdpOutbound::Freedom(freedom) => {
             let domain_strategy = freedom.domain_strategy().for_original_ip(key.target.addr);
@@ -6612,6 +6614,24 @@ async fn bridge_udp_flow(
                 dial_target,
                 domain_strategy,
                 freedom,
+                context,
+                from_stack,
+                shutdown,
+                udp_timing_start,
+                first_payload,
+                connection,
+                connection_close,
+            )
+            .await;
+        }
+        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&dial_target) => {
+            bridge_udp_vless_flow(
+                key,
+                generation,
+                dial_target,
+                provenance,
+                outbound,
+                selected.node,
                 context,
                 from_stack,
                 shutdown,
@@ -7174,7 +7194,6 @@ async fn bridge_udp_vless_flow(
     target: Target,
     provenance: FakeIpTargetProvenance,
     outbound: Box<VlessTcpOutbound>,
-    proxy: Option<Box<TcpOutbound>>,
     node: OutboundNodeId,
     context: TunRuntimeContext,
     from_stack: UdpIngress,
@@ -7196,9 +7215,8 @@ async fn bridge_udp_vless_flow(
         () = wait_for_connection_close(&mut connection_close) => return,
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
-            crate::outbound::open_vless_udp_stream_with_proxy(
+            open_vless_udp_stream_with_resolver_dialer_and_options(
                 &outbound,
-                proxy.as_deref(),
                 &target,
                 context.bootstrap_dns_resolver(),
                 &context.transport_dialer,
@@ -7944,8 +7962,9 @@ fn add_tcp_listener_with_target(
     socket.set_ack_delay(None);
     // This socket terminates the host's local TUN link. Keep its existing
     // policy explicit when WireGuard enables smoltcp's Internet TCP features.
-    // It asks for neither the loss recovery nor the shorter retransmission
-    // timer that the WireGuard and MASQUE stacks set on their sockets.
+    // It asks for none of the loss recovery, the shorter retransmission timer
+    // and the ACK without delay in a gap the assembler dropped that the
+    // WireGuard and MASQUE stacks set on their sockets.
     socket.set_congestion_control(tcp::CongestionControl::None);
     if socket.listen(endpoint).is_ok() {
         listeners.insert(
@@ -10938,6 +10957,7 @@ mod tests {
         // own link keeps what it had.
         assert_eq!(socket.congestion_control(), tcp::CongestionControl::None);
         assert!(!socket.loss_recovery());
+        assert!(!socket.quick_ack());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -28,6 +28,8 @@ use crate::{
 const DIRECT: &str = "yokaze-direct";
 const NODE_PREFIX: &str = "yokaze-node:";
 const DNS_TAG_PREFIX: &str = "yokaze-dns:";
+/// Matches `xray_config`'s per-configuration `dns.servers` limit (`MAX_DNS_SERVERS`).
+const MAX_XRAY_DNS_SERVERS: usize = 32;
 const FLOW_META_CAPACITY: usize = 4096;
 const FLOW_META_PINNED_CAPACITY: usize = 8192;
 
@@ -2016,41 +2018,18 @@ pub(super) async fn prepare_source(
         } else {
             "UseIP"
         };
-        let stage = |servers: &Value, bootstrap: bool| -> io::Result<xray_config::DnsConfig> {
-            let invalid = || io::Error::other("invalid DNS resolver stage");
-            let list = servers
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(invalid)?;
-            let mut translated = Vec::with_capacity(list.len());
-            for entry in list {
-                let raw = entry.as_str().ok_or_else(invalid)?;
-                translated.push(compile_dns_server(raw, bootstrap)?);
-            }
-            let raw = json!({
-                "dns": {"servers": translated, "queryStrategy": query_strategy},
-                "outbounds": [{"protocol": "freedom"}]
-            });
-            let parsed = xray_config::parse_xray_json(&raw.to_string()).map_err(|_| invalid())?;
-            if !parsed.diagnostics.is_empty() {
-                return Err(invalid());
-            }
-            let mut dns_cfg = parsed.config.dns;
-            dns_cfg.enable_parallel_query = true;
-            dns_cfg.serve_stale = true;
-            dns_cfg.serve_expired_ttl = 3600;
-            Ok(dns_cfg)
-        };
         for key in ["default-nameserver", "proxy-server-nameserver"] {
             if let Some(servers) = dns.get(key) {
-                live.bootstrap.push(stage(servers, true)?);
+                live.bootstrap
+                    .push(compile_dns_stage(servers, query_strategy, true)?);
             }
         }
         if live.filter.policies.len() > 128 {
             return Err(io::Error::other("too many DNS policies"));
         }
         for (_, addresses) in &live.filter.policies {
-            live.resolvers.push(stage(&json!(addresses), false)?);
+            live.resolvers
+                .push(compile_dns_stage(&json!(addresses), query_strategy, false)?);
         }
     }
     if !live.bootstrap.is_empty() {
@@ -2075,6 +2054,172 @@ pub(super) async fn prepare_source(
 
 pub(crate) fn node_tag(node: &str) -> String {
     format!("{NODE_PREFIX}{node}")
+}
+
+/// Top public IPv4 resolvers whose plain UDP/53 queries are transparently
+/// hijacked to MSK-IX (`res-nsdi.ru`) by Russian TSPU/ISP middleboxes,
+/// returning forged `NXDOMAIN` in 1–2 ms and losing parallel-query races.
+/// DoH, DoT, and TCP/53 to the exact same IP literals have 0% hijack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HijackedPublicUdpDns {
+    /// Resolvers whose TLS certificates include the IPv4 literal in their SAN
+    /// and support RFC 8484 DoH (`/dns-query`), RFC 7858 DoT (`:853`), and TCP/53.
+    DohDotTcp(Ipv4Addr),
+    /// OpenDNS resolvers: lack IP-SAN DoH/DoT certificates, upgraded to TCP/53.
+    TcpOnly(Ipv4Addr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardenedDnsRoute {
+    /// `default-nameserver` / `proxy-server-nameserver` executed directly by
+    /// `Core::protected_bootstrap` via `DirectDnsQueryTransport` with protected sockets.
+    Bootstrap,
+    /// Explicit `#DIRECT` entry in `nameserver` or `nameserver-policy`.
+    Direct,
+    /// Untagged entry in `nameserver` or `nameserver-policy`, routed through the
+    /// base core profile's default outbound (`core.outbounds[0]`, `freedom` in
+    /// Yokaze Remnawave setups, or a custom default outbound if configured).
+    DefaultRouted,
+}
+
+fn detect_hijacked_public_udp_dns(
+    parsed: &vpn_subscription::dns::ParsedUpstream,
+) -> Option<HijackedPublicUdpDns> {
+    if parsed.is_system || parsed.transport != vpn_subscription::dns::DnsTransport::Udp {
+        return None;
+    }
+    let ip = if let Ok(ip) = parsed.address.parse::<Ipv4Addr>() {
+        ip
+    } else if let Ok(socket) = parsed.address.parse::<SocketAddrV4>() {
+        if socket.port() != 53 {
+            return None;
+        }
+        *socket.ip()
+    } else {
+        return None;
+    };
+    match ip.octets() {
+        [1, 1, 1, 1] | [1, 0, 0, 1] | [8, 8, 8, 8] | [8, 8, 4, 4] => {
+            Some(HijackedPublicUdpDns::DohDotTcp(ip))
+        }
+        [208, 67, 222, 222] | [208, 67, 220, 220] => Some(HijackedPublicUdpDns::TcpOnly(ip)),
+        _ => None,
+    }
+}
+
+fn harden_hijacked_public_udp_dns(
+    target: HijackedPublicUdpDns,
+    route: HardenedDnsRoute,
+) -> Vec<Value> {
+    // `xray-config` recognizes `https+local://`, `https://`, `tls://`,
+    // `tcp+local://`, and `tcp://` (it does not support a `tls+local://` scheme;
+    // passing `tls+local://` falls through to a broken Classic UDP/53 domain).
+    //
+    // - In `Bootstrap`, `Core::protected_bootstrap` uses `DirectDnsQueryTransport`,
+    //   which executes `tls://` directly over protected TCP+TLS with IP-SAN
+    //   verification alongside `https+local://` and `tcp+local://`.
+    // - In `Direct`, `https+local://` and `tcp+local://` bypass routing directly,
+    //   while `tls://` carries `tag: "yokaze-dns:DIRECT"` so `RoutedDnsQueryTransport`
+    //   routes DoT through `yokaze-direct` (`freedom`).
+    // - In `DefaultRouted`, routed `https://`, `tls://`, and `tcp://` follow
+    //   `core.outbounds[0]` (eliminating UDP/53 hijack on `freedom` without
+    //   bypassing any custom default outbound).
+    match (target, route) {
+        (HijackedPublicUdpDns::DohDotTcp(ip), HardenedDnsRoute::Bootstrap) => vec![
+            json!(format!("https+local://{ip}/dns-query")),
+            json!(format!("tls://{ip}:853")),
+            json!(format!("tcp+local://{ip}:53")),
+        ],
+        (HijackedPublicUdpDns::DohDotTcp(ip), HardenedDnsRoute::Direct) => vec![
+            json!(format!("https+local://{ip}/dns-query")),
+            dns_server_object_with_tag(&format!("tls://{ip}:853"), "DIRECT"),
+            json!(format!("tcp+local://{ip}:53")),
+        ],
+        (HijackedPublicUdpDns::DohDotTcp(ip), HardenedDnsRoute::DefaultRouted) => vec![
+            json!(format!("https://{ip}/dns-query")),
+            json!(format!("tls://{ip}:853")),
+            json!(format!("tcp://{ip}:53")),
+        ],
+        (
+            HijackedPublicUdpDns::TcpOnly(ip),
+            HardenedDnsRoute::Bootstrap | HardenedDnsRoute::Direct,
+        ) => {
+            vec![json!(format!("tcp+local://{ip}:53"))]
+        }
+        (HijackedPublicUdpDns::TcpOnly(ip), HardenedDnsRoute::DefaultRouted) => {
+            vec![json!(format!("tcp://{ip}:53"))]
+        }
+    }
+}
+
+fn compile_dns_stage(
+    servers: &Value,
+    query_strategy: &str,
+    bootstrap: bool,
+) -> io::Result<xray_config::DnsConfig> {
+    let invalid = || io::Error::other("invalid DNS resolver stage");
+    let list = servers
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(invalid)?;
+    let translated = compile_dns_servers(list, bootstrap)?;
+    let raw = json!({
+        "dns": {"servers": translated, "queryStrategy": query_strategy},
+        "outbounds": [{"protocol": "freedom"}]
+    });
+    let parsed = xray_config::parse_xray_json(&raw.to_string()).map_err(|_| invalid())?;
+    if !parsed.diagnostics.is_empty() {
+        return Err(invalid());
+    }
+    let mut dns_cfg = parsed.config.dns;
+    dns_cfg.enable_parallel_query = true;
+    dns_cfg.serve_stale = true;
+    dns_cfg.serve_expired_ttl = 3600;
+    Ok(dns_cfg)
+}
+
+fn compile_dns_servers(list: &[Value], bootstrap: bool) -> io::Result<Vec<Value>> {
+    let mut translated = Vec::with_capacity(list.len().min(MAX_XRAY_DNS_SERVERS));
+    for entry in list {
+        let raw = entry
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid DNS resolver stage"))?;
+        for server in compile_dns_server_entries(raw, bootstrap)? {
+            if translated.len() < MAX_XRAY_DNS_SERVERS && !translated.contains(&server) {
+                translated.push(server);
+            }
+        }
+    }
+    Ok(translated)
+}
+
+fn compile_dns_server_entries(raw: &str, bootstrap: bool) -> io::Result<Vec<Value>> {
+    let parsed = vpn_subscription::dns::parse_upstream(raw)
+        .map_err(|_| io::Error::other("invalid Mihomo DNS server entry"))?;
+    if let Some(hijacked) = detect_hijacked_public_udp_dns(&parsed) {
+        if bootstrap {
+            return Ok(harden_hijacked_public_udp_dns(
+                hijacked,
+                HardenedDnsRoute::Bootstrap,
+            ));
+        }
+        match parsed.proxy.as_deref() {
+            Some(proxy) if proxy.eq_ignore_ascii_case("DIRECT") => {
+                return Ok(harden_hijacked_public_udp_dns(
+                    hijacked,
+                    HardenedDnsRoute::Direct,
+                ));
+            }
+            None => {
+                return Ok(harden_hijacked_public_udp_dns(
+                    hijacked,
+                    HardenedDnsRoute::DefaultRouted,
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(vec![compile_dns_server(raw, bootstrap)?])
 }
 
 fn compile_dns_server(raw: &str, bootstrap: bool) -> io::Result<Value> {
@@ -2253,11 +2398,7 @@ fn compile_dns(dns: Option<&Map<String, Value>>) -> io::Result<Value> {
     if default.is_empty() || default.iter().any(|value| !value.is_string()) {
         return Err(invalid());
     }
-    let mut servers = Vec::with_capacity(default.len());
-    for entry in default {
-        let raw = entry.as_str().ok_or_else(invalid)?;
-        servers.push(compile_dns_server(raw, false)?);
-    }
+    let servers = compile_dns_servers(default, false)?;
     config["servers"] = Value::Array(servers);
     Ok(config)
 }
@@ -2861,6 +3002,398 @@ rules:
         assert_eq!(
             compile_dns_server("h3://dns.google/dns-query#DIRECT", false).unwrap(),
             json!("h3+local://dns.google/dns-query")
+        );
+    }
+
+    #[test]
+    fn anti_tspu_hardens_bootstrap_public_udp_dns_and_deduplicates() {
+        use xray_config::{DnsServerEndpoint, DnsServerTransport};
+
+        let raw_list = vec![
+            json!("8.8.8.8"),
+            json!("8.8.8.8:53"),
+            json!("udp://8.8.8.8"),
+            json!("1.1.1.1"),
+            json!("https://1.1.1.1/dns-query"),
+        ];
+        let compiled = compile_dns_servers(&raw_list, true).unwrap();
+        assert_eq!(
+            compiled,
+            vec![
+                json!("https+local://8.8.8.8/dns-query"),
+                json!("tls://8.8.8.8:853"),
+                json!("tcp+local://8.8.8.8:53"),
+                json!("https+local://1.1.1.1/dns-query"),
+                json!("tls://1.1.1.1:853"),
+                json!("tcp+local://1.1.1.1:53"),
+            ]
+        );
+
+        let xray_json = json!({
+            "dns": {"servers": compiled, "queryStrategy": "UseIP"},
+            "outbounds": [{"protocol": "freedom"}],
+        });
+        let parsed = xray_config::parse_xray_json(&xray_json.to_string()).unwrap();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let servers = &parsed.config.dns.servers;
+        assert_eq!(servers.len(), 6);
+        assert!(
+            servers
+                .iter()
+                .all(|s| s.transport() != DnsServerTransport::Classic),
+            "no plain UDP/53 server may remain in hardened bootstrap stage"
+        );
+        let summary: Vec<_> = servers
+            .iter()
+            .map(|s| (s.transport(), s.endpoint(), s.https_path()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    DnsServerTransport::HttpsLocal,
+                    DnsServerEndpoint::Ip("8.8.8.8:443".parse().unwrap()),
+                    Some("/dns-query"),
+                ),
+                (
+                    DnsServerTransport::TlsRouted,
+                    DnsServerEndpoint::Ip("8.8.8.8:853".parse().unwrap()),
+                    None,
+                ),
+                (
+                    DnsServerTransport::TcpLocal,
+                    DnsServerEndpoint::Ip("8.8.8.8:53".parse().unwrap()),
+                    None,
+                ),
+                (
+                    DnsServerTransport::HttpsLocal,
+                    DnsServerEndpoint::Ip("1.1.1.1:443".parse().unwrap()),
+                    Some("/dns-query"),
+                ),
+                (
+                    DnsServerTransport::TlsRouted,
+                    DnsServerEndpoint::Ip("1.1.1.1:853".parse().unwrap()),
+                    None,
+                ),
+                (
+                    DnsServerTransport::TcpLocal,
+                    DnsServerEndpoint::Ip("1.1.1.1:53".parse().unwrap()),
+                    None,
+                ),
+            ]
+        );
+
+        // Secondary Google/Cloudflare IPv4 resolvers upgrade identically and parse cleanly.
+        let stage =
+            compile_dns_stage(&json!(["8.8.4.4:53", "udp://1.0.0.1:53"]), "UseIP", true).unwrap();
+        assert!(stage.enable_parallel_query);
+        assert!(stage.serve_stale);
+        assert_eq!(stage.servers.len(), 6);
+        assert!(
+            stage
+                .servers
+                .iter()
+                .all(|s| s.transport() != DnsServerTransport::Classic)
+        );
+        assert_eq!(
+            stage.servers[0].endpoint(),
+            DnsServerEndpoint::Ip("8.8.4.4:443".parse().unwrap())
+        );
+        assert_eq!(
+            stage.servers[3].endpoint(),
+            DnsServerEndpoint::Ip("1.0.0.1:443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn anti_tspu_hardens_opendns_to_tcp_and_leaves_safe_or_non_udp_servers_untouched() {
+        use xray_config::{DnsServerEndpoint, DnsServerTransport};
+
+        // OpenDNS IPv4 resolvers upgrade to TCP/53 only (no IP-SAN DoH/DoT cert).
+        assert_eq!(
+            compile_dns_server_entries("208.67.222.222", true).unwrap(),
+            vec![json!("tcp+local://208.67.222.222:53")]
+        );
+        assert_eq!(
+            compile_dns_server_entries("udp://208.67.220.220:53", true).unwrap(),
+            vec![json!("tcp+local://208.67.220.220:53")]
+        );
+        assert_eq!(
+            compile_dns_server_entries("208.67.222.222#DIRECT", false).unwrap(),
+            vec![json!("tcp+local://208.67.222.222:53")]
+        );
+        assert_eq!(
+            compile_dns_server_entries("208.67.222.222", false).unwrap(),
+            vec![json!("tcp://208.67.222.222:53")]
+        );
+        let stage =
+            compile_dns_stage(&json!(["208.67.222.222", "208.67.220.220"]), "UseIP", true).unwrap();
+        assert_eq!(stage.servers.len(), 2);
+        assert_eq!(stage.servers[0].transport(), DnsServerTransport::TcpLocal);
+        assert_eq!(
+            stage.servers[0].endpoint(),
+            DnsServerEndpoint::Ip("208.67.222.222:53".parse().unwrap())
+        );
+        assert_eq!(stage.servers[1].transport(), DnsServerTransport::TcpLocal);
+        assert_eq!(
+            stage.servers[1].endpoint(),
+            DnsServerEndpoint::Ip("208.67.220.220:53".parse().unwrap())
+        );
+
+        // Non-hijacked, LAN/loopback, custom-port, IPv6, system, and already-encrypted/TCP
+        // resolvers MUST NOT be altered by anti-TSPU UDP/53 hardening.
+        for (raw, bootstrap, expected) in [
+            ("9.9.9.9", true, json!("9.9.9.9")),
+            ("9.9.9.9", false, json!("9.9.9.9")),
+            ("192.168.1.1", true, json!("192.168.1.1")),
+            ("192.168.1.1", false, json!("192.168.1.1")),
+            ("127.0.0.1:5353", true, json!("127.0.0.1:5353")),
+            ("127.0.0.1:5353", false, json!("127.0.0.1:5353")),
+            ("8.8.8.8:5353", true, json!("8.8.8.8:5353")),
+            ("udp://8.8.8.8:5353", false, json!("8.8.8.8:5353")),
+            ("tls://1.1.1.1:853", false, json!("tls://1.1.1.1:853")),
+            ("tls://1.1.1.1:853", true, json!("tls+local://1.1.1.1:853")),
+            ("tcp://8.8.8.8:53", true, json!("tcp+local://8.8.8.8:53")),
+            (
+                "https://dns.google/dns-query#Proxy",
+                false,
+                json!({"address": "https://dns.google/dns-query", "tag": "yokaze-dns:Proxy"}),
+            ),
+            ("system", true, json!("localhost")),
+            ("system", false, json!("localhost")),
+            (
+                "[2606:4700:4700::1111]:53",
+                true,
+                json!("[2606:4700:4700::1111]:53"),
+            ),
+        ] {
+            assert_eq!(
+                compile_dns_server_entries(raw, bootstrap).unwrap(),
+                vec![expected],
+                "entry `{raw}` (bootstrap={bootstrap}) must not be modified by anti-TSPU hardening"
+            );
+        }
+    }
+
+    #[test]
+    fn anti_tspu_hardens_direct_and_untagged_nameservers_but_preserves_proxy_tagged() {
+        use xray_config::{DnsServerEndpoint, DnsServerTransport};
+
+        assert_eq!(
+            compile_dns_server_entries("8.8.8.8#DIRECT", false).unwrap(),
+            vec![
+                json!("https+local://8.8.8.8/dns-query"),
+                json!({"address": "tls://8.8.8.8:853", "tag": "yokaze-dns:DIRECT"}),
+                json!("tcp+local://8.8.8.8:53"),
+            ]
+        );
+        assert_eq!(
+            compile_dns_server_entries("8.8.8.8#Proxy", false).unwrap(),
+            vec![json!({"address": "8.8.8.8", "tag": "yokaze-dns:Proxy"})]
+        );
+
+        let dns_map: Map<String, Value> = serde_json::from_value(json!({
+            "enable": true,
+            "ipv6": false,
+            "nameserver": [
+                "8.8.8.8#DIRECT",
+                "8.8.8.8#Proxy",
+                "1.1.1.1",
+                "9.9.9.9",
+            ]
+        }))
+        .unwrap();
+        let compiled = compile_dns(Some(&dns_map)).unwrap();
+        assert_eq!(
+            compiled["servers"],
+            json!([
+                "https+local://8.8.8.8/dns-query",
+                {"address": "tls://8.8.8.8:853", "tag": "yokaze-dns:DIRECT"},
+                "tcp+local://8.8.8.8:53",
+                {"address": "8.8.8.8", "tag": "yokaze-dns:Proxy"},
+                "https://1.1.1.1/dns-query",
+                "tls://1.1.1.1:853",
+                "tcp://1.1.1.1:53",
+                "9.9.9.9",
+            ])
+        );
+
+        let xray_json = json!({
+            "dns": compiled,
+            "outbounds": [{"protocol": "freedom"}],
+        });
+        let parsed = xray_config::parse_xray_json(&xray_json.to_string()).unwrap();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let servers = &parsed.config.dns.servers;
+        assert_eq!(servers.len(), 8);
+        assert_eq!(servers[0].transport(), DnsServerTransport::HttpsLocal);
+        assert_eq!(servers[1].transport(), DnsServerTransport::TlsRouted);
+        assert_eq!(servers[1].effective_tag(""), "yokaze-dns:DIRECT");
+        assert_eq!(
+            servers[1].endpoint(),
+            DnsServerEndpoint::Ip("8.8.8.8:853".parse().unwrap())
+        );
+        assert_eq!(servers[2].transport(), DnsServerTransport::TcpLocal);
+        assert_eq!(servers[3].transport(), DnsServerTransport::Classic);
+        assert_eq!(servers[3].effective_tag(""), "yokaze-dns:Proxy");
+        assert_eq!(servers[4].transport(), DnsServerTransport::HttpsRouted);
+        assert_eq!(servers[5].transport(), DnsServerTransport::TlsRouted);
+        assert_eq!(servers[6].transport(), DnsServerTransport::TcpRouted);
+        assert_eq!(servers[7].transport(), DnsServerTransport::Classic);
+        assert_eq!(
+            servers[7].endpoint(),
+            DnsServerEndpoint::Ip("9.9.9.9:53".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn anti_tspu_dns_stage_caps_at_xray_max_servers_and_validates_all_entries() {
+        let mut servers = vec![
+            json!("8.8.8.8"),
+            json!("8.8.4.4"),
+            json!("1.1.1.1"),
+            json!("1.0.0.1"),
+            json!("208.67.222.222"),
+            json!("208.67.220.220"),
+        ];
+        for host in 1..=22u8 {
+            servers.push(json!(format!("198.51.100.{host}")));
+        }
+        // Without capping, the 6 hijacked servers (14 entries) + 22 others would exceed 32.
+        let stage = compile_dns_stage(&Value::Array(servers.clone()), "UseIP", true).unwrap();
+        assert_eq!(stage.servers.len(), MAX_XRAY_DNS_SERVERS);
+
+        // Even entries beyond the 32-server cap must still be syntax-validated.
+        servers.push(json!("://invalid-upstream"));
+        assert!(compile_dns_stage(&Value::Array(servers), "UseIP", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn prepare_source_hardens_bootstrap_main_and_policy_dns_stages() {
+        use xray_config::{DnsServerEndpoint, DnsServerTransport};
+
+        let yaml = br#"
+proxies:
+  - {name: node-a, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [node-a]}
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  default-nameserver:
+    - 8.8.8.8
+    - 1.1.1.1
+  proxy-server-nameserver:
+    - 208.67.222.222
+    - 9.9.9.9
+  nameserver:
+    - 8.8.8.8#DIRECT
+    - 1.1.1.1#Proxy
+  nameserver-policy:
+    "+.ru":
+      - 1.1.1.1#DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let options = TunPolicyConfig {
+            profile: PathBuf::from("unused.yaml"),
+            profiles: BTreeMap::new(),
+            selections: None,
+            provider_cache: None,
+            mrs: BTreeMap::new(),
+            import_dns: true,
+            subscription_source: None,
+            refresh_seconds: None,
+            gaming_apps: vec![],
+            services: BTreeMap::new(),
+            domain_rules: vec![],
+            app_rules: vec![],
+        };
+        let mut core = xray_config::parse_xray_json(
+            r#"{"inbounds":[{"protocol":"tun","tag":"tun"}],"outbounds":[{"tag":"base","protocol":"freedom"}]}"#,
+        )
+        .unwrap()
+        .config;
+
+        let (live, _) = prepare_source(&options, source, &mut core, None, Default::default())
+            .await
+            .unwrap();
+
+        // 1. Bootstrap stages: default-nameserver hardened to DoH/DoT/TCP; proxy-server-nameserver
+        //    upgrades OpenDNS to TcpLocal and leaves Quad9 untouched.
+        assert_eq!(live.bootstrap.len(), 2);
+        assert_eq!(live.bootstrap[0].servers.len(), 6);
+        assert!(live.bootstrap[0].enable_parallel_query);
+        assert!(
+            live.bootstrap[0]
+                .servers
+                .iter()
+                .all(|s| s.transport() != DnsServerTransport::Classic)
+        );
+        assert_eq!(live.bootstrap[1].servers.len(), 2);
+        assert_eq!(
+            live.bootstrap[1].servers[0].transport(),
+            DnsServerTransport::TcpLocal
+        );
+        assert_eq!(
+            live.bootstrap[1].servers[0].endpoint(),
+            DnsServerEndpoint::Ip("208.67.222.222:53".parse().unwrap())
+        );
+        assert_eq!(
+            live.bootstrap[1].servers[1].transport(),
+            DnsServerTransport::Classic
+        );
+        assert_eq!(
+            live.bootstrap[1].servers[1].endpoint(),
+            DnsServerEndpoint::Ip("9.9.9.9:53".parse().unwrap())
+        );
+
+        // 2. Main nameserver: 8.8.8.8#DIRECT hardened (3 entries), 1.1.1.1#Proxy untouched.
+        assert_eq!(core.dns.servers.len(), 4);
+        assert_eq!(
+            core.dns.servers[0].transport(),
+            DnsServerTransport::HttpsLocal
+        );
+        assert_eq!(
+            core.dns.servers[1].transport(),
+            DnsServerTransport::TlsRouted
+        );
+        assert_eq!(core.dns.servers[1].effective_tag(""), "yokaze-dns:DIRECT");
+        assert_eq!(
+            core.dns.servers[2].transport(),
+            DnsServerTransport::TcpLocal
+        );
+        assert_eq!(core.dns.servers[3].transport(), DnsServerTransport::Classic);
+        assert_eq!(core.dns.servers[3].effective_tag(""), "yokaze-dns:Proxy");
+
+        // 3. nameserver-policy: 1.1.1.1#DIRECT hardened (3 entries).
+        assert_eq!(live.resolvers.len(), 1);
+        assert_eq!(live.resolvers[0].servers.len(), 3);
+        assert_eq!(
+            live.resolvers[0].servers[0].transport(),
+            DnsServerTransport::HttpsLocal
+        );
+        assert_eq!(
+            live.resolvers[0].servers[1].transport(),
+            DnsServerTransport::TlsRouted
+        );
+        assert_eq!(
+            live.resolvers[0].servers[1].effective_tag(""),
+            "yokaze-dns:DIRECT"
+        );
+        assert_eq!(
+            live.resolvers[0].servers[2].transport(),
+            DnsServerTransport::TcpLocal
         );
     }
 

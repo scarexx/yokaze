@@ -13,7 +13,11 @@ bytes = "1"
 gotatun = { package = "xray-gotatun", git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb", version = "=0.9.100", default-features = false, features = ["ring", "device"] }
 rand = "0.8"
 socket2 = "0.6.5"
-smoltcp = { package = "xray-smoltcp", git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb", version = "0.14.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-tcp-reno"] }
+# A tunnel drops packets in bursts, and a TCP socket keeps this many
+# out-of-order ranges of what arrives around the holes (smoltcp's default is
+# 4). Cargo unifies features: every smoltcp socket of a build that holds this
+# crate keeps as many, the TUN sockets of xray-core-rs included.
+smoltcp = { package = "xray-smoltcp", version = "=0.14.3", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-tcp-reno", "assembler-max-segment-count-32"] }
 thiserror = "2"
 tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }

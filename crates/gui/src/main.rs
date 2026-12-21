@@ -1692,7 +1692,7 @@ impl Ui {
 
     fn event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
-            Event::Update(event) => self.update_view.receive(event),
+            Event::Update(event) => self.handle_update_event(event, cx),
             Event::FaviconLoaded {
                 domain,
                 decoded,

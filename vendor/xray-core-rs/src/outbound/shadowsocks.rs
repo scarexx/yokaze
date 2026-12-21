@@ -1,5 +1,5 @@
+use super::server_udp::DatagramPath;
 use super::*;
-use tokio::net::UdpSocket;
 use tokio::sync::Mutex as AsyncMutex;
 use xray_proxy::shadowsocks::{self as wire, Method};
 
@@ -63,15 +63,21 @@ impl Shadowsocks2022Outbound {
         !matches!(self.mux_pool(target), Ok(None))
     }
 
-    pub(super) fn has_udp_mux(&self) -> bool {
-        self.0
-            .mux
-            .as_ref()
-            .is_some_and(super::mux::Runtime::pools_udp)
+    /// Before a SOCKS association supplies the target, only a Shadowsocks
+    /// outbound without Mux config is known to send native UDP.
+    pub(super) fn udp_is_native(&self, target: Option<&Target>) -> Result<bool, CoreError> {
+        match target {
+            Some(target) => Ok(self.mux_pool(target)?.is_none()),
+            None => Ok(self.0.mux.is_none()),
+        }
     }
 
     pub fn server(&self) -> &Target {
         &self.0.carrier.server
+    }
+    pub(super) fn udp_server(&self) -> Target {
+        let server = self.server();
+        Target::new(server.addr.clone(), server.port, RoutingNetwork::Udp)
     }
     pub(super) fn carrier(&self) -> &super::carrier::StreamCarrier {
         &self.0.carrier
@@ -159,31 +165,12 @@ impl Shadowsocks2022Outbound {
         dialer: &TransportDialer,
         flow_id: [u8; 8],
     ) -> Result<UdpSession, CoreError> {
-        self.open_udp_with_mode(target, resolver, dialer, flow_id, true, false)
-            .await
-    }
-
-    pub(super) async fn open_udp_with_mode(
-        &self,
-        target: &Target,
-        resolver: &dyn DnsResolver,
-        dialer: &TransportDialer,
-        flow_id: [u8; 8],
-        requires_local_resolution: bool,
-        chained: bool,
-    ) -> Result<UdpSession, CoreError> {
         if target.network != RoutingNetwork::Udp {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
         if let Some(pool) = self.mux_pool(target)? {
-            let (candidates, download) = if requires_local_resolution {
-                (
-                    self.0.carrier.resolve_server(resolver, dialer).await?,
-                    self.0.carrier.resolve_download(resolver, dialer).await?,
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
+            let download = self.0.carrier.resolve_download(resolver, dialer).await?;
             let child = pool
                 .open_datagram(
                     target,
@@ -196,31 +183,33 @@ impl Shadowsocks2022Outbound {
                 target.clone(),
             ))));
         }
-        if chained {
-            return Err(CoreError::UnsupportedOutboundProxyNetwork("UDP"));
-        }
 
         Method::validate_target(target)?;
+        let socket_dialer = socket_options::dialer(dialer, self.0.carrier.socket_options.as_ref());
+        let udp = super::server_udp::ServerUdp::new(&socket_dialer, "Shadowsocks UDP")?;
+        if let super::server_udp::ServerUdp::Hop(hop) = udp {
+            // Under `dialerProxy` the hop carries the datagrams to the server,
+            // whose name it looks up itself.
+            let server = self.udp_server();
+            let hop = hop.open(&server, resolver, flow_id).await?;
+            return Ok(UdpSession::Native(Box::new(NativeUdpSession {
+                path: DatagramPath::Hop(Box::new(hop)),
+                codec: Mutex::new(wire::UdpSession::new(&self.0.method)?),
+                // The hop's session hands out each datagram's own buffer.
+                reader: AsyncMutex::new(Vec::new()),
+            })));
+        }
         let candidates = self.0.carrier.resolve_server(resolver, dialer).await?;
-        let dialer = socket_options::dialer(dialer, self.0.carrier.socket_options.as_ref());
         let mut last = None;
         for address in candidates {
-            let result = (|| -> io::Result<UdpSocket> {
-                let socket = std::net::UdpSocket::bind(if address.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                })?;
-                xray_transport::protect_std_udp_socket(&socket, dialer.socket_protector())
-                    .map_err(io::Error::other)?;
-                socket.set_nonblocking(true)?;
-                socket.connect(address)?;
-                UdpSocket::from_std(socket)
-            })();
+            let result = match udp.bind(address.is_ipv4()) {
+                Ok(socket) => socket.connect(address).await.map(|()| socket),
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(socket) => {
                     return Ok(UdpSession::Native(Box::new(NativeUdpSession {
-                        socket,
+                        path: DatagramPath::Socket(socket),
                         codec: Mutex::new(wire::UdpSession::new(&self.0.method)?),
                         reader: AsyncMutex::new(vec![0; wire::MAX_UDP_WIRE_LENGTH + 1]),
                     })))
@@ -238,7 +227,7 @@ impl Shadowsocks2022Outbound {
 /// silently truncated (and Xray's own AEAD-2017 encoder cannot build it).
 const PEER_UDP_BUFFER: usize = 8192;
 pub(crate) struct NativeUdpSession {
-    socket: UdpSocket,
+    path: DatagramPath,
     codec: Mutex<wire::UdpSession>,
     reader: AsyncMutex<Vec<u8>>,
 }
@@ -251,7 +240,12 @@ impl NativeUdpSession {
             .unwrap_or_else(|p| p.into_inner())
             .overhead(target)
             .map_or(usize::MAX, |overhead| {
-                PEER_UDP_BUFFER.saturating_sub(overhead)
+                let limit = match &self.path {
+                    DatagramPath::Socket(_) => PEER_UDP_BUFFER,
+                    // What the peer takes and the hop carries whole.
+                    DatagramPath::Hop(hop) => PEER_UDP_BUFFER.min(hop.max_datagram()),
+                };
+                limit.saturating_sub(overhead)
             })
     }
     pub(super) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
@@ -267,7 +261,11 @@ impl NativeUdpSession {
             )
             .into());
         }
-        let sent = self.socket.send(&bytes).await?;
+        let socket = match &self.path {
+            DatagramPath::Socket(socket) => socket,
+            DatagramPath::Hop(hop) => return hop.send(&bytes).await,
+        };
+        let sent = socket.send(&bytes).await?;
         if sent != bytes.len() {
             return Err(
                 io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks datagram").into(),
@@ -276,9 +274,28 @@ impl NativeUdpSession {
         Ok(())
     }
     pub(super) async fn recv(&self) -> Result<datagram::Datagram, CoreError> {
+        let socket = match &self.path {
+            DatagramPath::Socket(socket) => socket,
+            DatagramPath::Hop(hop) => loop {
+                if let Some((source, payload)) = hop
+                    .recv(|raw| {
+                        self.codec
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .decode(raw)
+                            .ok()
+                    })
+                    .await?
+                {
+                    return Ok(datagram::Datagram { source, payload });
+                }
+                // Foreign, forged and replayed packets leave the association open.
+                tokio::task::yield_now().await;
+            },
+        };
         let mut buffer = self.reader.lock().await;
         loop {
-            let len = self.socket.recv(&mut buffer).await?;
+            let len = socket.recv(&mut buffer).await?;
             let result = self
                 .codec
                 .lock()
@@ -324,19 +341,49 @@ impl UdpSession {
 
 #[cfg(test)]
 mod tests {
+    use super::super::server_udp::tests::{hop, ip, reply};
     use super::*;
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn shadowsocks_udp_failed_authentication_does_not_pin_a_named_server() {
+        let server = Target::new(
+            RoutingTargetAddr::Domain("server.test".into()),
+            8388,
+            RoutingNetwork::Udp,
+        );
+        let (hop, mut peer) = hop(server);
+        let method = Method::new("aes-128-gcm", "synthetic").unwrap();
+        let mut codec = wire::UdpSession::new(&method).unwrap();
+        let source = ip(20, 53);
+        let valid = codec.encode(&source, b"reply").unwrap();
+        let mut invalid = valid.clone();
+        *invalid.last_mut().unwrap() ^= 1;
+
+        let session = NativeUdpSession {
+            path: DatagramPath::Hop(Box::new(hop)),
+            codec: Mutex::new(codec),
+            reader: AsyncMutex::new(Vec::new()),
+        };
+        reply(&mut peer, ip(66, 8388), &invalid).await;
+        reply(&mut peer, ip(10, 8388), &valid).await;
+        drop(peer);
+
+        let packet = session.recv().await.unwrap();
+        assert_eq!(packet.source, source);
+        assert_eq!(packet.payload, b"reply");
+    }
 
     #[tokio::test]
     async fn oversize_native_datagram_is_dropped_and_the_flow_keeps_relaying() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let method = Method::new("aes-128-gcm", "synthetic").unwrap();
-            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             socket.connect(server.local_addr().unwrap()).await.unwrap();
             let session = datagram::Session::Shadowsocks2022(Box::new(UdpSession::Native(
                 Box::new(NativeUdpSession {
-                    socket,
+                    path: DatagramPath::Socket(socket),
                     codec: Mutex::new(wire::UdpSession::new(&method).unwrap()),
                     reader: AsyncMutex::new(vec![0; wire::MAX_UDP_WIRE_LENGTH + 1]),
                 }),

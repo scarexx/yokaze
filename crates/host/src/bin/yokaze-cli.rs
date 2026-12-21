@@ -436,6 +436,17 @@ fn diagnostic_report(status: &vpn_ipc::ControlStatus) -> serde_json::Value {
         "events": data.map(|d| &d.events),
         "metrics": data.map(|d| &d.metrics),
     });
+    if let Some(map) = report.as_object_mut() {
+        if let Some(pmtu) = data.and_then(|d| d.effective_pmtu) {
+            map.insert("effective_pmtu".to_owned(), serde_json::json!(pmtu));
+        }
+        if let Some(routes) = data.and_then(|d| d.offload_routes) {
+            map.insert("offload_routes".to_owned(), serde_json::json!(routes));
+        }
+        if let Some(switches) = data.and_then(|d| d.failover_switches) {
+            map.insert("failover_switches".to_owned(), serde_json::json!(switches));
+        }
+    }
     if let Some(failures) = data.map(|d| &d.flow_failures).filter(|f| !f.is_empty()) {
         // Export concise, redacted flow failure summaries without user-supplied outbound labels.
         let redacted = failures
@@ -600,6 +611,52 @@ mod tests {
         let text = report.to_string();
         assert!(!text.contains("secret") && !text.contains("127.0.0.1"));
         assert!(report.get("flow_failures").is_none());
+        assert!(report.get("effective_pmtu").is_none());
+        assert!(report.get("offload_routes").is_none());
+        assert!(report.get("failover_switches").is_none());
+    }
+
+    #[test]
+    fn report_includes_live_telemetry_counters_only_when_present() {
+        let status: vpn_ipc::ControlStatus = serde_json::from_value(serde_json::json!({
+            "network": "connected",
+            "profile": "secret",
+            "profiles": ["secret"],
+            "outbound": "secret",
+            "rollback_pending": false,
+            "uplink_index": 7,
+            "proxy_address": null,
+            "protection": "dynamic",
+            "details": {
+                "events": [],
+                "session": 9,
+                "backend": "wintun",
+                "full_tun": true,
+                "gaming": false,
+                "gaming_path": "direct_inside_tun",
+                "auto_connect": false,
+                "persistent_settings": true,
+                "subscription": "idle",
+                "last_refresh_unix": null,
+                "refresh_pending_reconnect": false,
+                "effective_pmtu": 9000,
+                "offload_routes": 12,
+                "failover_switches": 1,
+                "metrics": {
+                    "sent": 0, "received": 0, "opened": 0, "completed": 0,
+                    "connects": 0, "disconnects": 0, "switches": 0, "rule_revision": null
+                },
+                "connections": [],
+                "members": [],
+                "more": false
+            }
+        }))
+        .unwrap();
+        let report = super::diagnostic_report(&status);
+        assert!(!report.to_string().contains("secret"));
+        assert_eq!(report["effective_pmtu"], 9000);
+        assert_eq!(report["offload_routes"], 12);
+        assert_eq!(report["failover_switches"], 1);
     }
 
     #[test]
