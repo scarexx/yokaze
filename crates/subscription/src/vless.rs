@@ -110,17 +110,22 @@ proxies:
 
     #[test]
     fn compiles_dialer_proxy_to_stream_sockopt_and_rejects_cycles() {
-        // REALITY outbounds cannot chain through dialer-proxy in Xray and must fail closed.
-        let chained_reality = [PROFILE, b"    dialer-proxy: entry-hop\n"].concat();
-        let reality_err = vless_tcp_outbound(&chained_reality, "node")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            reality_err.contains("REALITY"),
-            "unexpected error: {reality_err}"
+        // REALITY outbounds support transport-layer chaining through dialer-proxy alongside finalmask.
+        let chained_reality = [
+            PROFILE,
+            b"    dialer-proxy: entry-hop\n    finalmask:\n      tcp:\n        - type: sudoku\n          settings:\n            password: fixture-sudoku\n",
+        ]
+        .concat();
+        let reality_out = vless_tcp_outbound(&chained_reality, "node").unwrap();
+        assert_eq!(reality_out["streamSettings"]["security"], "reality");
+        assert_eq!(
+            reality_out["streamSettings"]["sockopt"]["dialerProxy"],
+            "entry-hop"
         );
-        assert!(!reality_err.contains("fixture-user"));
-        assert!(!reality_err.contains("fixture-key"));
+        assert_eq!(
+            reality_out["streamSettings"]["finalmask"]["tcp"][0]["type"],
+            "sudoku"
+        );
 
         let self_ref = [PROFILE, b"    dialer-proxy: node\n"].concat();
         assert_eq!(
@@ -136,6 +141,7 @@ proxies:
     type: socks5
     server: entry.example
     port: 1080
+    udp: true
   - name: exit
     type: vless
     server: exit.example
@@ -144,10 +150,22 @@ proxies:
     tls: true
     servername: exit.example
     dialer-proxy: entry
+  - name: reality-exit
+    type: vless
+    server: reality.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: cover.example
+    client-fingerprint: chrome
+    reality-opts: {public-key: fixture-key, short-id: "0123"}
+    udp: true
+    packet-encoding: xudp
+    dialer-proxy: entry
 proxy-groups:
   - name: Auto
     type: select
-    proxies: [exit, entry]
+    proxies: [reality-exit, exit, entry]
 rules:
   - MATCH,Auto
 "#;
@@ -161,6 +179,21 @@ rules:
         );
         assert_eq!(
             compiled.xray_nodes["exit"]["streamSettings"]["sockopt"]["dialerProxy"],
+            "entry"
+        );
+        assert_eq!(
+            compiled
+                .dialer_proxies
+                .get("reality-exit")
+                .map(String::as_str),
+            Some("entry")
+        );
+        assert_eq!(
+            compiled.xray_nodes["reality-exit"]["streamSettings"]["security"],
+            "reality"
+        );
+        assert_eq!(
+            compiled.xray_nodes["reality-exit"]["streamSettings"]["sockopt"]["dialerProxy"],
             "entry"
         );
 
@@ -177,7 +210,9 @@ proxies:
     port: 443
     uuid: 11111111-2222-3333-4444-555555555555
     tls: true
-    servername: b.example
+    servername: cover.example
+    client-fingerprint: chrome
+    reality-opts: {public-key: fixture-key, short-id: "0123"}
     dialer-proxy: hop-a
 rules:
   - MATCH,hop-b

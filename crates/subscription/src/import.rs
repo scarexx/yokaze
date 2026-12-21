@@ -576,6 +576,36 @@ fn apply_uri_security(
     Ok(())
 }
 
+fn apply_uri_finalmask(node: &mut Value, args: &mut BTreeMap<String, String>) -> io::Result<()> {
+    const MAX_URI_FINALMASK_BYTES: usize = 16_384;
+    let fm = args.remove("fm").filter(|v| !v.is_empty());
+    let finalmask = args.remove("finalmask").filter(|v| !v.is_empty());
+    let raw = match (fm, finalmask) {
+        (Some(_), Some(_)) => return Err(invalid("duplicate finalmask URI option")),
+        (Some(v), None) | (None, Some(v)) => v,
+        (None, None) => return Ok(()),
+    };
+    if raw.len() > MAX_URI_FINALMASK_BYTES {
+        return Err(invalid("finalmask URI option exceeds size limit"));
+    }
+    // Some share-link generators percent-encode JSON query parameters twice.
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => {
+            let decoded = decode_percent(&raw)?;
+            if decoded.len() > MAX_URI_FINALMASK_BYTES {
+                return Err(invalid("finalmask URI option exceeds size limit"));
+            }
+            serde_json::from_str(&decoded).map_err(|_| invalid("invalid finalmask URI option"))?
+        }
+    };
+    let validated = crate::outbound::validate_finalmask(parsed)?;
+    if !validated.is_empty() {
+        node["finalmask"] = Value::Object(validated);
+    }
+    Ok(())
+}
+
 fn reject_insecure_and_unknown_args(args: &mut BTreeMap<String, String>) -> io::Result<()> {
     for flag in ["allowInsecure", "insecure"] {
         if args
@@ -634,6 +664,7 @@ fn parse_vless_uri(line: &str, index: usize) -> io::Result<Value> {
     }
     apply_uri_security(&mut node, &mut args, "none", fail)?;
     apply_uri_transport(&mut node, &mut args, fail)?;
+    apply_uri_finalmask(&mut node, &mut args)?;
     reject_insecure_and_unknown_args(&mut args)?;
     Ok(node)
 }
@@ -675,6 +706,7 @@ fn parse_trojan_uri(line: &str, index: usize) -> io::Result<Value> {
     });
     apply_uri_security(&mut node, &mut args, "tls", fail)?;
     apply_uri_transport(&mut node, &mut args, fail)?;
+    apply_uri_finalmask(&mut node, &mut args)?;
     reject_insecure_and_unknown_args(&mut args)?;
     Ok(node)
 }
@@ -905,6 +937,7 @@ fn parse_hysteria2_uri(line: &str, index: usize) -> io::Result<Value> {
         let (canonical, _) = crate::outbound::parse_port_ranges(&mport)?;
         node["ports"] = canonical.into();
     }
+    apply_uri_finalmask(&mut node, &mut args)?;
     // PinSHA256 not supported in Xray Hysteria2 yet; reject if unknown, accept empty.
     reject_insecure_and_unknown_args(&mut args)?;
     Ok(node)
@@ -1076,12 +1109,18 @@ fn apply_xray_stream_to_mihomo(node: &mut Value, stream: &Map<String, Value>) ->
         _ => return Err(invalid("unsupported Xray stream security")),
     }
     match stream
-        .get("network")
+        .get("method")
+        .or_else(|| stream.get("network"))
         .and_then(Value::as_str)
         .unwrap_or("raw")
     {
         "raw" | "tcp" => {
-            node["network"] = "tcp".into();
+            if matches!(
+                node.get("type").and_then(Value::as_str),
+                Some("vless" | "trojan" | "vmess")
+            ) {
+                node["network"] = "tcp".into();
+            }
         }
         "xhttp" | "splithttp" => {
             node["network"] = "xhttp".into();
@@ -1114,7 +1153,7 @@ fn apply_xray_stream_to_mihomo(node: &mut Value, stream: &Map<String, Value>) ->
             }
             node["xhttp-opts"] = Value::Object(opts);
         }
-        "ws" => {
+        "ws" | "websocket" => {
             node["network"] = "ws".into();
             let mut opts = Map::new();
             opts.insert("path".into(), json!("/"));
@@ -1209,6 +1248,12 @@ fn apply_xray_stream_to_mihomo(node: &mut Value, stream: &Map<String, Value>) ->
         }
         "hysteria" => {}
         _ => return Err(invalid("unsupported Xray stream network")),
+    }
+    if let Some(raw_fm) = stream.get("finalmask").filter(|v| !v.is_null()) {
+        let normalized = crate::outbound::validate_finalmask(raw_fm.clone())?;
+        if !normalized.is_empty() {
+            node["finalmask"] = Value::Object(normalized);
+        }
     }
     Ok(())
 }
@@ -1395,32 +1440,70 @@ fn xray_outbound_to_mihomo(
                 "password": auth,
                 "udp": true,
             });
-            if let Some(sni) = stream
+            if let Some(tls) = stream
                 .and_then(|s| s.get("tlsSettings"))
-                .and_then(|t| t.get("serverName"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .and_then(Value::as_object)
             {
-                n["sni"] = sni.into();
+                if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+                    return Err(invalid("Xray outbound disables certificate verification"));
+                }
+                if let Some(sni) = tls
+                    .get("serverName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    n["sni"] = sni.into();
+                }
+                if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+                    let list: Vec<_> = alpn
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !list.is_empty() {
+                        n["alpn"] = json!(list);
+                    }
+                }
             }
-            if let Some(masks) = stream
+            if let Some(raw_fm) = stream
                 .and_then(|s| s.get("finalmask"))
-                .and_then(|f| f.get("udp"))
-                .and_then(Value::as_array)
+                .filter(|v| !v.is_null())
             {
-                for mask in masks {
-                    if mask
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("salamander"))
-                        && let Some(pw) = mask
-                            .pointer("/settings/password")
+                let mut fm = crate::outbound::validate_finalmask(raw_fm.clone())?;
+                if let Some(Value::Array(udp)) = fm.get_mut("udp") {
+                    let extracted_pw = udp.first().and_then(|first| {
+                        let is_salamander = first
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("salamander"));
+                        if !is_salamander {
+                            return None;
+                        }
+                        let settings = first.get("settings")?.as_object()?;
+                        if !settings.get("packetSize").is_none_or(Value::is_null)
+                            || !settings
+                                .keys()
+                                .all(|k| matches!(k.as_str(), "password" | "packetSize"))
+                        {
+                            return None;
+                        }
+                        settings
+                            .get("password")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
-                    {
+                            .map(str::to_owned)
+                    });
+                    if let Some(pw) = extracted_pw {
                         n["obfs"] = "salamander".into();
                         n["obfs-password"] = pw.into();
+                        udp.remove(0);
                     }
+                    if udp.is_empty() {
+                        fm.remove("udp");
+                    }
+                }
+                if !fm.is_empty() {
+                    n["finalmask"] = Value::Object(fm);
                 }
             }
             return Ok(Some(n));
@@ -2199,5 +2282,409 @@ rules: ['DOMAIN,example.org,DIRECT','MATCH,Work']";
             primary.support_url.as_deref(),
             Some("https://t.me/real_support")
         );
+    }
+
+    #[test]
+    fn round_trips_xray_json_finalmask_across_protocols_and_hysteria2() {
+        let xray = json!([
+            {
+                "remarks": "VLESS Sudoku",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "vless.example",
+                                "port": 443,
+                                "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}]
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "raw",
+                            "security": "reality",
+                            "realitySettings": {
+                                "publicKey": "fixture-key",
+                                "shortId": "0123",
+                                "serverName": "cover.example",
+                                "fingerprint": "chrome"
+                            },
+                            "finalmask": {
+                                "tcp": [
+                                    {"type": "header-custom", "settings": {"clients": [[{"type": "str", "packet": "GET / HTTP/1.1\r\n\r\n"}]]}},
+                                    {"type": "sudoku", "settings": {"password": "sudoku-secret", "ascii": "entropy"}}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "Trojan XMC",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "trojan",
+                        "settings": {
+                            "servers": [{"address": "trojan.example", "port": 443, "password": "trojan-password"}]
+                        },
+                        "streamSettings": {
+                            "network": "raw",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "trojan.example"},
+                            "finalmask": {
+                                "tcp": [
+                                    {
+                                        "type": "xmc",
+                                        "settings": {
+                                            "hostname": "mc.example",
+                                            "password": "xmc-password",
+                                            "profiles": [{
+                                                "username": "player_one",
+                                                "uuid": "11111111-2222-3333-4444-555555555555",
+                                                "texturesValue": "dGVzdA==",
+                                                "texturesSignature": "c2ln"
+                                            }]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "SS Sudoku",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "shadowsocks",
+                        "settings": {
+                            "servers": [{
+                                "address": "ss.example",
+                                "port": 8388,
+                                "method": "2022-blake3-aes-128-gcm",
+                                "password": "fixture-ss-password"
+                            }]
+                        },
+                        "streamSettings": {
+                            "finalmask": {
+                                "tcp": [
+                                    {"type": "sudoku", "settings": {"password": "ss-sudoku-secret"}}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "XHTTP H3",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "address": "h3.example",
+                            "port": 443,
+                            "id": "11111111-2222-3333-4444-555555555555",
+                            "encryption": "none"
+                        },
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "h3.example", "alpn": ["h3"]},
+                            "xhttpSettings": {"path": "/h3", "mode": "stream-one"},
+                            "finalmask": {
+                                "udp": [
+                                    {"type": "noise", "settings": {"reset": 0, "noise": [{"type": "rand", "packet": "10-20", "delay": "0"}]}},
+                                    {"type": "xdns", "settings": {"domains": [{"names": ["t.example"]}], "resolvers": [{"addrs": ["1.1.1.1:53"]}]}}
+                                ],
+                                "quicParams": {
+                                    "congestion": "bbr",
+                                    "bbrProfile": "aggressive",
+                                    "disableChromeParrot": true
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "Hy2 Combined",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {"version": 2, "address": "hy.example", "port": 443},
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "hy.example", "alpn": ["h3"]},
+                            "hysteriaSettings": {"version": 2, "auth": "hy-secret"},
+                            "finalmask": {
+                                "udp": [
+                                    {"type": "salamander", "settings": {"password": "obfs-secret"}},
+                                    {"type": "noise", "settings": {"reset": 0, "noise": [{"type": "rand", "packet": "16-32", "delay": "0"}]}},
+                                    {"type": "udphop", "settings": {"mode": "intervalLocal,intervalRemote", "remotePorts": "20000-30000", "interval": 30}}
+                                ],
+                                "quicParams": {
+                                    "congestion": "brutal",
+                                    "bbrProfile": "conservative",
+                                    "brutalUp": "100 mbps",
+                                    "brutalDown": "200 mbps",
+                                    "disableChromeParrot": true
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "Hy2 Plain Salamander",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {"version": 2, "address": "hy2.example", "port": 443},
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "hy2.example"},
+                            "hysteriaSettings": {"version": 2, "auth": "hy-secret-2"},
+                            "finalmask": {
+                                "udp": [
+                                    {"type": "salamander", "settings": {"password": "plain-obfs-secret"}}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "Hy2 Noise Before Salamander",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {"version": 2, "address": "hy3.example", "port": 443},
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "hy3.example"},
+                            "hysteriaSettings": {"version": 2, "auth": "hy-secret-3"},
+                            "finalmask": {
+                                "udp": [
+                                    {"type": "noise", "settings": {"reset": 0, "noise": [{"type": "rand", "packet": "8-16", "delay": "0"}]}},
+                                    {"type": "salamander", "settings": {"password": "ordered-obfs-secret"}}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "Hy2 Gecko Xicmp",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {"version": 2, "address": "hy4.example", "port": 443},
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "hy4.example"},
+                            "hysteriaSettings": {"version": 2, "auth": "hy-secret-4"},
+                            "finalmask": {
+                                "udp": [
+                                    {"type": "salamander", "settings": {"password": "gecko-secret", "packetSize": "100-200"}},
+                                    {"type": "xicmp", "settings": {"dgram": true, "ips": ["198.51.100.1"]}}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }
+        ]);
+
+        let raw_bytes = serde_json::to_vec(&xray).unwrap();
+        let normalized_bytes = Import::parse(&raw_bytes).unwrap().finish().unwrap();
+        let normalized_doc: Value = serde_json::from_slice(&normalized_bytes).unwrap();
+        let proxies = normalized_doc["proxies"].as_array().unwrap();
+        let find_norm = |name: &str| {
+            proxies
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap_or_else(|| panic!("missing normalized node {name}"))
+        };
+
+        // Plain leading Salamander is extracted to obfs without duplicating it inside finalmask.udp.
+        let hy_comb_norm = find_norm("Hy2 Combined");
+        assert_eq!(hy_comb_norm["obfs"], "salamander");
+        assert_eq!(hy_comb_norm["obfs-password"], "obfs-secret");
+        let hy_comb_norm_udp = hy_comb_norm["finalmask"]["udp"].as_array().unwrap();
+        assert_eq!(hy_comb_norm_udp.len(), 2);
+        assert_eq!(hy_comb_norm_udp[0]["type"], "noise");
+        assert_eq!(hy_comb_norm_udp[1]["type"], "udphop");
+
+        let hy_plain_norm = find_norm("Hy2 Plain Salamander");
+        assert_eq!(hy_plain_norm["obfs"], "salamander");
+        assert!(hy_plain_norm.get("finalmask").is_none());
+
+        let compiled = RoutingSource::from_bytes(&normalized_bytes)
+            .unwrap()
+            .compiled_outbounds()
+            .unwrap();
+
+        let vless_tcp = compiled.xray_nodes["VLESS Sudoku"]["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vless_tcp.len(), 2);
+        assert_eq!(vless_tcp[0]["type"], "header-custom");
+        assert_eq!(vless_tcp[1]["type"], "sudoku");
+
+        let trojan_tcp = compiled.xray_nodes["Trojan XMC"]["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(trojan_tcp.len(), 1);
+        assert_eq!(trojan_tcp[0]["type"], "xmc");
+
+        let ss_tcp = compiled.xray_nodes["SS Sudoku"]["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ss_tcp.len(), 1);
+        assert_eq!(ss_tcp[0]["type"], "sudoku");
+
+        let h3_fm = &compiled.xray_nodes["XHTTP H3"]["streamSettings"]["finalmask"];
+        assert_eq!(h3_fm["udp"][0]["type"], "noise");
+        assert_eq!(h3_fm["udp"][1]["type"], "xdns");
+        assert_eq!(h3_fm["quicParams"]["bbrProfile"], "aggressive");
+        assert_eq!(h3_fm["quicParams"]["disableChromeParrot"], true);
+
+        let hy_comb_fm = &compiled.xray_nodes["Hy2 Combined"]["streamSettings"]["finalmask"];
+        let hy_comb_udp = hy_comb_fm["udp"].as_array().unwrap();
+        assert_eq!(hy_comb_udp.len(), 3);
+        assert_eq!(hy_comb_udp[0]["type"], "salamander");
+        assert_eq!(hy_comb_udp[1]["type"], "noise");
+        assert_eq!(hy_comb_udp[2]["type"], "udphop");
+        assert_eq!(hy_comb_fm["quicParams"]["bbrProfile"], "conservative");
+        assert_eq!(hy_comb_fm["quicParams"]["brutalUp"], "100 mbps");
+        assert_eq!(hy_comb_fm["quicParams"]["brutalDown"], "200 mbps");
+        assert_eq!(hy_comb_fm["quicParams"]["disableChromeParrot"], true);
+
+        let hy_plain_udp =
+            compiled.xray_nodes["Hy2 Plain Salamander"]["streamSettings"]["finalmask"]["udp"]
+                .as_array()
+                .unwrap();
+        assert_eq!(hy_plain_udp.len(), 1);
+        assert_eq!(hy_plain_udp[0]["type"], "salamander");
+
+        let hy_ordered_udp = compiled.xray_nodes["Hy2 Noise Before Salamander"]["streamSettings"]
+            ["finalmask"]["udp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hy_ordered_udp.len(), 2);
+        assert_eq!(hy_ordered_udp[0]["type"], "noise");
+        assert_eq!(hy_ordered_udp[1]["type"], "salamander");
+
+        let hy_gecko_udp =
+            compiled.xray_nodes["Hy2 Gecko Xicmp"]["streamSettings"]["finalmask"]["udp"]
+                .as_array()
+                .unwrap();
+        assert_eq!(hy_gecko_udp.len(), 2);
+        assert_eq!(hy_gecko_udp[0]["type"], "salamander");
+        assert_eq!(hy_gecko_udp[0]["settings"]["packetSize"], "100-200");
+        assert_eq!(hy_gecko_udp[1]["type"], "xicmp");
+
+        // Reject malformed finalmask in Xray JSON without leaking credentials.
+        let bad_xray = json!({
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "v.example", "port": 443, "id": "secret-xray-uuid"},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "none",
+                    "finalmask": {"unknownField": "secret-mask-token"}
+                }
+            }]
+        });
+        let bad_bytes = serde_json::to_vec(&bad_xray).unwrap();
+        let err = Import::parse(&bad_bytes).err().unwrap().to_string();
+        assert!(err.contains("finalmask"), "unexpected error: {err}");
+        assert!(!err.contains("secret-xray-uuid"));
+        assert!(!err.contains("secret-mask-token"));
+        assert!(!err.contains("unknownField"));
+    }
+
+    #[test]
+    fn imports_uri_finalmask_param_and_rejects_malformed_values() {
+        let mut vless_fm = Url::parse(URI).unwrap();
+        vless_fm.query_pairs_mut().append_pair(
+            "fm",
+            r#"{"tcp":[{"type":"sudoku","settings":{"password":"uri-sudoku-pw"}}]}"#,
+        );
+        let mut vless_h3 = Url::parse(
+            "vless://11111111-2222-3333-4444-555555555555@h3.example:443?type=xhttp&path=%2Fh3&security=tls&sni=h3.example&alpn=h3#H3Mask",
+        )
+        .unwrap();
+        vless_h3.query_pairs_mut().append_pair(
+            "finalmask",
+            r#"{"udp":[{"type":"noise","settings":{"reset":0,"noise":[{"type":"rand","packet":"8-16","delay":"0"}]}}],"quicParams":{"bbrProfile":"aggressive","disableChromeParrot":true}}"#,
+        );
+        let mut hy_fm = Url::parse(
+            "hy2://hy-pass@hy.example:443?sni=hy.example&obfs=salamander&obfs-password=obfs-pw#HyMask",
+        )
+        .unwrap();
+        hy_fm.query_pairs_mut().append_pair(
+            "fm",
+            r#"{"udp":[{"type":"noise","settings":{"reset":0,"noise":[{"type":"rand","packet":"12-24","delay":"0"}]}}],"quicParams":{"brutalUp":"80 mbps","brutalDown":"160 mbps"}}"#,
+        );
+
+        let list = format!("{vless_fm}\n{vless_h3}\n{hy_fm}\n");
+        let normalized = Import::parse(list.as_bytes()).unwrap().finish().unwrap();
+        let compiled = RoutingSource::from_bytes(&normalized)
+            .unwrap()
+            .compiled_outbounds()
+            .unwrap();
+
+        assert_eq!(
+            compiled.xray_nodes["Example One"]["streamSettings"]["finalmask"]["tcp"][0]["type"],
+            "sudoku"
+        );
+        let h3_fm = &compiled.xray_nodes["H3Mask"]["streamSettings"]["finalmask"];
+        assert_eq!(h3_fm["udp"][0]["type"], "noise");
+        assert_eq!(h3_fm["quicParams"]["bbrProfile"], "aggressive");
+        assert_eq!(h3_fm["quicParams"]["disableChromeParrot"], true);
+
+        let hy_out_fm = &compiled.xray_nodes["HyMask"]["streamSettings"]["finalmask"];
+        let hy_udp = hy_out_fm["udp"].as_array().unwrap();
+        assert_eq!(hy_udp.len(), 2);
+        assert_eq!(hy_udp[0]["type"], "salamander");
+        assert_eq!(hy_udp[1]["type"], "noise");
+        assert_eq!(hy_out_fm["quicParams"]["brutalUp"], "80 mbps");
+
+        let mut bad_json_uri = Url::parse(URI).unwrap();
+        bad_json_uri
+            .query_pairs_mut()
+            .append_pair("fm", "not-json-secret");
+        let mut bad_key_uri = Url::parse(URI).unwrap();
+        bad_key_uri
+            .query_pairs_mut()
+            .append_pair("finalmask", r#"{"evilKey":"not-json-secret"}"#);
+        let mut dup_uri = Url::parse(URI).unwrap();
+        dup_uri
+            .query_pairs_mut()
+            .append_pair("fm", r#"{"tcp":[]}"#)
+            .append_pair("finalmask", r#"{"tcp":[]}"#);
+        for bad in [bad_json_uri, bad_key_uri, dup_uri] {
+            let err = Import::parse(bad.as_str().as_bytes())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("finalmask"), "unexpected error: {err}");
+            assert!(!err.contains("not-json-secret"));
+            assert!(!err.contains("evilKey"));
+            assert!(!err.contains("11111111-2222-3333-4444-555555555555"));
+        }
     }
 }
