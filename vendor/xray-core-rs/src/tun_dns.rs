@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
@@ -3365,6 +3366,51 @@ async fn handle_raw_dns_upstream_frames(
     }
 }
 
+fn select_dns_proxy_tcp_outbound(
+    outbound_router: &OutboundRouter,
+    tun_router: Option<&dyn crate::TunFlowRouter>,
+    upstream: &DnsProxyUpstream,
+    target: &Target,
+    include_tag: bool,
+) -> Result<(TcpOutbound, Option<String>), crate::CoreError> {
+    if upstream.is_local() {
+        return Ok((TcpOutbound::Freedom(FreedomOutbound::default()), None));
+    }
+    let inbound_tag = upstream.inbound_tag();
+    if let Some(outbound_tag) = tun_router.and_then(|router| router.dns_outbound_tag(inbound_tag)) {
+        return outbound_router
+            .select_tcp_outbound_for_tag(&outbound_tag)
+            .map(|selection| (selection.outbound, selection.tag));
+    }
+    outbound_router
+        .select_tcp_outbound_for_session_with_tag(
+            &xray_config::RouteContext::inbound(Some(inbound_tag)),
+            target,
+            include_tag,
+        )
+        .map(|selection| (selection.outbound, selection.tag))
+}
+
+fn select_dns_proxy_udp_outbound(
+    outbound_router: &OutboundRouter,
+    tun_router: Option<&dyn crate::TunFlowRouter>,
+    upstream: &DnsProxyUpstream,
+    target: &Target,
+) -> Result<(UdpOutbound, Option<String>), crate::CoreError> {
+    if upstream.is_local() {
+        return Ok((UdpOutbound::Freedom(FreedomOutbound::default()), None));
+    }
+    let inbound_tag = upstream.inbound_tag();
+    if let Some(outbound_tag) = tun_router.and_then(|router| router.dns_outbound_tag(inbound_tag)) {
+        return outbound_router
+            .select_udp_outbound_for_tag(&outbound_tag)
+            .map(|outbound| (outbound, Some(outbound_tag)));
+    }
+    outbound_router
+        .select_udp_outbound_for_session(Some(inbound_tag), target)
+        .map(|outbound| (outbound, None))
+}
+
 async fn open_raw_dns_tcp_candidate(
     candidate_index: usize,
     candidate_deadline: TokioInstant,
@@ -3380,19 +3426,14 @@ async fn open_raw_dns_tcp_candidate(
     let routing_inbound_tag = upstream.inbound_tag();
     let collect_tcp_timings = context.tun_runtime_options.collect_tcp_timings;
     let open_started = collect_tcp_timings.then(StdInstant::now);
-    let selection = if upstream.is_local() {
-        Ok((TcpOutbound::Freedom(FreedomOutbound::default()), None))
-    } else {
-        context
-            .outbound_router
-            .select_tcp_outbound_for_session_with_tag(
-                &xray_config::RouteContext::inbound(Some(routing_inbound_tag)),
-                &target,
-                collect_tcp_timings,
-            )
-            .map(|selection| (selection.outbound, selection.tag))
-            .map_err(|error| error.to_string())
-    };
+    let selection = select_dns_proxy_tcp_outbound(
+        context.outbound_router.as_ref(),
+        context.tun_router.as_deref(),
+        upstream,
+        &target,
+        collect_tcp_timings,
+    )
+    .map_err(|error| error.to_string());
     let (outbound, outbound_tag) = match selection {
         Ok(selection) => selection,
         Err(error) => {
@@ -3711,10 +3752,13 @@ async fn proxy_udp_payload(
         let (target, outbound_label, attempt) = match upstream.transport() {
             xray_config::DnsServerTransport::Classic => {
                 let target = upstream.target(RoutingNetwork::Udp);
-                let outbound = context
-                    .outbound_router
-                    .select_udp_outbound_for_session(Some(upstream.inbound_tag()), &target);
-                let Ok(outbound) = outbound else {
+                let outbound = select_dns_proxy_udp_outbound(
+                    context.outbound_router.as_ref(),
+                    context.tun_router.as_deref(),
+                    upstream,
+                    &target,
+                );
+                let Ok((outbound, outbound_tag)) = outbound else {
                     record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
                     continue;
                 };
@@ -3731,7 +3775,9 @@ async fn proxy_udp_payload(
                     | UdpOutbound::External(_)
                     | UdpOutbound::Chained { .. } => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
                 };
-                let outbound_label = crate::debug_log::udp_outbound_label(&outbound);
+                let outbound_label = outbound_tag.map(Cow::Owned).unwrap_or_else(|| {
+                    Cow::Borrowed(crate::debug_log::udp_outbound_label(&outbound))
+                });
                 let attempt = timeout(
                     candidate_deadline
                         .saturating_duration_since(TokioInstant::now())
@@ -3754,19 +3800,21 @@ async fn proxy_udp_payload(
             | xray_config::DnsServerTransport::TlsRouted => {
                 let target = upstream.target(RoutingNetwork::Tcp);
                 let selected = if upstream.is_local() {
-                    Ok((None, "local"))
+                    Ok((None, Cow::Borrowed("local")))
                 } else {
-                    context
-                        .outbound_router
-                        .select_tcp_outbound_for_session_with_tag(
-                            &xray_config::RouteContext::inbound(Some(upstream.inbound_tag())),
-                            &target,
-                            false,
-                        )
-                        .map(|selected| {
-                            let label = crate::debug_log::tcp_outbound_label(&selected.outbound);
-                            (Some(selected.outbound), label)
-                        })
+                    select_dns_proxy_tcp_outbound(
+                        context.outbound_router.as_ref(),
+                        context.tun_router.as_deref(),
+                        upstream,
+                        &target,
+                        false,
+                    )
+                    .map(|(outbound, outbound_tag)| {
+                        let label = outbound_tag.map(Cow::Owned).unwrap_or_else(|| {
+                            Cow::Borrowed(crate::debug_log::tcp_outbound_label(&outbound))
+                        });
+                        (Some(outbound), label)
+                    })
                 };
                 let Ok((outbound, outbound_label)) = selected else {
                     record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
@@ -3824,7 +3872,7 @@ async fn proxy_udp_payload(
                     },
                 )
                 .await;
-                (target, "managed-doh", attempt)
+                (target, Cow::Borrowed("managed-doh"), attempt)
             }
             xray_config::DnsServerTransport::QuicLocal => {
                 let target = upstream.target(RoutingNetwork::Udp);
@@ -3853,7 +3901,7 @@ async fn proxy_udp_payload(
                     },
                 )
                 .await;
-                (target, "managed-doq", attempt)
+                (target, Cow::Borrowed("managed-doq"), attempt)
             }
             xray_config::DnsServerTransport::System => {
                 let target = upstream.target(RoutingNetwork::Udp);
@@ -3879,7 +3927,7 @@ async fn proxy_udp_payload(
                     },
                 )
                 .await;
-                (target, "system", attempt)
+                (target, Cow::Borrowed("system"), attempt)
             }
         };
         let response = match attempt {
@@ -3904,7 +3952,7 @@ async fn proxy_udp_payload(
             packet,
             &target,
             upstream.inbound_tag(),
-            outbound_label,
+            outbound_label.as_ref(),
         );
         return Ok(response);
     }
@@ -4143,7 +4191,7 @@ fn log_dns_udp_route(
     packet: &UdpTunPacket,
     upstream: &Target,
     dns_inbound_tag: &str,
-    outbound_label: &'static str,
+    outbound_label: &str,
 ) {
     if !context.runtime_logger.is_enabled() {
         return;
@@ -7068,5 +7116,118 @@ mod tests {
             ),
             DnsUdpAction::Reply(_)
         ));
+    }
+
+    #[test]
+    fn dns_proxy_selection_honors_tun_router_dns_outbound_tag_for_tcp_and_udp() {
+        struct ProxyDnsRouter;
+
+        #[async_trait::async_trait]
+        impl crate::TunFlowRouter for ProxyDnsRouter {
+            fn dns_outbound_tag(&self, dns_tag: &str) -> Option<String> {
+                (dns_tag == "yokaze-dns:Proxy").then(|| "proxy-out".to_owned())
+            }
+
+            async fn route(&self, _input: crate::TunRouteInput<'_>) -> crate::TunRouteAction {
+                crate::TunRouteAction::Outbound("direct".to_owned())
+            }
+        }
+
+        let raw = r#"{
+          "outbounds": [
+            { "tag": "direct", "protocol": "freedom" },
+            {
+              "tag": "proxy-out",
+              "protocol": "socks",
+              "settings": { "address": "127.0.0.1", "port": 1080 }
+            }
+          ]
+        }"#;
+        let config = xray_config::parse_xray_json(raw)
+            .expect("DNS proxy outbound test config should parse")
+            .config;
+        let outbound_router = OutboundRouter::new(Arc::new(config));
+        let tun_router = ProxyDnsRouter;
+        let tun_router_ref: Option<&dyn crate::TunFlowRouter> = Some(&tun_router);
+        let addr = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53));
+
+        let tcp_upstream = DnsProxyUpstream::Ip {
+            addr,
+            inbound_tag: "yokaze-dns:Proxy".to_owned(),
+            transport: xray_config::DnsServerTransport::TcpRouted,
+            https_path: None,
+        };
+        let tcp_target = tcp_upstream.target(RoutingNetwork::Tcp);
+        let (tcp_outbound, tcp_tag) = select_dns_proxy_tcp_outbound(
+            &outbound_router,
+            tun_router_ref,
+            &tcp_upstream,
+            &tcp_target,
+            true,
+        )
+        .expect("TCP DNS proxy selection should pick proxy-out");
+        assert!(matches!(tcp_outbound, TcpOutbound::Socks(_)));
+        assert_eq!(tcp_tag.as_deref(), Some("proxy-out"));
+
+        let udp_upstream = DnsProxyUpstream::Ip {
+            addr,
+            inbound_tag: "yokaze-dns:Proxy".to_owned(),
+            transport: xray_config::DnsServerTransport::Classic,
+            https_path: None,
+        };
+        let udp_target = udp_upstream.target(RoutingNetwork::Udp);
+        let (udp_outbound, udp_tag) = select_dns_proxy_udp_outbound(
+            &outbound_router,
+            tun_router_ref,
+            &udp_upstream,
+            &udp_target,
+        )
+        .expect("UDP DNS proxy selection should pick proxy-out");
+        assert!(matches!(udp_outbound, UdpOutbound::Socks(_)));
+        assert_eq!(udp_tag.as_deref(), Some("proxy-out"));
+
+        // Local DNS upstreams must remain direct even when the inbound tag maps to a proxy.
+        let local_upstream = DnsProxyUpstream::Ip {
+            addr,
+            inbound_tag: "yokaze-dns:Proxy".to_owned(),
+            transport: xray_config::DnsServerTransport::TcpLocal,
+            https_path: None,
+        };
+        let (local_outbound, local_tag) = select_dns_proxy_tcp_outbound(
+            &outbound_router,
+            tun_router_ref,
+            &local_upstream,
+            &tcp_target,
+            true,
+        )
+        .expect("local DNS upstream must stay on freedom");
+        assert!(matches!(local_outbound, TcpOutbound::Freedom(_)));
+        assert_eq!(local_tag, None);
+
+        // Without a tun_router override, selection falls back to session routing (outbounds[0]).
+        let fallback_upstream = DnsProxyUpstream::Ip {
+            addr,
+            inbound_tag: "yokaze-dns:Other".to_owned(),
+            transport: xray_config::DnsServerTransport::Classic,
+            https_path: None,
+        };
+        let (fallback_tcp, _) = select_dns_proxy_tcp_outbound(
+            &outbound_router,
+            tun_router_ref,
+            &fallback_upstream,
+            &tcp_target,
+            true,
+        )
+        .expect("unmapped TCP DNS upstream should fall back to default outbound");
+        assert!(matches!(fallback_tcp, TcpOutbound::Freedom(_)));
+        let (fallback_udp, fallback_udp_tag) = select_dns_proxy_udp_outbound(
+            &outbound_router,
+            tun_router_ref,
+            &fallback_upstream,
+            &udp_target,
+        )
+        .expect("unmapped UDP DNS upstream should fall back to default outbound");
+        assert!(matches!(fallback_udp, UdpOutbound::Freedom(_)));
+        assert_eq!(fallback_udp_tag, None);
     }
 }

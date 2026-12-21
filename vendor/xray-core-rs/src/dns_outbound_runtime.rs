@@ -15,7 +15,8 @@ use tokio::time::{sleep, timeout, Instant};
 use xray_config::{DnsHostTarget, DomainHostIndex};
 use xray_routing::{Target, TargetAddr};
 use xray_transport::{
-    BoxedTransportStream, DnsLookup, DnsQueryStrategy, DnsResolver, TransportDialer, TransportError,
+    BoxedTransportStream, DnsLookup, DnsQueryStrategy, DnsResolver, NetworkChanges,
+    TransportDialer, TransportError,
 };
 
 use crate::dns::{
@@ -122,6 +123,7 @@ struct DirectDnsTcpSessionPool {
     entries: Mutex<HashMap<DirectDnsTcpPoolKey, Arc<DirectDnsTcpPoolEntry>>>,
     config: DnsDirectPoolConfig,
     idle_ttl: Duration,
+    network_changes: NetworkChanges,
     active_query_permits: Arc<Semaphore>,
     connection_permits: Arc<Semaphore>,
 }
@@ -130,6 +132,7 @@ struct DirectDnsTcpPoolEntry {
     idle: Mutex<Vec<PooledDirectDnsTcpSession>>,
     idle_limit: usize,
     idle_ttl: Duration,
+    network_changes: NetworkChanges,
     cleanup_scheduled: AtomicBool,
     active_query_permits: Arc<Semaphore>,
 }
@@ -137,6 +140,7 @@ struct DirectDnsTcpPoolEntry {
 struct PooledDirectDnsTcpSession {
     session: DirectDnsTcpSession,
     last_used: Instant,
+    network_generation: u64,
     _connection_permit: OwnedSemaphorePermit,
 }
 
@@ -148,7 +152,15 @@ struct DirectDnsTcpSessionLease {
 }
 
 impl DirectDnsTcpSessionPool {
+    #[cfg(test)]
     fn with_config(config: DnsDirectPoolConfig) -> Self {
+        Self::with_config_and_network_changes(config, NetworkChanges::default())
+    }
+
+    fn with_config_and_network_changes(
+        config: DnsDirectPoolConfig,
+        network_changes: NetworkChanges,
+    ) -> Self {
         let per_key_connections = config.per_key_connections.max(1);
         let global_connections = config.global_connections.max(1);
         let max_keys = config.max_keys.max(1);
@@ -163,6 +175,7 @@ impl DirectDnsTcpSessionPool {
             entries: Mutex::new(HashMap::new()),
             config,
             idle_ttl,
+            network_changes,
             active_query_permits: Arc::new(Semaphore::new(global_connections)),
             connection_permits: Arc::new(Semaphore::new(global_connections)),
         }
@@ -224,6 +237,7 @@ impl DirectDnsTcpSessionPool {
             idle: Mutex::new(Vec::with_capacity(self.config.per_key_connections)),
             idle_limit: self.config.per_key_connections,
             idle_ttl: self.idle_ttl.min(requested_idle_ttl),
+            network_changes: self.network_changes.clone(),
             cleanup_scheduled: AtomicBool::new(false),
             active_query_permits: Arc::new(Semaphore::new(self.config.per_key_connections)),
         });
@@ -286,20 +300,22 @@ impl DirectDnsTcpSessionPool {
 
 impl DirectDnsTcpPoolEntry {
     fn take_idle(&self, now: Instant) -> Option<PooledDirectDnsTcpSession> {
+        let generation = self.network_changes.generation();
         let mut idle = self
             .idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        remove_expired_direct_dns_tcp_sessions(&mut idle, now, self.idle_ttl);
+        remove_expired_direct_dns_tcp_sessions(&mut idle, now, self.idle_ttl, generation);
         idle.pop()
     }
 
     fn prune_expired(&self, now: Instant) -> usize {
+        let generation = self.network_changes.generation();
         let mut idle = self
             .idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        remove_expired_direct_dns_tcp_sessions(&mut idle, now, self.idle_ttl)
+        remove_expired_direct_dns_tcp_sessions(&mut idle, now, self.idle_ttl, generation)
     }
 }
 
@@ -307,9 +323,13 @@ fn remove_expired_direct_dns_tcp_sessions(
     idle: &mut Vec<PooledDirectDnsTcpSession>,
     now: Instant,
     idle_ttl: Duration,
+    network_generation: u64,
 ) -> usize {
     let before = idle.len();
-    idle.retain(|session| now.saturating_duration_since(session.last_used) < idle_ttl);
+    idle.retain(|session| {
+        session.network_generation == network_generation
+            && now.saturating_duration_since(session.last_used) < idle_ttl
+    });
     before.saturating_sub(idle.len())
 }
 
@@ -319,7 +339,9 @@ impl DirectDnsTcpSessionLease {
     }
 
     fn recycle(self, mut session: PooledDirectDnsTcpSession) {
-        if self.entry.idle_ttl.is_zero() {
+        if self.entry.idle_ttl.is_zero()
+            || session.network_generation != self.entry.network_changes.generation()
+        {
             return;
         }
         session.last_used = Instant::now();
@@ -329,7 +351,9 @@ impl DirectDnsTcpSessionLease {
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if idle.len() >= self.entry.idle_limit {
+            if session.network_generation != self.entry.network_changes.generation()
+                || idle.len() >= self.entry.idle_limit
+            {
                 return;
             }
             idle.push(session);
@@ -356,17 +380,24 @@ fn schedule_direct_dns_tcp_cleanup(entry: &Arc<DirectDnsTcpPoolEntry>) {
 }
 
 async fn expire_idle_direct_dns_tcp_sessions(entry: Weak<DirectDnsTcpPoolEntry>) {
+    let mut network_observer = entry.upgrade().map(|entry| entry.network_changes.observe());
     loop {
         let Some(entry) = entry.upgrade() else {
             return;
         };
+        // Mark the latest watch notification seen before inspecting `idle` so
+        // any concurrent `notify()` wakes `observer.changed().await`.
+        if let Some(observer) = network_observer.as_mut() {
+            let _ = observer.borrow_and_update();
+        }
+        let generation = entry.network_changes.generation();
         let sleep_for = {
             let mut idle = entry
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let now = Instant::now();
-            remove_expired_direct_dns_tcp_sessions(&mut idle, now, entry.idle_ttl);
+            remove_expired_direct_dns_tcp_sessions(&mut idle, now, entry.idle_ttl, generation);
             if idle.is_empty() {
                 // Recyclers take the same mutex before observing this flag, so
                 // an insertion cannot be stranded without a replacement task.
@@ -386,7 +417,20 @@ async fn expire_idle_direct_dns_tcp_sessions(entry: Weak<DirectDnsTcpPoolEntry>)
         let Some(sleep_for) = sleep_for else {
             return;
         };
-        sleep(sleep_for).await;
+        match network_observer.as_mut() {
+            Some(observer) => {
+                tokio::select! {
+                    biased;
+                    changed = observer.changed() => {
+                        if changed.is_err() {
+                            network_observer = None;
+                        }
+                    }
+                    () = sleep(sleep_for) => {}
+                }
+            }
+            None => sleep(sleep_for).await,
+        }
     }
 }
 
@@ -531,11 +575,15 @@ impl DnsDirectExecutor {
         pool_config: DnsDirectPoolConfig,
     ) -> Self {
         let max_udp_exchanges = pool_config.global_connections.max(1);
+        let network_changes = dialer.network_changes().clone();
         Self {
             bootstrap,
             dialer,
             forbidden_servers: forbidden_servers.into(),
-            tcp_pool: Arc::new(DirectDnsTcpSessionPool::with_config(pool_config)),
+            tcp_pool: Arc::new(DirectDnsTcpSessionPool::with_config_and_network_changes(
+                pool_config,
+                network_changes,
+            )),
             udp_exchange_permits: Arc::new(Semaphore::new(max_udp_exchanges)),
         }
     }
@@ -579,6 +627,7 @@ impl DnsDirectExecutor {
             Some(pooled) => (pooled, true),
             None => {
                 let connection_permit = self.tcp_pool.reserve_connection_slot()?;
+                let network_generation = self.tcp_pool.network_changes.generation();
                 let session = DirectDnsTcpSession::open(
                     original_target,
                     outbound,
@@ -591,6 +640,7 @@ impl DnsDirectExecutor {
                     PooledDirectDnsTcpSession {
                         session,
                         last_used: Instant::now(),
+                        network_generation,
                         _connection_permit: connection_permit,
                     },
                     false,
@@ -2558,5 +2608,139 @@ mod tests {
         );
         drop(first_connection);
         drop(second_connection);
+    }
+
+    #[tokio::test]
+    async fn network_change_immediately_evicts_pooled_direct_dns_tcp_sessions() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind network-change pool test server");
+        let server_addr = listener
+            .local_addr()
+            .expect("read network-change pool test address");
+        let server = tokio::spawn(async move {
+            // Connection 1 handles two sequential queries (proving pooling),
+            // then must observe immediate EOF once `network_changes.notify()`
+            // fires despite the 60s idle TTL.
+            let (mut first, _) = listener.accept().await.expect("accept first DNS TCP conn");
+            for _ in 0..2 {
+                let query_len = usize::from(first.read_u16().await.expect("read query length"));
+                let mut q = vec![0_u8; query_len];
+                first.read_exact(&mut q).await.expect("read query");
+                let response = response_for(&q);
+                first
+                    .write_u16(u16::try_from(response.len()).expect("bounded response"))
+                    .await
+                    .expect("write response length");
+                first.write_all(&response).await.expect("write response");
+                first.flush().await.expect("flush response");
+            }
+            let mut byte = [0_u8; 1];
+            assert_eq!(
+                timeout(Duration::from_secs(1), first.read(&mut byte))
+                    .await
+                    .expect("network change should close idle pooled connection immediately")
+                    .expect("observe idle connection close"),
+                0
+            );
+
+            // Connection 2 handles one query while a network change fires
+            // before release; dropping the session must close it rather than
+            // returning it to the idle pool.
+            let (mut second, _) = timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .expect("post-roam query must open a fresh TCP connection")
+                .expect("accept second DNS TCP conn");
+            let query_len = usize::from(second.read_u16().await.expect("read second query length"));
+            let mut q = vec![0_u8; query_len];
+            second.read_exact(&mut q).await.expect("read second query");
+            let response = response_for(&q);
+            second
+                .write_u16(u16::try_from(response.len()).expect("bounded second response"))
+                .await
+                .expect("write second response length");
+            second
+                .write_all(&response)
+                .await
+                .expect("write second response");
+            second.flush().await.expect("flush second response");
+            assert_eq!(
+                timeout(Duration::from_secs(1), second.read(&mut byte))
+                    .await
+                    .expect("in-flight session predating network change must not be re-pooled")
+                    .expect("observe non-recycled connection close"),
+                0
+            );
+        });
+
+        let resolver: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
+        let dialer = Arc::new(TransportDialer::system().expect("build network-change test dialer"));
+        let executor = DnsDirectExecutor::with_pool_config(
+            resolver,
+            Arc::clone(&dialer),
+            Vec::new(),
+            DnsDirectPoolConfig::from_runtime_limit(16, Duration::from_secs(60)),
+        );
+        let outbound = direct_tcp_outbound(server_addr);
+        let original_target = Target::new(
+            TargetAddr::Ip("192.0.2.53".parse().expect("valid test IP")),
+            53,
+            RoutingNetwork::Udp,
+        );
+
+        executor
+            .exchange_stateless(
+                &outbound,
+                &original_target,
+                &query(0x7001, "first.roam.test"),
+            )
+            .await
+            .expect("first query should succeed");
+        executor
+            .exchange_stateless(
+                &outbound,
+                &original_target,
+                &query(0x7002, "reused.roam.test"),
+            )
+            .await
+            .expect("second query should reuse pooled connection");
+
+        // Trigger a network change while connection 1 is idle in the pool.
+        dialer.network_changes().notify();
+
+        let mut session = executor
+            .open_managed_session(&outbound, &original_target, true, true)
+            .await
+            .expect("open fresh session after network change");
+        assert!(
+            !session.may_retry_stale_query(),
+            "post-roam lease must discard stale idle sessions and dial fresh"
+        );
+        session
+            .exchange(&query(0x7003, "inflight.roam.test"))
+            .await
+            .expect("fresh session query should succeed");
+
+        // Trigger another network change before the leased session returns to
+        // the pool; Drop/recycle must drop it instead of re-pooling.
+        dialer.network_changes().notify();
+        drop(session);
+
+        let key = DirectDnsTcpPoolKey::new(&outbound, &original_target);
+        let mut next_lease = executor
+            .tcp_pool
+            .lease(&key, outbound.conn_idle_timeout())
+            .await
+            .expect("lease after in-flight network change");
+        assert!(
+            next_lease.take_session().is_none(),
+            "stale session must not be re-pooled on release"
+        );
+        drop(next_lease);
+
+        timeout(Duration::from_secs(1), server)
+            .await
+            .expect("network-change pool test server should finish")
+            .expect("join network-change pool test server");
     }
 }
