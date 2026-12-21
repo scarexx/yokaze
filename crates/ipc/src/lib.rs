@@ -379,6 +379,12 @@ pub struct Details {
     pub app_rules: Vec<AppRule>,
     #[serde(default)]
     pub kernel_offload_routes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_pmtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_routes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_switches: Option<u64>,
     pub metrics: Metrics,
     pub connections: Vec<Connection>,
     pub members: Vec<GroupMember>,
@@ -601,6 +607,25 @@ mod tests {
         assert!(!legacy_details.import_dns);
         assert_eq!(legacy_details.route_explanation, None);
         assert!(legacy_details.app_rules.is_empty());
+        assert_eq!(legacy_details.effective_pmtu, None);
+        assert_eq!(legacy_details.offload_routes, None);
+        assert_eq!(legacy_details.failover_switches, None);
+        let legacy_reencoded = serde_json::to_value(&legacy_details).unwrap();
+        assert!(legacy_reencoded.get("effective_pmtu").is_none());
+        assert!(legacy_reencoded.get("offload_routes").is_none());
+        assert!(legacy_reencoded.get("failover_switches").is_none());
+
+        let mut populated_json = legacy_reencoded;
+        populated_json["effective_pmtu"] = serde_json::json!(9000);
+        populated_json["offload_routes"] = serde_json::json!(14);
+        populated_json["failover_switches"] = serde_json::json!(2);
+        let populated: Details = serde_json::from_value(populated_json.clone()).unwrap();
+        assert_eq!(populated.effective_pmtu, Some(9000));
+        assert_eq!(populated.offload_routes, Some(14));
+        assert_eq!(populated.failover_switches, Some(2));
+        assert_eq!(serde_json::to_value(&populated).unwrap(), populated_json);
+        assert_eq!(VERSION, 1);
+        assert_eq!(CONTROL_VERSION, 2);
 
         let set_apps = Control::SetAppRules {
             rules: vec![AppRule {

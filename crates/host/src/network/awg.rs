@@ -1167,6 +1167,7 @@ struct AwgOwner {
 pub struct AwgNetstackOutbound(Arc<AwgOwner>);
 
 impl AwgNetstackOutbound {
+    #[cfg(test)]
     pub fn new(
         config: Standalone,
         default_protector: Option<Arc<dyn SocketProtector>>,

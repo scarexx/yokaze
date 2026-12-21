@@ -428,7 +428,18 @@ impl NetworkLifecycle {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            kernel_offload_routes: self.kernel_offload.as_ref().map_or(0, |o| o.count()),
+            kernel_offload_routes: self.kernel_offload.as_ref().map_or(0, |o| o.active_count()),
+            effective_pmtu: self.connected().then_some(self.effective_pmtu).flatten(),
+            offload_routes: self
+                .connected()
+                .then(|| {
+                    self.kernel_offload
+                        .as_ref()
+                        .map(|o| o.active_count() as u32)
+                })
+                .flatten(),
+            failover_switches: (self.connected() && self.active.is_some() && self.live.is_some())
+                .then_some(self.failover_switches),
             metrics,
             connections,
             members,
