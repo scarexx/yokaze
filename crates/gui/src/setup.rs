@@ -2781,6 +2781,15 @@ pub fn build_diagnostics_report(
             ));
             report.push_str(&format!("backend_mode: {backend} (full_tun={full_tun})\n"));
             report.push_str(&format!("route_mode: {route_mode}\n"));
+            if let Some(pmtu) = details.and_then(|d| d.effective_pmtu) {
+                report.push_str(&format!("effective_pmtu: {pmtu}\n"));
+            }
+            if let Some(routes) = details.and_then(|d| d.offload_routes) {
+                report.push_str(&format!("offload_routes: {routes}\n"));
+            }
+            if let Some(switches) = details.and_then(|d| d.failover_switches) {
+                report.push_str(&format!("failover_switches: {switches}\n"));
+            }
             report.push_str(&format!("last_error: {last_error}\n"));
         }
         None => {
@@ -3493,6 +3502,9 @@ mod tests {
                 route_explanation: None,
                 app_rules: Vec::new(),
                 kernel_offload_routes: 0,
+                effective_pmtu: None,
+                offload_routes: None,
+                failover_switches: None,
                 metrics: vpn_ipc::Metrics::default(),
                 connections: Vec::new(),
                 members: Vec::new(),
@@ -3539,5 +3551,67 @@ mod tests {
             "ts=1700000002 proto=udp stage=udp_assoc reason=[REDACTED_URL] outbound=- port=-\n"
         ));
         assert!(!report.contains("secret.example"));
+    }
+
+    #[test]
+    fn diagnostics_report_includes_live_core_telemetry_only_when_some() {
+        let mut status = vpn_ipc::ControlStatus {
+            details: Some(Box::new(vpn_ipc::Details {
+                awg_experiments: None,
+                events: Vec::new(),
+                flow_failures: Vec::new(),
+                session: 43,
+                connected_seconds: Some(30),
+                backend: "wintun".into(),
+                full_tun: true,
+                gaming: false,
+                gaming_path: "direct_inside_tun".into(),
+                supports_gaming: false,
+                has_selector: true,
+                auto_connect: false,
+                persistent_settings: true,
+                subscription: "idle".into(),
+                last_refresh_unix: None,
+                refresh_pending_reconnect: false,
+                can_switch_mode: true,
+                route_mode: vpn_ipc::RouteMode::Rule,
+                last_error: None,
+                import_dns: true,
+                route_explanation: None,
+                app_rules: Vec::new(),
+                kernel_offload_routes: 0,
+                effective_pmtu: None,
+                offload_routes: None,
+                failover_switches: None,
+                metrics: vpn_ipc::Metrics::default(),
+                connections: Vec::new(),
+                members: Vec::new(),
+                more: false,
+            })),
+            network: vpn_ipc::NetworkState::Connected,
+            profile: "default".into(),
+            profiles: vec!["default".into()],
+            outbound: Some("NL-1".into()),
+            rollback_pending: false,
+            uplink_index: Some(7),
+            proxy_address: None,
+            protection: vpn_ipc::ProtectionState::Dynamic,
+            persistent_guard_lab: None,
+        };
+
+        let absent = build_diagnostics_report(Some(&status), None);
+        assert!(!absent.contains("effective_pmtu:"));
+        assert!(!absent.contains("offload_routes:"));
+        assert!(!absent.contains("failover_switches:"));
+
+        let details = status.details.as_deref_mut().unwrap();
+        details.effective_pmtu = Some(9000);
+        details.offload_routes = Some(17);
+        details.failover_switches = Some(2);
+
+        let present = build_diagnostics_report(Some(&status), None);
+        assert!(present.contains("effective_pmtu: 9000\n"));
+        assert!(present.contains("offload_routes: 17\n"));
+        assert!(present.contains("failover_switches: 2\n"));
     }
 }
