@@ -3718,7 +3718,7 @@ async fn proxy_udp_payload(
                     record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
                     continue;
                 };
-                let outbound_timeout = match outbound.primary() {
+                let outbound_timeout = match &outbound {
                     UdpOutbound::Freedom(_) => DNS_PROXY_FREEDOM_ATTEMPT_TIMEOUT,
                     UdpOutbound::Trojan(_)
                     | UdpOutbound::Socks(_)
@@ -3728,10 +3728,8 @@ async fn proxy_udp_payload(
                     | UdpOutbound::Hysteria(_)
                     | UdpOutbound::Wireguard(_)
                     | UdpOutbound::Masque(_)
-                    | UdpOutbound::External(_) => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
-                    UdpOutbound::Chained { .. } => {
-                        unreachable!("primary outbound is never a chain wrapper")
-                    }
+                    | UdpOutbound::External(_)
+                    | UdpOutbound::Chained { .. } => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
                 };
                 let outbound_label = crate::debug_log::udp_outbound_label(&outbound);
                 let attempt = timeout(
@@ -4183,31 +4181,16 @@ async fn exchange_udp_candidate(
     context: &TunRuntimeContext,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
-    let outbound = match outbound.into_vless_native_udp(target) {
-        Ok((outbound, proxy)) => {
-            if upstream
-                .socket_addr()
-                .is_some_and(socket_addr_has_nonzero_scope)
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scoped IPv6 DNS upstream cannot be encoded in a VLESS target",
-                )
-                .into());
-            }
-            return exchange_udp_vless(
-                &outbound,
-                proxy.as_deref(),
-                target,
-                query,
-                max_payload,
-                context,
-                failure_phase,
-            )
-            .await;
-        }
-        Err(outbound) => outbound,
-    };
+    // A chain's outbound opens through its hops.
+    let (outbound, chained) = outbound
+        .into_flow(
+            target,
+            context.bootstrap_dns_resolver(),
+            &context.transport_dialer,
+            None,
+        )
+        .await?;
+    let dialer = chained.as_ref().unwrap_or(&context.transport_dialer);
     let response = match outbound {
         UdpOutbound::Freedom(ref freedom) => {
             let upstream = resolve_freedom_dns_upstream(upstream, context).await?;
@@ -4217,6 +4200,30 @@ async fn exchange_udp_candidate(
                 max_payload,
                 context,
                 freedom,
+                failure_phase,
+            )
+            .await?
+        }
+        UdpOutbound::Vless(ref outbound)
+            if !outbound.udp_uses_mux(target)
+                && upstream
+                    .socket_addr()
+                    .is_some_and(socket_addr_has_nonzero_scope) =>
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "scoped IPv6 DNS upstream cannot be encoded in a VLESS target",
+            )
+            .into());
+        }
+        UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(target) => {
+            exchange_udp_vless(
+                &outbound,
+                target,
+                query,
+                max_payload,
+                context,
+                dialer,
                 failure_phase,
             )
             .await?
@@ -4238,7 +4245,7 @@ async fn exchange_udp_candidate(
                 target,
                 context.bootstrap_dns_resolver(),
                 context.bootstrap_dns_resolver(),
-                &context.transport_dialer,
+                dialer,
                 [0; 8],
             )
             .await?;
@@ -4452,19 +4459,18 @@ impl ProxiedQuerySocket {
 
 async fn exchange_udp_vless(
     outbound: &VlessTcpOutbound,
-    proxy: Option<&TcpOutbound>,
     target: &Target,
     query: &[u8],
     max_payload: usize,
     context: &TunRuntimeContext,
+    dialer: &TransportDialer,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
-    let (stream, framing) = crate::outbound::open_vless_udp_stream_with_proxy(
+    let (stream, framing) = open_vless_udp_stream_with_resolver_dialer_and_options(
         outbound,
-        proxy,
         target,
         context.bootstrap_dns_resolver(),
-        &context.transport_dialer,
+        dialer,
         VlessUdpOpenOptions::default(),
     )
     .await?;

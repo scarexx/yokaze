@@ -83,10 +83,6 @@ impl Runtime {
     pub(super) fn pools_tcp(&self) -> bool {
         self.tcp.is_some()
     }
-    /// Whether UDP flows have an active Mux.Cool pool available.
-    pub(super) fn pools_udp(&self) -> bool {
-        self.options.xudp_concurrency >= 0 && (self.udp.is_some() || self.tcp.is_some())
-    }
     pub(super) fn pool(&self, target: &Target) -> Result<Option<&Pool>, CoreError> {
         if target.network == RoutingNetwork::Tcp {
             return Ok(self.tcp.as_ref());

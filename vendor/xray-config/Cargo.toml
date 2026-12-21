@@ -1,0 +1,25 @@
+[package]
+name = "xray-config"
+version = "0.11.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MPL-2.0"
+repository = "https://github.com/aimalygin/xray-rust"
+publish = false
+description = "Bounded Xray JSON and geodata parser for xray-rust"
+
+[dependencies]
+base64 = "0.23.1"
+libc = "0.2"
+num-bigint = { version = "0.4.6", default-features = false, features = ["std"] }
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+thiserror = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+xray-routing = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-proxy = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-utls = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+xray-vless-encryption = { git = "https://github.com/aimalygin/xray-rust.git", rev = "fbe58be6056c8ab8417e651dd7fef9e4ffdfbbbb" }
+zeroize = "1"

@@ -878,24 +878,46 @@ impl RoutedDnsQueryTransport {
                 .map_err(io::Error::other)?,
         };
 
-        let outbound = match outbound.into_vless_native_udp(&target) {
-            Ok((outbound, proxy)) => {
+        // A chain's outbound opens through its hops.
+        let (outbound, chained) = outbound
+            .into_flow(
+                &target,
+                self.bootstrap_resolver.as_ref(),
+                self.transport_dialer.as_ref(),
+                None,
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let dialer = chained.as_ref().unwrap_or(self.transport_dialer.as_ref());
+
+        match outbound {
+            UdpOutbound::Freedom(freedom) => {
+                let server = self.resolved_server(server).await?;
+                let _udp_exchange_permit = self.direct_executor.try_reserve_udp_exchange()?;
+                // The query socket takes freedom's socket options, as the
+                // socket Xray-core's freedom dials for it does.
+                let dialer = freedom.dialer(&self.transport_dialer);
+                if freedom.has_udp_masks() {
+                    return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
+                }
+                exchange_freedom_udp(server, query, dialer.socket_protector(), true).await
+            }
+            UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&target) => {
                 if server_socket_has_nonzero_scope(server) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "scoped ipv6 dns server cannot be encoded in a vless target",
                     ));
                 }
-                let (mut stream, framing) = crate::outbound::open_vless_udp_stream_with_proxy(
-                    &outbound,
-                    proxy.as_deref(),
-                    &target,
-                    self.bootstrap_resolver.as_ref(),
-                    self.transport_dialer.as_ref(),
-                    crate::outbound::VlessUdpOpenOptions::default(),
-                )
-                .await
-                .map_err(io::Error::other)?;
+                let (mut stream, framing) =
+                    crate::outbound::open_vless_udp_stream_with_resolver_and_dialer(
+                        &outbound,
+                        &target,
+                        self.bootstrap_resolver.as_ref(),
+                        dialer,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
                 let frame = match framing {
                     VlessUdpFraming::LengthPrefixed => {
                         encode_udp_packet(query).map_err(io::Error::other)?
@@ -916,21 +938,6 @@ impl RoutedDnsQueryTransport {
                     }
                 }
             }
-            Err(outbound) => outbound,
-        };
-
-        match outbound {
-            UdpOutbound::Freedom(freedom) => {
-                let server = self.resolved_server(server).await?;
-                let _udp_exchange_permit = self.direct_executor.try_reserve_udp_exchange()?;
-                // The query socket takes freedom's socket options, as the
-                // socket Xray-core's freedom dials for it does.
-                let dialer = freedom.dialer(&self.transport_dialer);
-                if freedom.has_udp_masks() {
-                    return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
-                }
-                exchange_freedom_udp(server, query, dialer.socket_protector(), true).await
-            }
             // Connection-oriented outbounds, and VLESS flows its Mux pool owns.
             outbound => {
                 if server_socket_has_nonzero_scope(server) {
@@ -943,7 +950,7 @@ impl RoutedDnsQueryTransport {
                     &target,
                     self.bootstrap_resolver.as_ref(),
                     self.bootstrap_resolver.as_ref(),
-                    self.transport_dialer.as_ref(),
+                    dialer,
                     [0; 8],
                 )
                 .await

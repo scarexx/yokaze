@@ -11,6 +11,7 @@ members = [
 ]
 resolver = "3"
 exclude = [
+    "vendor/xray-config",
     "vendor/xray-core-rs",
     "vendor/xray-transport",
     "vendor/shaped-rustls",
@@ -36,6 +37,7 @@ debug = 0
 shaped-rustls = { path = "vendor/shaped-rustls" }
 
 [patch."https://github.com/aimalygin/xray-rust.git"]
+xray-config = { path = "vendor/xray-config" }
 xray-core-rs = { path = "vendor/xray-core-rs" }
 xray-transport = { path = "vendor/xray-transport" }
 xray-proxy = { path = "vendor/xray-proxy" }

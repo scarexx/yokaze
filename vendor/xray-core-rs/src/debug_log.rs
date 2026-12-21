@@ -35,7 +35,7 @@ pub(crate) fn tcp_outbound_label(outbound: &TcpOutbound) -> &'static str {
 }
 
 pub(crate) fn udp_outbound_label(outbound: &UdpOutbound) -> &'static str {
-    match outbound.primary() {
+    match outbound {
         UdpOutbound::Freedom(_) => "freedom",
         UdpOutbound::Vless(_) => "vless",
         UdpOutbound::Trojan(_) => "trojan",
@@ -46,7 +46,7 @@ pub(crate) fn udp_outbound_label(outbound: &UdpOutbound) -> &'static str {
         UdpOutbound::Wireguard(_) => "wireguard",
         UdpOutbound::Masque(_) => "masque",
         UdpOutbound::External(outbound) => outbound.protocol_label(),
-        UdpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
+        UdpOutbound::Chained { outbound, .. } => udp_outbound_label(outbound),
     }
 }
 
