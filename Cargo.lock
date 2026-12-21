@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "cdn-lab"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "axum",
  "clap",
@@ -7109,11 +7109,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-driver-contract"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 
 [[package]]
 name = "vpn-gui"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "clap",
  "embed-resource",
@@ -7136,7 +7136,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-host"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "async-trait",
  "blake2 0.10.6",
@@ -7174,7 +7174,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-ipc"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -7184,7 +7184,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-subscription"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "base64 0.22.1",
  "meow-common",
@@ -7202,7 +7202,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-updater"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "reqwest",
  "ring",
@@ -7217,7 +7217,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-vless"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
