@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,6 +34,14 @@ use windows_service::{
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
 };
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
+    Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_ALWAYS, WriteFile,
+    },
+    System::Threading::GetCurrentProcessId,
+};
 #[cfg(feature = "experimental-wfp-redirect")]
 use {
     crate::redirect::RedirectListener,
@@ -49,6 +58,8 @@ const MAX_CRASH_LOG_BYTES: u64 = 64 * 1024;
 const MAX_CRASH_MSG_CHARS: usize = 160;
 static SCM_OPTIONS: OnceLock<Args> = OnceLock::new();
 static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+static SEH_CRASH_PATH: OnceLock<Vec<u16>> = OnceLock::new();
+static SEH_FALLBACK_CRASH_PATH: OnceLock<Vec<u16>> = OnceLock::new();
 static POWER_RESUME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn power_resume_generation() -> u64 {
@@ -220,6 +231,7 @@ unsafe extern "system" {
         module: *mut *mut std::ffi::c_void,
     ) -> i32;
     fn GetModuleFileNameW(module: *mut std::ffi::c_void, filename: *mut u16, size: u32) -> u32;
+    fn GetSystemTimeAsFileTime(filetime: *mut FILETIME);
 }
 
 unsafe fn read_u32_at(base: *const u8, offset: usize) -> u32 {
@@ -230,12 +242,252 @@ unsafe fn read_u64_at(base: *const u8, offset: usize) -> u64 {
     unsafe { std::ptr::read_unaligned(base.add(offset).cast::<u64>()) }
 }
 
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[cfg(test)]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.len < N {
+            self.buf[self.len] = byte;
+            self.len += 1;
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let remaining = N.saturating_sub(self.len);
+        if remaining == 0 {
+            return;
+        }
+        let bytes = s.as_bytes();
+        let mut copy_len = bytes.len().min(remaining);
+        while copy_len > 0 && !s.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
+        if copy_len > 0 {
+            self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
+            self.len += copy_len;
+        }
+    }
+
+    fn push_u64(&mut self, mut value: u64) {
+        if value == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        let mut digits = [0u8; 20];
+        let mut idx = digits.len();
+        while value > 0 {
+            idx -= 1;
+            digits[idx] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        let slice = &digits[idx..];
+        let copy_len = slice.len().min(N.saturating_sub(self.len));
+        if copy_len > 0 {
+            self.buf[self.len..self.len + copy_len].copy_from_slice(&slice[..copy_len]);
+            self.len += copy_len;
+        }
+    }
+
+    fn push_u32(&mut self, value: u32) {
+        self.push_u64(u64::from(value));
+    }
+
+    fn push_hex_u64(&mut self, mut value: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if value == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        let mut digits = [0u8; 16];
+        let mut idx = digits.len();
+        while value > 0 {
+            idx -= 1;
+            digits[idx] = HEX[(value & 0xf) as usize];
+            value >>= 4;
+        }
+        let slice = &digits[idx..];
+        let copy_len = slice.len().min(N.saturating_sub(self.len));
+        if copy_len > 0 {
+            self.buf[self.len..self.len + copy_len].copy_from_slice(&slice[..copy_len]);
+            self.len += copy_len;
+        }
+    }
+
+    fn push_hex_u32_padded(&mut self, value: u32) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut digits = [0u8; 8];
+        let mut i = 0;
+        while i < 8 {
+            let shift = (7 - i) * 4;
+            digits[i] = HEX[((value >> shift) & 0xf) as usize];
+            i += 1;
+        }
+        let copy_len = digits.len().min(N.saturating_sub(self.len));
+        if copy_len > 0 {
+            self.buf[self.len..self.len + copy_len].copy_from_slice(&digits[..copy_len]);
+            self.len += copy_len;
+        }
+    }
+
+    fn push_utf16_ascii_lossy(&mut self, units: &[u16]) {
+        for &unit in units {
+            if self.len >= N {
+                break;
+            }
+            let byte = if (0x20..=0x7e).contains(&unit) {
+                unit as u8
+            } else {
+                b'?'
+            };
+            self.push_byte(byte);
+        }
+    }
+}
+
+fn utf16_basename(path: &[u16]) -> &[u16] {
+    let mut start = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == u16::from(b'\\') || path[i] == u16::from(b'/') {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    &path[start..]
+}
+
+struct SehRegisters {
+    rip: u64,
+    rsp: u64,
+    rbp: u64,
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    r8: u64,
+    r9: u64,
+}
+
+struct SehExceptionInfo<'a> {
+    ts: u64,
+    pid: u32,
+    code: u32,
+    module_path: Option<&'a [u16]>,
+    rva: u64,
+    addr: u64,
+    info0: u64,
+    info1: u64,
+    stage: &'a str,
+    regs: Option<SehRegisters>,
+}
+
+fn format_seh_crash_line<const N: usize>(out: &mut StackBuf<N>, info: &SehExceptionInfo<'_>) {
+    out.push_str("ts=");
+    out.push_u64(info.ts);
+    out.push_str(" pid=");
+    out.push_u32(info.pid);
+    out.push_str(" seh code=0x");
+    out.push_hex_u32_padded(info.code);
+    out.push_str(" loc=");
+    if let Some(path) = info.module_path {
+        let base = utf16_basename(path);
+        if base.is_empty() {
+            out.push_str("module");
+        } else {
+            out.push_utf16_ascii_lossy(base);
+        }
+        out.push_str("+0x");
+        out.push_hex_u64(info.rva);
+    } else {
+        out.push_str("unknown");
+    }
+    out.push_str(" addr=0x");
+    out.push_hex_u64(info.addr);
+    out.push_str(" op=");
+    out.push_u64(info.info0);
+    out.push_str(" target=0x");
+    out.push_hex_u64(info.info1);
+    out.push_str(" stage=");
+    out.push_str(info.stage);
+    if let Some(r) = &info.regs {
+        out.push_str(" rip=0x");
+        out.push_hex_u64(r.rip);
+        out.push_str(" rsp=0x");
+        out.push_hex_u64(r.rsp);
+        out.push_str(" rbp=0x");
+        out.push_hex_u64(r.rbp);
+        out.push_str(" rax=0x");
+        out.push_hex_u64(r.rax);
+        out.push_str(" rbx=0x");
+        out.push_hex_u64(r.rbx);
+        out.push_str(" rcx=0x");
+        out.push_hex_u64(r.rcx);
+        out.push_str(" rdx=0x");
+        out.push_hex_u64(r.rdx);
+        out.push_str(" rsi=0x");
+        out.push_hex_u64(r.rsi);
+        out.push_str(" rdi=0x");
+        out.push_hex_u64(r.rdi);
+        out.push_str(" r8=0x");
+        out.push_hex_u64(r.r8);
+        out.push_str(" r9=0x");
+        out.push_hex_u64(r.r9);
+    }
+    if out.len < N {
+        out.push_byte(b'\n');
+    } else if N > 0 {
+        out.buf[N - 1] = b'\n';
+    }
+}
+
+fn encode_wide_nul(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn ensure_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+}
+
+fn set_crash_dir(dir: PathBuf) {
+    let path = dir.join("last-crash.txt");
+    if CRASH_DIR.set(dir).is_ok() {
+        ensure_parent_dir(&path);
+        let _ = SEH_CRASH_PATH.set(encode_wide_nul(&path));
+    }
+}
+
 unsafe extern "system" fn seh_unhandled_exception_filter(
     pointers: *const ExceptionPointers,
 ) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
     if pointers.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -262,8 +514,9 @@ unsafe extern "system" fn seh_unhandled_exception_filter(
     };
 
     let mut module_handle: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut module_desc = String::from("unknown");
-    if unsafe {
+    let mut mod_buf = [0u16; 260];
+    let mut rva = 0u64;
+    let module_path = if unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             addr as *const std::ffi::c_void,
@@ -272,58 +525,102 @@ unsafe extern "system" fn seh_unhandled_exception_filter(
     } != 0
         && !module_handle.is_null()
     {
-        let rva = addr.saturating_sub(module_handle as usize as u64);
-        let mut buf = [0u16; 260];
-        let len = unsafe { GetModuleFileNameW(module_handle, buf.as_mut_ptr(), buf.len() as u32) };
-        let base_name = if len > 0 {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("module")
-                .to_owned()
-        } else {
-            "module".to_owned()
+        rva = addr.saturating_sub(module_handle as usize as u64);
+        let len = unsafe {
+            GetModuleFileNameW(module_handle, mod_buf.as_mut_ptr(), mod_buf.len() as u32)
         };
-        module_desc = format!("{base_name}+0x{rva:x}");
-    }
-
-    let regs = if cfg!(target_arch = "x86_64") && !ctx.is_null() {
-        let rax = unsafe { read_u64_at(ctx, 120) };
-        let rcx = unsafe { read_u64_at(ctx, 128) };
-        let rdx = unsafe { read_u64_at(ctx, 136) };
-        let rbx = unsafe { read_u64_at(ctx, 144) };
-        let rsp = unsafe { read_u64_at(ctx, 152) };
-        let rbp = unsafe { read_u64_at(ctx, 160) };
-        let rsi = unsafe { read_u64_at(ctx, 168) };
-        let rdi = unsafe { read_u64_at(ctx, 176) };
-        let r8 = unsafe { read_u64_at(ctx, 184) };
-        let r9 = unsafe { read_u64_at(ctx, 192) };
-        let rip = unsafe { read_u64_at(ctx, 248) };
-        format!(
-            " rip=0x{rip:x} rsp=0x{rsp:x} rbp=0x{rbp:x} rax=0x{rax:x} rbx=0x{rbx:x} rcx=0x{rcx:x} rdx=0x{rdx:x} rsi=0x{rsi:x} rdi=0x{rdi:x} r8=0x{r8:x} r9=0x{r9:x}"
-        )
+        let clamped = (len as usize).min(mod_buf.len());
+        Some(&mod_buf[..clamped])
     } else {
-        String::new()
+        None
     };
 
-    let stage = current_connect_stage();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let detail = format!(
-        "seh code=0x{code:08x} loc={module_desc} addr=0x{addr:x} op={info0} target=0x{info1:x} stage={stage}{regs}"
-    );
-    let line = format!("ts={ts} pid={pid} {detail}");
-    if let Some(path) = crash_log_path() {
-        write_crash_breadcrumb(&path, &line);
+    let regs = if cfg!(target_arch = "x86_64") && !ctx.is_null() {
+        Some(SehRegisters {
+            rax: unsafe { read_u64_at(ctx, 120) },
+            rcx: unsafe { read_u64_at(ctx, 128) },
+            rdx: unsafe { read_u64_at(ctx, 136) },
+            rbx: unsafe { read_u64_at(ctx, 144) },
+            rsp: unsafe { read_u64_at(ctx, 152) },
+            rbp: unsafe { read_u64_at(ctx, 160) },
+            rsi: unsafe { read_u64_at(ctx, 168) },
+            rdi: unsafe { read_u64_at(ctx, 176) },
+            r8: unsafe { read_u64_at(ctx, 184) },
+            r9: unsafe { read_u64_at(ctx, 192) },
+            rip: unsafe { read_u64_at(ctx, 248) },
+        })
+    } else {
+        None
+    };
+
+    let mut ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    unsafe {
+        GetSystemTimeAsFileTime(&mut ft);
     }
-    crate::network::write_service_log("seh_crash", &detail);
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let ts = ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000_000;
+    let pid = unsafe { GetCurrentProcessId() };
+    let stage = current_connect_stage();
+
+    let mut line = StackBuf::<768>::new();
+    format_seh_crash_line(
+        &mut line,
+        &SehExceptionInfo {
+            ts,
+            pid,
+            code,
+            module_path,
+            rva,
+            addr,
+            info0,
+            info1,
+            stage,
+            regs,
+        },
+    );
+
+    // Zero-allocation, lock-free direct append to the pre-computed crash path.
+    if let Some(path) = SEH_CRASH_PATH
+        .get()
+        .or_else(|| SEH_FALLBACK_CRASH_PATH.get())
+    {
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            let bytes = line.as_bytes();
+            let mut written = 0u32;
+            unsafe {
+                WriteFile(
+                    handle,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+                CloseHandle(handle);
+            }
+        }
+    }
     EXCEPTION_CONTINUE_SEARCH
 }
 
 fn install_seh_crash_handler() {
+    if let Some(path) = crash_log_path() {
+        ensure_parent_dir(&path);
+        let _ = SEH_FALLBACK_CRASH_PATH.set(encode_wide_nul(&path));
+    }
     unsafe {
         SetUnhandledExceptionFilter(Some(seh_unhandled_exception_filter));
     }
@@ -346,11 +643,7 @@ fn crash_log_path() -> Option<PathBuf> {
 }
 
 fn write_crash_breadcrumb(path: &Path, line: &str) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
+    ensure_parent_dir(path);
     let truncate = fs::metadata(path)
         .map(|meta| meta.len() >= MAX_CRASH_LOG_BYTES)
         .unwrap_or(false);
@@ -472,7 +765,7 @@ where
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
     {
-        let _ = CRASH_DIR.set(dir.to_path_buf());
+        set_crash_dir(dir.to_path_buf());
     }
     if let Some(path) = &args.verify_wintun {
         verify_wintun(path)?;
@@ -1169,5 +1462,127 @@ mod tests {
         stop_tx.send_replace(true);
         drop(active_subs);
         let _ = server.await.unwrap();
+    }
+
+    #[test]
+    fn stack_buf_formats_seh_crash_line_and_truncates_safely() {
+        let mod_path: Vec<u16> = "C:\\Program Files\\Yokaze\\yokaze-service.exe"
+            .encode_utf16()
+            .collect();
+        let mut full = StackBuf::<768>::new();
+        format_seh_crash_line(
+            &mut full,
+            &SehExceptionInfo {
+                ts: 1_760_000_000,
+                pid: 4242,
+                code: 0xc000_0005,
+                module_path: Some(&mod_path),
+                rva: 0x1a2b,
+                addr: 0x0000_7ff7_0000_1a2b,
+                info0: 1,
+                info1: 0xdead_beef,
+                stage: "bridge_start",
+                regs: Some(SehRegisters {
+                    rip: 0x7ff7_0000_1a2b,
+                    rsp: 0x0010_ff00,
+                    rbp: 0x0010_ff80,
+                    rax: 0,
+                    rbx: 0x11,
+                    rcx: 0x22,
+                    rdx: 0x33,
+                    rsi: 0x44,
+                    rdi: 0x55,
+                    r8: 0x66,
+                    r9: 0x77,
+                }),
+            },
+        );
+        let text = full.as_str();
+        assert_eq!(
+            text,
+            "ts=1760000000 pid=4242 seh code=0xc0000005 loc=yokaze-service.exe+0x1a2b \
+             addr=0x7ff700001a2b op=1 target=0xdeadbeef stage=bridge_start \
+             rip=0x7ff700001a2b rsp=0x10ff00 rbp=0x10ff80 rax=0x0 rbx=0x11 \
+             rcx=0x22 rdx=0x33 rsi=0x44 rdi=0x55 r8=0x66 r9=0x77\n"
+        );
+
+        // Unknown / empty / non-ASCII module paths format cleanly without control chars.
+        let mut unknown = StackBuf::<256>::new();
+        format_seh_crash_line(
+            &mut unknown,
+            &SehExceptionInfo {
+                ts: 0,
+                pid: 0,
+                code: 0x0000_00ab,
+                module_path: None,
+                rva: 0,
+                addr: 0,
+                info0: 0,
+                info1: 0,
+                stage: "idle",
+                regs: None,
+            },
+        );
+        assert_eq!(
+            unknown.as_str(),
+            "ts=0 pid=0 seh code=0x000000ab loc=unknown addr=0x0 op=0 target=0x0 stage=idle\n"
+        );
+
+        let weird_mod: Vec<u16> = vec![
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'/'),
+            u16::from(b'a'),
+            0x000a,
+            0x0416,
+            u16::from(b'z'),
+        ];
+        let mut scrubbed = StackBuf::<256>::new();
+        format_seh_crash_line(
+            &mut scrubbed,
+            &SehExceptionInfo {
+                ts: 1,
+                pid: 2,
+                code: 1,
+                module_path: Some(&weird_mod),
+                rva: 0x10,
+                addr: 0x20,
+                info0: 0,
+                info1: 0,
+                stage: "idle",
+                regs: None,
+            },
+        );
+        assert!(scrubbed.as_str().contains("loc=a??z+0x10"));
+        assert_eq!(scrubbed.as_str().matches('\n').count(), 1);
+
+        // Tiny buffers truncate cleanly without panicking and preserve UTF-8 + trailing LF.
+        let mut tiny = StackBuf::<32>::new();
+        format_seh_crash_line(
+            &mut tiny,
+            &SehExceptionInfo {
+                ts: 1_760_000_000,
+                pid: 4242,
+                code: 0xc000_0005,
+                module_path: Some(&mod_path),
+                rva: 0x1a2b,
+                addr: 0x7ff7_0000_1a2b,
+                info0: 1,
+                info1: 0xdead_beef,
+                stage: "bridge_start",
+                regs: None,
+            },
+        );
+        assert_eq!(tiny.as_bytes().len(), 32);
+        assert!(tiny.as_str().ends_with('\n'));
+        assert!(tiny.as_str().starts_with("ts=1760000000 pid=4242 seh "));
+
+        let mut zero = StackBuf::<0>::new();
+        zero.push_str("anything");
+        zero.push_u32(u32::MAX);
+        zero.push_hex_u64(u64::MAX);
+        zero.push_hex_u32_padded(0x1234_5678);
+        zero.push_utf16_ascii_lossy(&mod_path);
+        assert!(zero.as_bytes().is_empty());
     }
 }

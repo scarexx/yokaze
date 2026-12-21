@@ -21,6 +21,14 @@ pub(super) mod persistent;
 
 const SUBLAYER: GUID = GUID::from_u128(0x71a1b50c_3441_4eee_bcd4_f13713d20002);
 const FULL_TUN_SUBLAYER: GUID = GUID::from_u128(0x9b4c7a12_63d8_4f20_a191_77e04d5c8e31);
+const APP_GUARD_SUBLAYER_WEIGHT: u16 = 0x200;
+const FULL_TUN_SUBLAYER_WEIGHT: u16 = 0x200;
+const APP_GUARD_LAYERS: [GUID; 4] = [
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+];
 
 /// Dynamic filters are scoped to this BFE session and to the named apps.
 pub struct AppGuard(HANDLE);
@@ -61,73 +69,94 @@ impl AppGuard {
                 name: windows_sys::core::w!("Yokaze app guard").cast_mut(),
                 description: null_mut(),
             },
-            weight: 0x100,
+            weight: APP_GUARD_SUBLAYER_WEIGHT,
             ..Default::default()
         };
         status(unsafe { FwpmSubLayerAdd0(self.0, &sublayer, null_mut()) })?;
         for path in apps {
-            if !path.is_absolute() || !path.is_file() {
-                return Err(io::Error::other(
-                    "WFP application path must be an existing absolute file",
-                ));
-            }
-            let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-            let mut blob = null_mut();
-            status(unsafe { FwpmGetAppIdFromFileName0(wide.as_ptr(), &mut blob) })?;
-            let app = AppId(blob);
-            let mut conditions = [
-                FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_BYTE_BLOB_TYPE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app.0 },
-                    },
-                },
-                FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
-                    matchType: FWP_MATCH_NOT_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT64,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
-                    },
-                },
-                FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_FLAGS,
-                    matchType: FWP_MATCH_FLAGS_NONE_SET,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT32,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-                        },
-                    },
-                },
-            ];
-            for layer in [
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            ] {
-                let filter = FWPM_FILTER0 {
-                    displayData: FWPM_DISPLAY_DATA0 {
-                        name: windows_sys::core::w!("Yokaze block outside tunnel").cast_mut(),
-                        description: null_mut(),
-                    },
-                    layerKey: layer,
-                    subLayerKey: SUBLAYER,
-                    numFilterConditions: conditions.len() as u32,
-                    filterCondition: conditions.as_mut_ptr(),
-                    action: FWPM_ACTION0 {
-                        r#type: FWP_ACTION_BLOCK,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                // SAFETY: The filter, its conditions and borrowed values live across the synchronous call.
-                status(unsafe { FwpmFilterAdd0(self.0, &filter, null_mut(), null_mut()) })?;
+            let app = app_id_from_path(path)?;
+            for layer in APP_GUARD_LAYERS {
+                for permit in [true, false] {
+                    with_app_guard_filter(app.0, &mut luid, layer, permit, |filter| {
+                        // SAFETY: The filter, its conditions and borrowed values live across the synchronous call.
+                        status(unsafe { FwpmFilterAdd0(self.0, filter, null_mut(), null_mut()) })
+                    })?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn with_app_guard_filter<T>(
+    app: *mut FWP_BYTE_BLOB,
+    luid: &mut u64,
+    layer: GUID,
+    permit: bool,
+    run: impl FnOnce(&FWPM_FILTER0) -> T,
+) -> T {
+    let mut conditions = [
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app },
+            },
+        },
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+            matchType: if permit {
+                FWP_MATCH_EQUAL
+            } else {
+                FWP_MATCH_NOT_EQUAL
+            },
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint64: luid },
+            },
+        },
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_FLAGS,
+            matchType: FWP_MATCH_FLAGS_NONE_SET,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                },
+            },
+        },
+    ];
+    let filter = FWPM_FILTER0 {
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: if permit {
+                windows_sys::core::w!("Yokaze permit inside tunnel").cast_mut()
+            } else {
+                windows_sys::core::w!("Yokaze block outside tunnel").cast_mut()
+            },
+            description: null_mut(),
+        },
+        layerKey: layer,
+        subLayerKey: SUBLAYER,
+        weight: FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 {
+                uint8: if permit { 15 } else { 0 },
+            },
+        },
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: conditions.as_mut_ptr(),
+        action: FWPM_ACTION0 {
+            r#type: if permit {
+                FWP_ACTION_PERMIT
+            } else {
+                FWP_ACTION_BLOCK
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    run(&filter)
 }
 
 impl Drop for AppGuard {
@@ -202,7 +231,7 @@ impl FullTunLeakGuard {
                 name: windows_sys::core::w!("Yokaze Full TUN leak guard").cast_mut(),
                 description: null_mut(),
             },
-            weight: 0x200,
+            weight: FULL_TUN_SUBLAYER_WEIGHT,
             ..Default::default()
         };
         status(unsafe { FwpmSubLayerAdd0(self.engine, &sublayer, null_mut()) })?;
@@ -540,5 +569,62 @@ mod tests {
         let link_local = v6_addr_mask(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
         assert_eq!(link_local.prefixLength, 10);
         assert_eq!(&link_local.addr[..2], &[0xfe, 0x80]);
+    }
+
+    fn guid_tuple(guid: GUID) -> (u32, u16, u16, [u8; 8]) {
+        (guid.data1, guid.data2, guid.data3, guid.data4)
+    }
+
+    #[test]
+    fn app_guard_covers_connect_and_recv_accept_layers_at_full_tun_weight() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(APP_GUARD_SUBLAYER_WEIGHT, 0x200);
+        assert_eq!(APP_GUARD_SUBLAYER_WEIGHT, FULL_TUN_SUBLAYER_WEIGHT);
+        assert_ne!(guid_tuple(SUBLAYER), guid_tuple(FULL_TUN_SUBLAYER));
+
+        let unique_layers: BTreeSet<_> = APP_GUARD_LAYERS.into_iter().map(guid_tuple).collect();
+        assert_eq!(unique_layers.len(), 4);
+        assert!(unique_layers.contains(&guid_tuple(FWPM_LAYER_ALE_AUTH_CONNECT_V4)));
+        assert!(unique_layers.contains(&guid_tuple(FWPM_LAYER_ALE_AUTH_CONNECT_V6)));
+        assert!(unique_layers.contains(&guid_tuple(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)));
+        assert!(unique_layers.contains(&guid_tuple(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6)));
+
+        let mut app_id = [1u8, 2, 3, 4];
+        let mut blob = FWP_BYTE_BLOB {
+            size: app_id.len() as u32,
+            data: app_id.as_mut_ptr(),
+        };
+        let mut luid = 42u64;
+        for layer in APP_GUARD_LAYERS {
+            with_app_guard_filter(&mut blob, &mut luid, layer, true, |permit| {
+                assert_eq!(guid_tuple(permit.layerKey), guid_tuple(layer));
+                assert_eq!(guid_tuple(permit.subLayerKey), guid_tuple(SUBLAYER));
+                assert_eq!(permit.action.r#type, FWP_ACTION_PERMIT);
+                assert_eq!(permit.weight.r#type, FWP_UINT8);
+                assert_eq!(unsafe { permit.weight.Anonymous.uint8 }, 15);
+                assert_eq!(permit.numFilterConditions, 3);
+                let conds = unsafe { std::slice::from_raw_parts(permit.filterCondition, 3) };
+                assert_eq!(
+                    guid_tuple(conds[1].fieldKey),
+                    guid_tuple(FWPM_CONDITION_IP_LOCAL_INTERFACE)
+                );
+                assert_eq!(conds[1].matchType, FWP_MATCH_EQUAL);
+            });
+            with_app_guard_filter(&mut blob, &mut luid, layer, false, |block| {
+                assert_eq!(guid_tuple(block.layerKey), guid_tuple(layer));
+                assert_eq!(guid_tuple(block.subLayerKey), guid_tuple(SUBLAYER));
+                assert_eq!(block.action.r#type, FWP_ACTION_BLOCK);
+                assert_eq!(block.weight.r#type, FWP_UINT8);
+                assert_eq!(unsafe { block.weight.Anonymous.uint8 }, 0);
+                assert_eq!(block.numFilterConditions, 3);
+                let conds = unsafe { std::slice::from_raw_parts(block.filterCondition, 3) };
+                assert_eq!(
+                    guid_tuple(conds[1].fieldKey),
+                    guid_tuple(FWPM_CONDITION_IP_LOCAL_INTERFACE)
+                );
+                assert_eq!(conds[1].matchType, FWP_MATCH_NOT_EQUAL);
+            });
+        }
     }
 }
