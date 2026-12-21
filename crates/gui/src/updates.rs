@@ -195,6 +195,8 @@ pub(super) struct UpdateView {
     waiting: Option<u64>,
     confirmation: Option<PendingInstall>,
     auto_install_when_ready: bool,
+    pub(super) install_after_vpn_disconnect: bool,
+    dismissed_banner_version: Option<String>,
     auto_relaunch_attempted: bool,
     action_rejected: bool,
     device_expires_at: Option<Instant>,
@@ -333,6 +335,8 @@ impl UpdateView {
             waiting: None,
             confirmation: None,
             auto_install_when_ready: false,
+            install_after_vpn_disconnect: false,
+            dismissed_banner_version: None,
             auto_relaunch_attempted: false,
             action_rejected: false,
             device_expires_at,
@@ -411,6 +415,23 @@ impl UpdateView {
         ) {
             self.auto_install_when_ready = false;
         }
+        if !matches!(
+            snapshot.state,
+            UpdateState::Ready | UpdateState::DeferredVpn
+        ) {
+            self.install_after_vpn_disconnect = false;
+        }
+        if matches!(
+            snapshot.state,
+            UpdateState::Cancelled
+                | UpdateState::RolledBack
+                | UpdateState::NetworkError
+                | UpdateState::SignatureError
+                | UpdateState::NoSpace
+                | UpdateState::AuthRequired
+        ) {
+            crate::update_apply::clear_reconnect_after_update_marker();
+        }
         if snapshot.state != UpdateState::Installed {
             self.auto_relaunch_attempted = false;
         }
@@ -420,7 +441,10 @@ impl UpdateView {
     fn take_auto_install_if_ready(&mut self) -> bool {
         if self.auto_install_when_ready
             && self.waiting.is_none()
-            && self.snapshot.state == UpdateState::Ready
+            && matches!(
+                self.snapshot.state,
+                UpdateState::Ready | UpdateState::DeferredVpn
+            )
             && installable(&self.snapshot)
             && self.snapshot.allows(&UpdateCommand::Install)
         {
@@ -484,9 +508,33 @@ impl Ui {
         }
         if matches!(command, UpdateCommand::Cancel) {
             self.update_view.auto_install_when_ready = false;
+            self.update_view.install_after_vpn_disconnect = false;
+            crate::update_apply::clear_reconnect_after_update_marker();
         }
         if let Some(sender) = &self.update_requests {
             self.update_view.request(sender, command);
+        }
+    }
+
+    fn vpn_active_for_update(&self) -> bool {
+        self.online()
+            || self.is_connecting()
+            || self.status.as_ref().is_some_and(|s| {
+                matches!(
+                    s.network,
+                    NetworkState::Connected | NetworkState::Connecting | NetworkState::Stopping
+                )
+            })
+    }
+
+    pub(super) fn updater_one_click(&mut self) {
+        self.update_view.dismissed_banner_version = None;
+        if self.updater_action(&UpdateCommand::Download) {
+            self.updater_download_and_install();
+        } else if self.updater_action(&UpdateCommand::Install)
+            && installable(&self.update_view.snapshot)
+        {
+            self.updater_install_now();
         }
     }
 
@@ -495,6 +543,7 @@ impl Ui {
             return;
         }
         self.update_view.auto_install_when_ready = true;
+        self.update_view.dismissed_banner_version = None;
         if let Some(sender) = &self.update_requests {
             self.update_view.request(sender, UpdateCommand::Download);
         }
@@ -502,8 +551,46 @@ impl Ui {
 
     fn updater_install_now(&mut self) {
         self.update_view.auto_install_when_ready = false;
+        if !self.updater_action(&UpdateCommand::Install) || !installable(&self.update_view.snapshot)
+        {
+            return;
+        }
+        if self.vpn_active_for_update() {
+            // User explicitly clicked 1-click Update while VPN is active:
+            // save a short-lived auto-reconnect marker, cleanly disconnect VPN,
+            // and let `continue_update_after_vpn_disconnect` start Install as soon
+            // as the service confirms `NetworkState::Disconnected`.
+            crate::update_apply::write_reconnect_after_update_marker();
+            self.update_view.install_after_vpn_disconnect = true;
+            self.send(Job::Control(Control::Disconnect));
+            return;
+        }
+        self.updater_install_confirmed_disconnected();
+    }
+
+    fn updater_install_confirmed_disconnected(&mut self) {
+        self.update_view.install_after_vpn_disconnect = false;
         self.update_view.confirmation = PendingInstall::new(&self.update_view.snapshot);
         self.updater_install();
+    }
+
+    pub(super) fn continue_update_after_vpn_disconnect(&mut self) {
+        if !self.update_view.install_after_vpn_disconnect || self.busy {
+            return;
+        }
+        match self.status.as_ref() {
+            Some(st) if st.rollback_pending => {
+                self.update_view.install_after_vpn_disconnect = false;
+                crate::update_apply::clear_reconnect_after_update_marker();
+            }
+            Some(st) if st.network == NetworkState::Disconnected => {
+                self.updater_install_confirmed_disconnected();
+            }
+            None => {
+                self.updater_install_confirmed_disconnected();
+            }
+            _ => {}
+        }
     }
 
     fn updater_install(&mut self) {
@@ -586,12 +673,15 @@ impl Ui {
                 |ui, _| ui.updater_download_and_install(),
             ));
         }
-        if self.updater_action(&UpdateCommand::Install) && installable(s) {
+        if self.updater_action(&UpdateCommand::Install)
+            && installable(s)
+            && !self.update_view.install_after_vpn_disconnect
+        {
             present = true;
             actions = actions.child(button(
                 cx,
                 "update-install",
-                self.t("Установить и перезапустить", "Install & restart"),
+                self.t("Обновить", "Update"),
                 true,
                 |ui, _| ui.updater_install_now(),
             ));
@@ -690,6 +780,185 @@ impl Ui {
 }
 
 impl Ui {
+    /// Compact floating bottom-right update toast with a single 1-click "Обновить" action
+    /// (works even while VPN is connected) and live download/disconnect/install progress.
+    pub(super) fn floating_update_toast(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.readonly || self.update_view.preview {
+            return None;
+        }
+        // Avoid duplicating the same CTA when the user is already viewing Settings -> Updates.
+        if self.page == 6 && self.settings_sub == 4 {
+            return None;
+        }
+        let s = &self.update_view.snapshot;
+        let in_flight = self.update_view.install_after_vpn_disconnect
+            || matches!(
+                s.state,
+                UpdateState::Downloading | UpdateState::Verifying | UpdateState::Installing
+            );
+        let actionable = matches!(
+            s.state,
+            UpdateState::Available | UpdateState::Ready | UpdateState::DeferredVpn
+        ) && s.target_version.as_ref().is_some_and(|v| !v.is_empty());
+
+        if !in_flight && !actionable {
+            return None;
+        }
+        if !in_flight
+            && let Some(target) = s.target_version.as_deref()
+            && self.update_view.dismissed_banner_version.as_deref() == Some(target)
+        {
+            return None;
+        }
+
+        let target_ver = s.target_version.as_deref().map(version_label);
+        let pct = progress(s);
+        let headline = if self.update_view.install_after_vpn_disconnect {
+            self.t(
+                "Отключаем VPN для обновления…",
+                "Disconnecting VPN to update…",
+            )
+            .to_owned()
+        } else {
+            match s.state {
+                UpdateState::Downloading => match pct {
+                    Some(p) => format!(
+                        "{} · {p}%",
+                        self.t("Скачиваем обновление", "Downloading update")
+                    ),
+                    None => self
+                        .t("Скачиваем обновление…", "Downloading update…")
+                        .to_owned(),
+                },
+                UpdateState::Verifying => self
+                    .t("Проверяем подпись…", "Verifying signature…")
+                    .to_owned(),
+                UpdateState::Installing => self
+                    .t("Устанавливаем обновление…", "Installing update…")
+                    .to_owned(),
+                _ => match target_ver.as_deref() {
+                    Some(ver) => format!("{} · {ver}", self.t("Обновление", "Update")),
+                    None => self.t("Доступно обновление", "Update available").to_owned(),
+                },
+            }
+        };
+
+        let mut header = row()
+            .gap(px(10.))
+            .min_w_0()
+            .child(if in_flight && !self.reduced {
+                art::signal(self.phase).into_any_element()
+            } else {
+                art::icon(30, 13.5, LAVENDER).into_any_element()
+            })
+            .child(
+                text(headline, 12.5, FG)
+                    .font_weight(FontWeight::MEDIUM)
+                    .min_w_0()
+                    .flex_shrink_1(),
+            );
+
+        if actionable && !in_flight {
+            let btn_label = self.t("Обновить", "Update");
+            header = header.child(
+                interactive(
+                    row()
+                        .h(px(26.))
+                        .px(px(11.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(LAVENDER)),
+                    "floating-update-now",
+                    btn_label,
+                    Role::Button,
+                    true,
+                )
+                .hover(|h| h.bg(rgb(0xcac4ff)))
+                .active(|h| h.bg(rgb(0xa39ae8)))
+                .child(
+                    text(btn_label, 12., 0x111216)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap(),
+                )
+                .on_click(cx.listener(|ui, _, _, cx| {
+                    ui.updater_one_click();
+                    cx.notify();
+                })),
+            );
+            let dismiss_ver = s.target_version.clone();
+            header = header.child(
+                interactive(
+                    row()
+                        .justify_center()
+                        .size(px(24.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .text_color(rgb(MUTED))
+                        .text_size(px(13.)),
+                    "floating-update-dismiss",
+                    self.t("Скрыть уведомление об обновлении", "Dismiss update notice"),
+                    Role::Button,
+                    false,
+                )
+                .hover(|h| h.bg(rgb(PANEL_ACTIVE)).text_color(rgb(FG)))
+                .child("×")
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    ui.update_view.dismissed_banner_version = dismiss_ver.clone();
+                    cx.notify();
+                })),
+            );
+        } else if in_flight && self.updater_action(&UpdateCommand::Cancel) {
+            header = header.child(
+                interactive(
+                    row()
+                        .justify_center()
+                        .size(px(24.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .text_color(rgb(MUTED))
+                        .text_size(px(13.)),
+                    "floating-update-cancel",
+                    self.t("Отменить обновление", "Cancel update"),
+                    Role::Button,
+                    false,
+                )
+                .hover(|h| h.bg(rgb(PANEL_ACTIVE)).text_color(rgb(FG)))
+                .child("×")
+                .on_click(cx.listener(|ui, _, _, cx| {
+                    ui.updater_request(UpdateCommand::Cancel);
+                    cx.notify();
+                })),
+            );
+        }
+
+        Some(
+            col()
+                .relative()
+                .overflow_hidden()
+                .gap(px(7.))
+                .max_w(px(360.))
+                .bg(rgb(PANEL_HI))
+                .border(px(1.25))
+                .border_color(rgb(if in_flight { LAVENDER } else { BORDER_CTRL }))
+                .rounded(px(13.))
+                .pl(px(12.))
+                .pr(px(9.))
+                .py(px(8.))
+                .child(header)
+                .when_some(pct, |c, p| {
+                    c.child(
+                        div().w_full().h(px(3.)).rounded_full().bg(rgb(LINE)).child(
+                            div()
+                                .h(px(3.))
+                                .w(relative(f32::from(p) / 100.))
+                                .rounded_full()
+                                .bg(rgb(LAVENDER)),
+                        ),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn updates_entry(&self, cx: &Context<Self>) -> Div {
         surface().child(
             item()
@@ -723,7 +992,17 @@ impl Ui {
         use UpdateState::*;
         let view = &self.update_view;
         let s = &view.snapshot;
-        let (message, tone) = copy(s.state, self.en);
+        let (message, tone) = if view.install_after_vpn_disconnect {
+            (
+                self.t(
+                    "Отключаем VPN для установки обновления…",
+                    "Disconnecting VPN to install update…",
+                ),
+                LAVENDER,
+            )
+        } else {
+            copy(s.state, self.en)
+        };
         let mut title = col()
             .min_w_0()
             .flex_1()
@@ -1373,12 +1652,13 @@ mod tests {
         assert!(view.take_auto_install_if_ready());
         assert!(!view.take_auto_install_if_ready());
 
-        // Deferral or rollback clears pending auto-install so it never loops.
+        // Rollback or error clears pending auto-install and VPN disconnect wait so it never loops.
         view.auto_install_when_ready = true;
+        view.install_after_vpn_disconnect = true;
         view.receive(UpdateEvent::Snapshot(UpdateSnapshot {
             operation_id: 4,
-            state: UpdateState::DeferredVpn,
-            target_version: Some("0.2.0-rc.3".into()),
+            state: UpdateState::RolledBack,
+            target_version: Some("0.2.0-rc.4".into()),
             actions: UpdateActions {
                 install: true,
                 ..Default::default()
@@ -1386,5 +1666,6 @@ mod tests {
             ..Default::default()
         }));
         assert!(!view.auto_install_when_ready);
+        assert!(!view.install_after_vpn_disconnect);
     }
 }

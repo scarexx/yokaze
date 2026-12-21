@@ -217,6 +217,8 @@ pub(crate) struct Ui {
     font: &'static str,
     started_at: Instant,
     feedback: Instant,
+    toast_timer_stamp: Option<Instant>,
+    toast_enter: Slide,
     mode_pos: Slide,
     route_pos: Slide,
     canvas_mode_pos: Slide,
@@ -667,6 +669,8 @@ impl Ui {
             false
         };
 
+        let reconnect_after_update =
+            !readonly && crate::update_apply::consume_reconnect_after_update_marker();
         let mut ui = Self {
             en: args.lang.map_or(default_en, |s| s == "en"),
             oled: prefs.as_ref().and_then(|v| v.get(2)) == Some(&1),
@@ -706,7 +710,7 @@ impl Ui {
             pending_reconnect: None,
             update_view,
             update_requests,
-            reconnect_after_service_update: false,
+            reconnect_after_service_update: reconnect_after_update,
             menu: vec![],
             quick: vec![],
             jobs,
@@ -754,6 +758,8 @@ impl Ui {
             font,
             started_at: now,
             feedback: now - std::time::Duration::from_secs(2),
+            toast_timer_stamp: None,
+            toast_enter: Slide::new(1.),
             mode_pos: Slide::new(0.),
             route_pos: Slide::new(0.),
             canvas_mode_pos: Slide::new(0.),
@@ -1787,6 +1793,7 @@ impl Ui {
                 }
                 self.was_online = now_online;
                 self.continue_awg_reconnect();
+                self.continue_update_after_vpn_disconnect();
                 if self.reconnect_after_service_update && !self.busy {
                     match self.status.as_ref() {
                         Some(st) if st.rollback_pending => {

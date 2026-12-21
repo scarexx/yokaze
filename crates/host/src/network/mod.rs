@@ -2008,6 +2008,8 @@ impl NetworkLifecycle {
         }
         self.rollback_pending = false;
         stage_guard.finish(ConnectStage::Idle);
+        #[cfg(all(windows, not(test)))]
+        trim_idle_service_memory();
         bridge_result
     }
 
@@ -3005,6 +3007,35 @@ fn validate_wintun_backend(backend: &Backend, awg_profile: Option<&PathBuf>) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(all(windows, not(test)))]
+fn trim_idle_service_memory() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> HANDLE;
+        fn HeapCompact(h_heap: HANDLE, dw_flags: u32) -> usize;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: HANDLE,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    // SAFETY: Called only after tunnel teardown is complete (`disconnect`), asking
+    // Windows to coalesce free heap blocks and release idle working-set pages without
+    // imposing hard working-set caps on future active sessions.
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
 }
 
 fn flush_windows_dns_cache() {

@@ -110,17 +110,15 @@ impl TcpCache {
                 if row.dwOwningPid == 0 {
                     continue;
                 }
-                let key = (
+                insert_tcp_v6(
+                    &mut next,
                     v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort),
                     v6(row.ucRemoteAddr, row.dwRemoteScopeId, row.dwRemotePort),
+                    row.dwOwningPid,
                 );
-                merge_attribution(&mut next, key, row.dwOwningPid);
             }
         }
-        let result = next
-            .get(&(source, destination))
-            .copied()
-            .unwrap_or(Attribution::Missing);
+        let result = resolve_tcp_from_map(&next, source, destination);
         let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
         *guard = (Some(Instant::now()), next);
         Ok(result)
@@ -130,7 +128,8 @@ impl TcpCache {
 type UdpSnapshot = (Option<Instant>, HashMap<u16, Vec<(SocketAddr, u32)>>);
 
 struct UdpCache {
-    // Keyed by local port -> list of (local SocketAddr, pid) so wildcard matching stays exact.
+    // Keyed by local port -> list of (local SocketAddr, pid) across both AF_INET and AF_INET6
+    // so IPv4 packets can match dual-stack AF_INET6 sockets and cross-family ambiguity stays exact.
     snapshot: RwLock<UdpSnapshot>,
     refresh: Mutex<Vec<u32>>,
 }
@@ -147,6 +146,7 @@ impl UdpCache {
         map: &HashMap<u16, Vec<(SocketAddr, u32)>>,
         source: SocketAddr,
     ) -> Attribution {
+        let source = canonical(source);
         let Some(candidates) = map.get(&source.port()) else {
             return Attribution::Missing;
         };
@@ -168,12 +168,7 @@ impl UdpCache {
         (!matches!(attr, Attribution::Missing)).then_some(attr)
     }
 
-    fn lookup_cached(
-        &self,
-        source: SocketAddr,
-        ipv4: bool,
-        max_age: Duration,
-    ) -> io::Result<Attribution> {
+    fn lookup_cached(&self, source: SocketAddr, max_age: Duration) -> io::Result<Attribution> {
         if let Some(hit) = self.fast_hit(source, max_age) {
             return Ok(hit);
         }
@@ -181,32 +176,42 @@ impl UdpCache {
         if let Some(hit) = self.fast_hit(source, max_age) {
             return Ok(hit);
         }
-        let family = if ipv4 { AF_INET } else { AF_INET6 };
-        let query = |out, length| unsafe {
-            GetExtendedUdpTable(out, length, 0, family.into(), UDP_TABLE_OWNER_PID, 0)
+        let query_v4 = |out, length| unsafe {
+            GetExtendedUdpTable(out, length, 0, AF_INET.into(), UDP_TABLE_OWNER_PID, 0)
         };
-        table_into(&mut buf, query)?;
+        let query_v6 = |out, length| unsafe {
+            GetExtendedUdpTable(out, length, 0, AF_INET6.into(), UDP_TABLE_OWNER_PID, 0)
+        };
         let mut next: HashMap<u16, Vec<(SocketAddr, u32)>> = HashMap::new();
-        if ipv4 {
-            for row in rows::<MIB_UDPROW_OWNER_PID>(&buf)? {
-                if row.dwOwningPid == 0 {
-                    continue;
+        match table_into(&mut buf, query_v4) {
+            Ok(()) => {
+                for row in rows::<MIB_UDPROW_OWNER_PID>(&buf)? {
+                    if row.dwOwningPid == 0 {
+                        continue;
+                    }
+                    let local = v4(row.dwLocalAddr, row.dwLocalPort);
+                    next.entry(local.port())
+                        .or_default()
+                        .push((local, row.dwOwningPid));
                 }
-                let local = v4(row.dwLocalAddr, row.dwLocalPort);
-                next.entry(local.port())
-                    .or_default()
-                    .push((local, row.dwOwningPid));
             }
-        } else {
-            for row in rows::<MIB_UDP6ROW_OWNER_PID>(&buf)? {
-                if row.dwOwningPid == 0 {
-                    continue;
+            Err(err) if source.is_ipv4() => return Err(err),
+            Err(_) => {}
+        }
+        match table_into(&mut buf, query_v6) {
+            Ok(()) => {
+                for row in rows::<MIB_UDP6ROW_OWNER_PID>(&buf)? {
+                    if row.dwOwningPid == 0 {
+                        continue;
+                    }
+                    let local = v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort);
+                    next.entry(local.port())
+                        .or_default()
+                        .push((local, row.dwOwningPid));
                 }
-                let local = v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort);
-                next.entry(local.port())
-                    .or_default()
-                    .push((local, row.dwOwningPid));
             }
+            Err(err) if source.is_ipv6() => return Err(err),
+            Err(_) => {}
         }
         let result = Self::resolve_from_map(&next, source);
         let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
@@ -225,14 +230,9 @@ fn tcp_cache(ipv4: bool) -> &'static TcpCache {
     }
 }
 
-fn udp_cache(ipv4: bool) -> &'static UdpCache {
-    static V4: OnceLock<UdpCache> = OnceLock::new();
-    static V6: OnceLock<UdpCache> = OnceLock::new();
-    if ipv4 {
-        V4.get_or_init(UdpCache::new)
-    } else {
-        V6.get_or_init(UdpCache::new)
-    }
+fn udp_cache() -> &'static UdpCache {
+    static CACHE: OnceLock<UdpCache> = OnceLock::new();
+    CACHE.get_or_init(UdpCache::new)
 }
 
 fn merge_attribution(
@@ -246,6 +246,42 @@ fn merge_attribution(
             _ => {}
         })
         .or_insert(Attribution::Known { pid });
+}
+
+fn insert_tcp_v6(
+    map: &mut HashMap<(SocketAddr, SocketAddr), Attribution>,
+    local: SocketAddr,
+    remote: SocketAddr,
+    pid: u32,
+) {
+    if pid == 0 {
+        return;
+    }
+    let local = canonical(local);
+    let remote = canonical(remote);
+    merge_attribution(map, (local, remote), pid);
+    let local_zero = zero_scope(local);
+    let remote_zero = zero_scope(remote);
+    if local_zero != local {
+        merge_attribution(map, (local_zero, remote), pid);
+    }
+    if remote_zero != remote {
+        merge_attribution(map, (local, remote_zero), pid);
+    }
+    if local_zero != local && remote_zero != remote {
+        merge_attribution(map, (local_zero, remote_zero), pid);
+    }
+}
+
+fn resolve_tcp_from_map(
+    map: &HashMap<(SocketAddr, SocketAddr), Attribution>,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> Attribution {
+    let (source, destination) = (canonical(source), canonical(destination));
+    map.get(&(source, destination))
+        .copied()
+        .unwrap_or(Attribution::Missing)
 }
 
 /// Non-blocking cache probe suitable for calling directly on an async worker thread.
@@ -277,13 +313,13 @@ pub fn lookup_tcp_cached(
 /// Non-blocking UDP cache probe suitable for calling directly on an async worker thread.
 pub fn lookup_udp_fast_hit(source: SocketAddr, max_age: Duration) -> Option<Attribution> {
     let source = canonical(source);
-    udp_cache(source.is_ipv4()).fast_hit(source, max_age)
+    udp_cache().fast_hit(source, max_age)
 }
 
 /// Single-flight cached UDP owner lookup; refreshes immediately on cache miss or stale snapshot.
 pub fn lookup_udp_cached(source: SocketAddr, max_age: Duration) -> io::Result<Attribution> {
     let source = canonical(source);
-    udp_cache(source.is_ipv4()).lookup_cached(source, source.is_ipv4(), max_age)
+    udp_cache().lookup_cached(source, max_age)
 }
 
 pub fn lookup_tcp(source: SocketAddr, destination: SocketAddr) -> io::Result<Attribution> {
@@ -314,25 +350,44 @@ pub fn lookup_tcp(source: SocketAddr, destination: SocketAddr) -> io::Result<Att
         attributed(rows::<MIB_TCP6ROW_OWNER_PID>(&buf)?.filter_map(|row| {
             let local = v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort);
             let remote = v6(row.ucRemoteAddr, row.dwRemoteScopeId, row.dwRemotePort);
-            (source == local && destination == remote).then_some(row.dwOwningPid)
+            (matches_socket(source, local) && matches_socket(destination, remote))
+                .then_some(row.dwOwningPid)
         }))
     }
 }
 
 pub fn lookup_udp(source: SocketAddr) -> io::Result<Attribution> {
     let source = canonical(source);
-    let family = if source.is_ipv4() { AF_INET } else { AF_INET6 };
-    let query = |out, length| unsafe {
-        GetExtendedUdpTable(out, length, 0, family.into(), UDP_TABLE_OWNER_PID, 0)
-    };
     let mut buf = Vec::with_capacity(INITIAL_TABLE_WORDS / 2);
-    table_into(&mut buf, query)?;
     if source.is_ipv4() {
-        attributed(rows::<MIB_UDPROW_OWNER_PID>(&buf)?.filter_map(|row| {
+        let query_v4 = |out, length| unsafe {
+            GetExtendedUdpTable(out, length, 0, AF_INET.into(), UDP_TABLE_OWNER_PID, 0)
+        };
+        table_into(&mut buf, query_v4)?;
+        let mut pids = Vec::new();
+        for row in rows::<MIB_UDPROW_OWNER_PID>(&buf)? {
             let local = v4(row.dwLocalAddr, row.dwLocalPort);
-            matches_udp(source, local).then_some(row.dwOwningPid)
-        }))
+            if matches_udp(source, local) && row.dwOwningPid != 0 {
+                pids.push(row.dwOwningPid);
+            }
+        }
+        let query_v6 = |out, length| unsafe {
+            GetExtendedUdpTable(out, length, 0, AF_INET6.into(), UDP_TABLE_OWNER_PID, 0)
+        };
+        if table_into(&mut buf, query_v6).is_ok() {
+            for row in rows::<MIB_UDP6ROW_OWNER_PID>(&buf)? {
+                let local = v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort);
+                if matches_udp(source, local) && row.dwOwningPid != 0 {
+                    pids.push(row.dwOwningPid);
+                }
+            }
+        }
+        attributed(pids.into_iter())
     } else {
+        let query_v6 = |out, length| unsafe {
+            GetExtendedUdpTable(out, length, 0, AF_INET6.into(), UDP_TABLE_OWNER_PID, 0)
+        };
+        table_into(&mut buf, query_v6)?;
         attributed(rows::<MIB_UDP6ROW_OWNER_PID>(&buf)?.filter_map(|row| {
             let local = v6(row.ucLocalAddr, row.dwLocalScopeId, row.dwLocalPort);
             matches_udp(source, local).then_some(row.dwOwningPid)
@@ -340,8 +395,59 @@ pub fn lookup_udp(source: SocketAddr) -> io::Result<Attribution> {
     }
 }
 
+fn is_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn normalize_v6(addr: SocketAddrV6) -> SocketAddrV6 {
+    let scope = if is_link_local_v6(*addr.ip()) {
+        addr.scope_id()
+    } else {
+        0
+    };
+    SocketAddrV6::new(*addr.ip(), addr.port(), 0, scope)
+}
+
+fn zero_scope(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0).into(),
+    }
+}
+
+fn matches_socket(query: SocketAddr, row: SocketAddr) -> bool {
+    match (query, row) {
+        (SocketAddr::V4(q), SocketAddr::V4(r)) => q == r,
+        (SocketAddr::V6(q), SocketAddr::V6(r)) => {
+            q.port() == r.port()
+                && q.ip() == r.ip()
+                && (!is_link_local_v6(*q.ip()) || q.scope_id() == 0 || q.scope_id() == r.scope_id())
+        }
+        _ => false,
+    }
+}
+
 fn matches_udp(source: SocketAddr, local: SocketAddr) -> bool {
-    source.port() == local.port() && (source == local || local.ip().is_unspecified())
+    let source = canonical(source);
+    if source.port() != local.port() {
+        return false;
+    }
+    match (source, local) {
+        (SocketAddr::V4(src), SocketAddr::V4(loc)) => {
+            src.ip() == loc.ip() || loc.ip().is_unspecified()
+        }
+        (SocketAddr::V4(src), SocketAddr::V6(loc)) => {
+            loc.ip().is_unspecified()
+                || loc
+                    .ip()
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip == *src.ip() || ip.is_unspecified())
+        }
+        (SocketAddr::V6(_), SocketAddr::V6(loc)) => {
+            loc.ip().is_unspecified() || matches_socket(source, local)
+        }
+        (SocketAddr::V6(_), SocketAddr::V4(_)) => false,
+    }
 }
 
 fn attributed(pids: impl Iterator<Item = u32>) -> io::Result<Attribution> {
@@ -365,6 +471,7 @@ fn table_into(
     if words.len() < initial_words {
         words.resize(initial_words, 0);
     }
+    words[0] = 0;
     let mut size = u32::try_from(words.len().saturating_mul(4)).unwrap_or(u32::MAX);
     for _ in 0..4 {
         match query(words.as_mut_ptr().cast(), &mut size) {
@@ -419,8 +526,8 @@ fn canonical(socket: SocketAddr) -> SocketAddr {
         SocketAddr::V6(v6) => v6
             .ip()
             .to_ipv4_mapped()
-            .map_or(socket, |ip| (ip, v6.port()).into()),
-        _ => socket,
+            .map_or_else(|| normalize_v6(v6).into(), |ip| (ip, v6.port()).into()),
+        SocketAddr::V4(_) => socket,
     }
 }
 
@@ -480,6 +587,163 @@ mod tests {
         assert_eq!(
             attributed([101, 102].into_iter()).unwrap(),
             Attribution::Ambiguous
+        );
+    }
+
+    #[test]
+    fn ipv4_udp_matches_dual_stack_v6_wildcard_and_ipv4_mapped_sockets() {
+        let mut map: HashMap<u16, Vec<(SocketAddr, u32)>> = HashMap::new();
+        map.insert(53000, vec![("[::]:53000".parse().unwrap(), 4242)]);
+        map.insert(
+            54000,
+            vec![
+                ("[::ffff:192.168.1.10]:54000".parse().unwrap(), 5151),
+                ("[::ffff:192.168.1.11]:54000".parse().unwrap(), 6161),
+            ],
+        );
+        map.insert(55000, vec![("[2001:db8::1]:55000".parse().unwrap(), 7171)]);
+
+        let v4_wildcard_src: SocketAddr = "192.168.1.10:53000".parse().unwrap();
+        assert!(matches_udp(v4_wildcard_src, "[::]:53000".parse().unwrap()));
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, v4_wildcard_src),
+            Attribution::Known { pid: 4242 }
+        );
+
+        let v4_mapped_src: SocketAddr = "192.168.1.10:54000".parse().unwrap();
+        assert!(matches_udp(
+            v4_mapped_src,
+            "[::ffff:192.168.1.10]:54000".parse().unwrap()
+        ));
+        assert!(!matches_udp(
+            v4_mapped_src,
+            "[::ffff:192.168.1.11]:54000".parse().unwrap()
+        ));
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, v4_mapped_src),
+            Attribution::Known { pid: 5151 }
+        );
+
+        // Non-mapped IPv6 socket does not match an IPv4 packet.
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, "192.168.1.10:55000".parse().unwrap()),
+            Attribution::Missing
+        );
+    }
+
+    #[test]
+    fn cross_family_udp_ambiguity_returns_ambiguous_and_same_pid_stays_known() {
+        let mut map: HashMap<u16, Vec<(SocketAddr, u32)>> = HashMap::new();
+        map.insert(
+            6000,
+            vec![
+                ("0.0.0.0:6000".parse().unwrap(), 101),
+                ("[::]:6000".parse().unwrap(), 202),
+            ],
+        );
+        map.insert(
+            6001,
+            vec![
+                ("0.0.0.0:6001".parse().unwrap(), 303),
+                ("[::]:6001".parse().unwrap(), 303),
+            ],
+        );
+
+        let v4_conflict: SocketAddr = "192.168.1.10:6000".parse().unwrap();
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, v4_conflict),
+            Attribution::Ambiguous
+        );
+
+        // Native IPv6 packet only matches the AF_INET6 socket, never 0.0.0.0.
+        let v6_native: SocketAddr = "[2001:db8::1]:6000".parse().unwrap();
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, v6_native),
+            Attribution::Known { pid: 202 }
+        );
+
+        let v4_same_pid: SocketAddr = "192.168.1.10:6001".parse().unwrap();
+        assert_eq!(
+            UdpCache::resolve_from_map(&map, v4_same_pid),
+            Attribution::Known { pid: 303 }
+        );
+    }
+
+    #[test]
+    fn ipv6_packet_with_zero_scope_id_matches_nonzero_windows_table_scope_id() {
+        // Global IPv6 address with non-zero Windows dwLocalScopeId / dwRemoteScopeId.
+        let global_local_row: SocketAddr =
+            SocketAddrV6::new("2001:db8::1".parse().unwrap(), 51000, 0, 7).into();
+        let global_remote_row: SocketAddr =
+            SocketAddrV6::new("2606:4700::1".parse().unwrap(), 443, 0, 3).into();
+        let global_local_tun: SocketAddr =
+            SocketAddrV6::new("2001:db8::1".parse().unwrap(), 51000, 0, 0).into();
+        let global_remote_tun: SocketAddr =
+            SocketAddrV6::new("2606:4700::1".parse().unwrap(), 443, 0, 0).into();
+
+        assert!(matches_socket(global_local_tun, global_local_row));
+        assert!(matches_socket(global_remote_tun, global_remote_row));
+        assert!(matches_udp(global_local_tun, global_local_row));
+
+        let mut tcp_map = HashMap::new();
+        insert_tcp_v6(&mut tcp_map, global_local_row, global_remote_row, 8080);
+        assert_eq!(
+            resolve_tcp_from_map(&tcp_map, global_local_tun, global_remote_tun),
+            Attribution::Known { pid: 8080 }
+        );
+
+        let mut udp_map: HashMap<u16, Vec<(SocketAddr, u32)>> = HashMap::new();
+        udp_map.insert(51000, vec![(global_local_row, 8080)]);
+        assert_eq!(
+            UdpCache::resolve_from_map(&udp_map, global_local_tun),
+            Attribution::Known { pid: 8080 }
+        );
+
+        // Link-local IPv6 row with non-zero scope_id matches TUN packet (scope_id == 0)
+        // and exact scope_id, while rejecting a mismatched non-zero scope_id.
+        let ll_local_if12: SocketAddr =
+            SocketAddrV6::new("fe80::1".parse().unwrap(), 52000, 0, 12).into();
+        let ll_remote_if12: SocketAddr =
+            SocketAddrV6::new("fe80::2".parse().unwrap(), 443, 0, 12).into();
+        let ll_local_if13: SocketAddr =
+            SocketAddrV6::new("fe80::1".parse().unwrap(), 52000, 0, 13).into();
+        let ll_remote_if13: SocketAddr =
+            SocketAddrV6::new("fe80::2".parse().unwrap(), 443, 0, 13).into();
+        let ll_local_tun: SocketAddr =
+            SocketAddrV6::new("fe80::1".parse().unwrap(), 52000, 0, 0).into();
+        let ll_remote_tun: SocketAddr =
+            SocketAddrV6::new("fe80::2".parse().unwrap(), 443, 0, 0).into();
+
+        assert!(matches_socket(ll_local_tun, ll_local_if12));
+        assert!(matches_socket(ll_local_if12, ll_local_if12));
+        assert!(!matches_socket(ll_local_if13, ll_local_if12));
+        assert!(matches_udp(ll_local_tun, ll_local_if12));
+        assert!(!matches_udp(ll_local_if13, ll_local_if12));
+
+        let mut ll_tcp_map = HashMap::new();
+        insert_tcp_v6(&mut ll_tcp_map, ll_local_if12, ll_remote_if12, 9001);
+        assert_eq!(
+            resolve_tcp_from_map(&ll_tcp_map, ll_local_tun, ll_remote_tun),
+            Attribution::Known { pid: 9001 }
+        );
+        assert_eq!(
+            resolve_tcp_from_map(&ll_tcp_map, ll_local_if12, ll_remote_if12),
+            Attribution::Known { pid: 9001 }
+        );
+        assert_eq!(
+            resolve_tcp_from_map(&ll_tcp_map, ll_local_if13, ll_remote_if13),
+            Attribution::Missing
+        );
+
+        // Two link-local rows on different scopes with different PIDs are ambiguous for scope_id == 0.
+        insert_tcp_v6(&mut ll_tcp_map, ll_local_if13, ll_remote_if13, 9002);
+        assert_eq!(
+            resolve_tcp_from_map(&ll_tcp_map, ll_local_tun, ll_remote_tun),
+            Attribution::Ambiguous
+        );
+        assert_eq!(
+            resolve_tcp_from_map(&ll_tcp_map, ll_local_if12, ll_remote_if12),
+            Attribution::Known { pid: 9001 }
         );
     }
 }
