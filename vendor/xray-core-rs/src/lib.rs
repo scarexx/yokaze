@@ -2105,6 +2105,16 @@ impl Core {
     }
 }
 
+impl Drop for Core {
+    fn drop(&mut self) {
+        // `runtime_dns_resolvers` installs a record resolver that retains
+        // `TransportDialer` (via `RoutedDnsQueryTransport`) inside
+        // `unconfigured_records`, which `TransportDialer` itself owns. Clear
+        // the slot on drop so preflight or unstopped cores break that cycle.
+        self.unconfigured_records.set(None);
+    }
+}
+
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -3735,6 +3745,206 @@ mod tests {
         }
         core2.stop().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn dropping_preflight_core_releases_configured_dns_without_stop() {
+        let raw = r#"{
+            "dns": { "servers": ["192.0.2.53"] },
+            "inbounds": [],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+        }"#;
+        let config = parse_xray_json(raw).expect("config should parse").config;
+        let core = Core::new(config)
+            .expect("core should initialize")
+            .with_startup_probe(super::StartupProbeOptions {
+                url: "ftp://invalid.example".to_owned(),
+                timeout: Duration::from_millis(50),
+                outbound_tag: None,
+            });
+        let dialer = Arc::downgrade(&core.transport_dialer);
+        let router = Arc::downgrade(&core.outbound_router);
+        let unconfigured_records = Arc::downgrade(&core.unconfigured_records);
+
+        assert!(matches!(
+            core.preflight_startup_probe().await,
+            Err(super::CoreError::StartupProbe(
+                super::StartupProbeError::UnsupportedUrl
+            ))
+        ));
+        assert!(
+            core.unconfigured_records.get().is_some(),
+            "preflight installs the configured record resolver"
+        );
+
+        drop(core);
+
+        assert!(
+            unconfigured_records.upgrade().is_none(),
+            "dropping Core must clear the record resolver slot and break the Arc cycle"
+        );
+        assert!(
+            dialer.upgrade().is_none(),
+            "dropping Core without stop() must release TransportDialer"
+        );
+        assert!(
+            router.upgrade().is_none(),
+            "dropping Core without stop() must release OutboundRouter"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_dns_downgrades_ipv6_disabled_lookups_to_ipv4_and_blocks_use_ipv6() {
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RecordedCall {
+            Resolve,
+            ResolveAll,
+            ResolveAllWithStrategy(TransportDnsQueryStrategy),
+        }
+
+        struct StrategyRecordingResolver {
+            calls: Mutex<Vec<RecordedCall>>,
+            v4: Ipv4Addr,
+            v6: Ipv6Addr,
+        }
+
+        #[async_trait]
+        impl DnsResolver for StrategyRecordingResolver {
+            async fn resolve(
+                &self,
+                _domain: &str,
+                port: u16,
+            ) -> Result<SocketAddr, TransportError> {
+                self.calls.lock().unwrap().push(RecordedCall::Resolve);
+                Ok(SocketAddr::new(IpAddr::V6(self.v6), port))
+            }
+
+            async fn resolve_all(
+                &self,
+                _domain: &str,
+                port: u16,
+            ) -> Result<DnsLookup, TransportError> {
+                self.calls.lock().unwrap().push(RecordedCall::ResolveAll);
+                Ok(DnsLookup::from_ips(
+                    [IpAddr::V4(self.v4), IpAddr::V6(self.v6)],
+                    port,
+                    None,
+                ))
+            }
+
+            async fn resolve_all_with_strategy(
+                &self,
+                _domain: &str,
+                port: u16,
+                strategy: TransportDnsQueryStrategy,
+            ) -> Result<DnsLookup, TransportError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(RecordedCall::ResolveAllWithStrategy(strategy));
+                let ips: Vec<IpAddr> = match strategy {
+                    TransportDnsQueryStrategy::UseIp => {
+                        vec![IpAddr::V4(self.v4), IpAddr::V6(self.v6)]
+                    }
+                    TransportDnsQueryStrategy::UseIpv4 => vec![IpAddr::V4(self.v4)],
+                    TransportDnsQueryStrategy::UseIpv6 => vec![IpAddr::V6(self.v6)],
+                };
+                Ok(DnsLookup::from_ips(ips, port, None))
+            }
+        }
+
+        struct ToggleIpv6Router(AtomicBool);
+
+        #[async_trait]
+        impl crate::TunFlowRouter for ToggleIpv6Router {
+            fn disable_ipv6_dns(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+
+            async fn route(&self, _input: crate::TunRouteInput<'_>) -> crate::TunRouteAction {
+                crate::TunRouteAction::Outbound("direct".to_owned())
+            }
+        }
+
+        let v4 = Ipv4Addr::new(198, 51, 100, 42);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 42);
+        let inner = Arc::new(StrategyRecordingResolver {
+            calls: Mutex::new(Vec::new()),
+            v4,
+            v6,
+        });
+        let router = Arc::new(ToggleIpv6Router(AtomicBool::new(true)));
+        let policy_dns = super::PolicyDns {
+            router: Arc::clone(&router) as Arc<dyn crate::TunFlowRouter>,
+            default: Arc::clone(&inner) as Arc<dyn DnsResolver>,
+            resolvers: Vec::new(),
+        };
+
+        assert_eq!(
+            policy_dns.resolve("dual.example", 443).await.unwrap(),
+            SocketAddr::new(IpAddr::V4(v4), 443)
+        );
+        assert_eq!(
+            policy_dns
+                .resolve_all("dual.example", 443)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[SocketAddr::new(IpAddr::V4(v4), 443)]
+        );
+        assert_eq!(
+            policy_dns
+                .resolve_all_with_strategy("dual.example", 443, TransportDnsQueryStrategy::UseIp)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[SocketAddr::new(IpAddr::V4(v4), 443)]
+        );
+        assert!(matches!(
+            policy_dns
+                .resolve_all_with_strategy("dual.example", 443, TransportDnsQueryStrategy::UseIpv6)
+                .await,
+            Err(TransportError::DnsNoData(domain, 443)) if domain == "dual.example"
+        ));
+        assert_eq!(
+            *inner.calls.lock().unwrap(),
+            vec![
+                RecordedCall::ResolveAllWithStrategy(TransportDnsQueryStrategy::UseIpv4),
+                RecordedCall::ResolveAllWithStrategy(TransportDnsQueryStrategy::UseIpv4),
+                RecordedCall::ResolveAllWithStrategy(TransportDnsQueryStrategy::UseIpv4),
+            ]
+        );
+
+        inner.calls.lock().unwrap().clear();
+        router.0.store(false, Ordering::Release);
+        assert_eq!(
+            policy_dns
+                .resolve_all_with_strategy("dual.example", 443, TransportDnsQueryStrategy::UseIp)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[
+                SocketAddr::new(IpAddr::V4(v4), 443),
+                SocketAddr::new(IpAddr::V6(v6), 443),
+            ]
+        );
+        assert_eq!(
+            policy_dns
+                .resolve_all_with_strategy("dual.example", 443, TransportDnsQueryStrategy::UseIpv6)
+                .await
+                .unwrap()
+                .socket_addrs(),
+            &[SocketAddr::new(IpAddr::V6(v6), 443)]
+        );
+        assert_eq!(
+            *inner.calls.lock().unwrap(),
+            vec![
+                RecordedCall::ResolveAllWithStrategy(TransportDnsQueryStrategy::UseIp),
+                RecordedCall::ResolveAllWithStrategy(TransportDnsQueryStrategy::UseIpv6),
+            ]
+        );
+    }
 }
 
 // Keep each server set's cache separate. Re-evaluate the live provider on every lookup.
@@ -3769,6 +3979,16 @@ impl DnsResolver for PolicyDns {
         if let Some(error) = self.rcode_error(domain, port) {
             return Err(error);
         }
+        if self.router.disable_ipv6_dns() {
+            return self
+                .select(domain)
+                .resolve_all_with_strategy(domain, port, TransportDnsQueryStrategy::UseIpv4)
+                .await?
+                .socket_addrs()
+                .first()
+                .copied()
+                .ok_or_else(|| TransportError::DnsNoData(domain.to_owned(), port));
+        }
         self.select(domain).resolve(domain, port).await
     }
     async fn resolve_all(
@@ -3779,6 +3999,12 @@ impl DnsResolver for PolicyDns {
         if let Some(error) = self.rcode_error(domain, port) {
             return Err(error);
         }
+        if self.router.disable_ipv6_dns() {
+            return self
+                .select(domain)
+                .resolve_all_with_strategy(domain, port, TransportDnsQueryStrategy::UseIpv4)
+                .await;
+        }
         self.select(domain).resolve_all(domain, port).await
     }
     async fn resolve_all_with_strategy(
@@ -3787,9 +4013,18 @@ impl DnsResolver for PolicyDns {
         port: u16,
         strategy: TransportDnsQueryStrategy,
     ) -> Result<xray_transport::DnsLookup, TransportError> {
-        if strategy == TransportDnsQueryStrategy::UseIpv6 && self.router.disable_ipv6_dns() {
-            return Err(TransportError::DnsNoData(domain.to_owned(), port));
-        }
+        let strategy = if self.router.disable_ipv6_dns() {
+            match strategy {
+                TransportDnsQueryStrategy::UseIpv6 => {
+                    return Err(TransportError::DnsNoData(domain.to_owned(), port));
+                }
+                TransportDnsQueryStrategy::UseIp | TransportDnsQueryStrategy::UseIpv4 => {
+                    TransportDnsQueryStrategy::UseIpv4
+                }
+            }
+        } else {
+            strategy
+        };
         if let Some(error) = self.rcode_error(domain, port) {
             return Err(error);
         }

@@ -17,15 +17,14 @@ use windows_sys::{
     core::GUID,
 };
 
-use super::{AppGuard, AppId, status};
+use super::{APP_GUARD_LAYERS, APP_GUARD_SUBLAYER_WEIGHT, AppGuard, AppId, status};
 
 const PROVIDER: GUID = GUID::from_u128(0x8feb5534_3964_4bc1_8588_3b9eb63ab76c);
 const LAYER: GUID = GUID::from_u128(0x753925c5_1208_46df_9b24_d87caa8c68a9);
 const MARKER: &[u8] = b"yokaze-persistent-app-guard-v1";
-const FAMILIES: [GUID; 2] = [
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-];
+const LEGACY_SUBLAYER_WEIGHT: u16 = 0x100;
+const SUBLAYER_WEIGHT: u16 = APP_GUARD_SUBLAYER_WEIGHT;
+const FAMILIES: [GUID; 4] = APP_GUARD_LAYERS;
 const MAX_APPS: usize = 16;
 
 pub(in crate::network) struct PersistentGuard(Option<AppGuard>);
@@ -80,7 +79,7 @@ impl PersistentGuard {
                 providerKey: &mut provider,
                 flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
                 providerData: marker(),
-                weight: 0x100,
+                weight: SUBLAYER_WEIGHT,
             };
             status(unsafe { FwpmSubLayerAdd0(permanent.0, &sublayer, null_mut()) })?;
             add_filters(permanent.0, &apps, None)
@@ -124,6 +123,14 @@ fn verified_blocks(remove: bool) -> io::Result<usize> {
     transaction(engine.0, || verified_blocks_in_txn(engine.0, remove))
 }
 
+fn is_owned_sublayer(sublayer: &FWPM_SUBLAYER0) -> bool {
+    same(sublayer.subLayerKey, LAYER)
+        && sublayer.flags == FWPM_SUBLAYER_FLAG_PERSISTENT
+        && is_provider(sublayer.providerKey)
+        && matches!(sublayer.weight, LEGACY_SUBLAYER_WEIGHT | SUBLAYER_WEIGHT)
+        && unsafe { bytes(&sublayer.providerData) } == Some(MARKER)
+}
+
 fn verified_blocks_in_txn(engine: HANDLE, remove: bool) -> io::Result<usize> {
     let mut provider = Allocation::<FWPM_PROVIDER0>(null_mut());
     let result = unsafe { FwpmProviderGetByKey0(engine, &PROVIDER, &mut provider.0) };
@@ -149,12 +156,7 @@ fn verified_blocks_in_txn(engine: HANDLE, remove: bool) -> io::Result<usize> {
     let mut sublayer = Allocation::<FWPM_SUBLAYER0>(null_mut());
     status(unsafe { FwpmSubLayerGetByKey0(engine, &LAYER, &mut sublayer.0) })?;
     let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
-    if !same(sublayer.subLayerKey, LAYER)
-        || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
-        || !is_provider(sublayer.providerKey)
-        || sublayer.weight != 0x100
-        || unsafe { bytes(&sublayer.providerData) } != Some(MARKER)
-    {
+    if !is_owned_sublayer(sublayer) {
         return Err(ownership());
     }
     let keys = collect_block_keys(engine)?;
@@ -186,12 +188,7 @@ fn cleanup_existing_in_txn(engine: HANDLE) -> io::Result<()> {
         }
         status(sub_res)?;
         let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
-        if !same(sublayer.subLayerKey, LAYER)
-            || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
-            || !is_provider(sublayer.providerKey)
-            || sublayer.weight != 0x100
-            || unsafe { bytes(&sublayer.providerData) } != Some(MARKER)
-        {
+        if !is_owned_sublayer(sublayer) {
             return Err(ownership());
         }
         return delete_ignoring(
@@ -214,12 +211,7 @@ fn cleanup_existing_in_txn(engine: HANDLE) -> io::Result<()> {
     if sub_res != FWP_E_SUBLAYER_NOT_FOUND as u32 {
         status(sub_res)?;
         let sublayer = unsafe { sublayer.0.as_ref() }.ok_or_else(ownership)?;
-        if !same(sublayer.subLayerKey, LAYER)
-            || sublayer.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
-            || !is_provider(sublayer.providerKey)
-            || sublayer.weight != 0x100
-            || unsafe { bytes(&sublayer.providerData) } != Some(MARKER)
-        {
+        if !is_owned_sublayer(sublayer) {
             return Err(ownership());
         }
         for key in collect_block_keys(engine)? {
@@ -519,7 +511,14 @@ mod tests {
     fn interrupted_install_and_removal_do_not_commit_partial_state() {
         use std::{cell::RefCell, collections::BTreeSet};
         for install in [true, false] {
-            let entries = ["provider", "sublayer", "block_ipv4", "block_ipv6"];
+            let entries = [
+                "provider",
+                "sublayer",
+                "block_connect_v4",
+                "block_connect_v6",
+                "block_recv_accept_v4",
+                "block_recv_accept_v6",
+            ];
             let mut initial = BTreeSet::from(["foreign"]);
             if !install {
                 initial.extend(entries);
@@ -557,7 +556,10 @@ mod tests {
                     assert_eq!(*committed.borrow(), initial);
                 } else {
                     assert!(change.is_ok());
-                    assert_eq!(committed.borrow().len(), if install { 5 } else { 1 });
+                    assert_eq!(
+                        committed.borrow().len(),
+                        if install { entries.len() + 1 } else { 1 }
+                    );
                     assert!(committed.borrow().contains("foreign"));
                 }
                 assert_eq!(*pending.borrow(), *committed.borrow());
@@ -611,6 +613,81 @@ mod tests {
                 assert_eq!(created.numFilterConditions, 3);
                 assert!(verified_block(created).is_err());
             });
+        }
+    }
+
+    #[test]
+    fn filter_keys_are_distinct_for_connect_recv_accept_and_permit_filters() {
+        assert_eq!(SUBLAYER_WEIGHT, 0x200);
+        assert_eq!(FAMILIES.len(), 4);
+        assert!(same(FAMILIES[0], FWPM_LAYER_ALE_AUTH_CONNECT_V4));
+        assert!(same(FAMILIES[1], FWPM_LAYER_ALE_AUTH_CONNECT_V6));
+        assert!(same(FAMILIES[2], FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4));
+        assert!(same(FAMILIES[3], FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6));
+
+        let mut seen = BTreeSet::new();
+        for app_id in [&b"app-alpha"[..], &b"app-beta"[..]] {
+            for family in 0..FAMILIES.len() {
+                for permit in [false, true] {
+                    let key = filter_key(app_id, family, permit);
+                    assert!(same(key, filter_key(app_id, family, permit)));
+                    assert!(
+                        seen.insert((key.data1, key.data2, key.data3, key.data4)),
+                        "duplicate filter key for family={family} permit={permit}"
+                    );
+                }
+            }
+            // Explicit check: CONNECT vs RECV_ACCEPT keys differ for both IPv4 and IPv6.
+            for permit in [false, true] {
+                assert!(!same(
+                    filter_key(app_id, 0, permit),
+                    filter_key(app_id, 2, permit)
+                ));
+                assert!(!same(
+                    filter_key(app_id, 1, permit),
+                    filter_key(app_id, 3, permit)
+                ));
+            }
+        }
+        assert_eq!(seen.len(), 16);
+    }
+
+    #[test]
+    fn owned_sublayer_check_accepts_current_and_legacy_weights_for_cleanup() {
+        let mut provider = PROVIDER;
+        let base = FWPM_SUBLAYER0 {
+            subLayerKey: LAYER,
+            displayData: display(),
+            providerKey: &mut provider,
+            flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+            providerData: marker(),
+            weight: SUBLAYER_WEIGHT,
+        };
+        assert!(is_owned_sublayer(&base));
+        assert!(is_owned_sublayer(&FWPM_SUBLAYER0 {
+            weight: LEGACY_SUBLAYER_WEIGHT,
+            ..base
+        }));
+        for foreign in [
+            FWPM_SUBLAYER0 {
+                weight: 0x300,
+                ..base
+            },
+            FWPM_SUBLAYER0 {
+                subLayerKey: GUID::default(),
+                ..base
+            },
+            FWPM_SUBLAYER0 {
+                providerKey: null_mut(),
+                ..base
+            },
+            FWPM_SUBLAYER0 { flags: 0, ..base },
+            FWPM_SUBLAYER0 {
+                providerData: FWP_BYTE_BLOB::default(),
+                ..base
+            },
+        ] {
+            assert!(!is_owned_sublayer(&foreign));
         }
     }
 }

@@ -70,12 +70,47 @@ pub struct TcpRelay {
 impl TcpRelay {
     /// Accepts one Xray outbound object. Upstream diagnostics can contain secrets.
     pub fn from_outbound(outbound: &Value) -> Result<Self, Error> {
-        let config = json!({"outbounds": [outbound]}).to_string();
-        let parsed = xray_config::parse_xray_json(&config).map_err(|_| Error::Configuration)?;
-        if !parsed.diagnostics.is_empty() || parsed.config.outbounds.len() != 1 {
+        Self::from_outbounds_inner(std::slice::from_ref(outbound), None)
+    }
+
+    /// Accepts a slice of Xray outbound objects (such as a `dialerProxy` chain)
+    /// and compiles the outbound identified by `target_tag`. Upstream diagnostics
+    /// can contain secrets.
+    pub fn from_outbounds(target_tag: &str, outbounds: &[Value]) -> Result<Self, Error> {
+        Self::from_outbounds_inner(outbounds, Some(target_tag))
+    }
+
+    fn from_outbounds_inner(outbounds: &[Value], target_tag: Option<&str>) -> Result<Self, Error> {
+        if outbounds.is_empty() {
             return Err(Error::Configuration);
         }
-        let item = &parsed.config.outbounds[0];
+        let config = json!({"outbounds": outbounds}).to_string();
+        let mut parsed = xray_config::parse_xray_json(&config).map_err(|_| Error::Configuration)?;
+        if !parsed.diagnostics.is_empty() {
+            return Err(Error::Configuration);
+        }
+        let target_index = match target_tag {
+            Some(tag) => {
+                if tag.is_empty() {
+                    return Err(Error::Configuration);
+                }
+                let index = parsed
+                    .config
+                    .outbounds
+                    .iter()
+                    .position(|outbound| outbound.tag.as_deref() == Some(tag))
+                    .ok_or(Error::Configuration)?;
+                parsed.config.default_outbound_tag = Some(tag.to_owned());
+                index
+            }
+            None => {
+                if parsed.config.outbounds.len() != 1 {
+                    return Err(Error::Configuration);
+                }
+                0
+            }
+        };
+        let item = &parsed.config.outbounds[target_index];
         let may_share = item.mux.is_some() || item.proxy_settings.is_some();
         let raw_transport = matches!(item.stream.transport, StreamTransport::Raw);
         let no_tcp_masks = item.stream.tcp_fragment.is_none()
@@ -121,10 +156,11 @@ impl TcpRelay {
                 let isolated = (!may_share && !dedicated && xhttp_tcp).then_some(config);
                 (dedicated, isolated, false)
             }
-            TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::Masque(_) => {
-                (false, None, false)
-            }
-            TcpOutbound::Freedom(_) | TcpOutbound::External(_) | TcpOutbound::Chained { .. } => {
+            TcpOutbound::Hysteria(_)
+            | TcpOutbound::Wireguard(_)
+            | TcpOutbound::Masque(_)
+            | TcpOutbound::Chained { .. } => (false, None, false),
+            TcpOutbound::Freedom(_) | TcpOutbound::External(_) => {
                 return Err(Error::Configuration);
             }
         };
@@ -482,7 +518,15 @@ fn select_outbound(config: Arc<CoreConfig>) -> Result<TcpOutbound, Error> {
         .select_tcp_outbound()
         .map_err(|_| Error::Configuration)?
     {
-        TcpOutbound::Freedom(_) | TcpOutbound::Chained { .. } => Err(Error::Configuration),
+        TcpOutbound::Freedom(_) | TcpOutbound::External(_) => Err(Error::Configuration),
+        TcpOutbound::Chained { outbound, .. }
+            if matches!(
+                outbound.as_ref(),
+                TcpOutbound::Freedom(_) | TcpOutbound::External(_)
+            ) =>
+        {
+            Err(Error::Configuration)
+        }
         other => Ok(other),
     }
 }
@@ -1180,5 +1224,155 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn from_outbounds_compiles_reality_over_vless_and_vless_over_socks5_chains() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let pbk = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        let entry_vless = json!({
+            "tag": "entry",
+            "protocol": "vless",
+            "settings": {
+                "address": "entry.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "entry.example"}
+            }
+        });
+        let exit_reality = json!({
+            "tag": "exit-reality",
+            "protocol": "vless",
+            "settings": {
+                "address": "exit.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "reality",
+                "realitySettings": {
+                    "serverName": "example.com",
+                    "fingerprint": "chrome",
+                    "publicKey": pbk,
+                    "shortId": "01020304"
+                },
+                "sockopt": {
+                    "dialerProxy": "entry"
+                }
+            }
+        });
+
+        // Target tag is placed second to prove selection targets `target_tag` rather than index 0.
+        let reality_chain =
+            TcpRelay::from_outbounds("exit-reality", &[entry_vless, exit_reality]).unwrap();
+        assert_eq!(reality_chain.transport(), "VLESS REALITY");
+        assert!(!reality_chain.supports_redirect());
+        assert!(matches!(
+            reality_chain.require_dedicated_tcp(),
+            Err(Error::SharedCarrier)
+        ));
+        assert!(reality_chain.warm_pool().is_none());
+        assert!(matches!(
+            reality_chain.outbound,
+            TcpOutbound::Chained { .. }
+        ));
+
+        let socks_hop = json!({
+            "tag": "socks-hop",
+            "protocol": "socks",
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 1080
+            }
+        });
+        let vless_over_socks = json!({
+            "tag": "vless-over-socks",
+            "protocol": "vless",
+            "settings": {
+                "address": "exit.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "exit.example"},
+                "sockopt": {
+                    "dialerProxy": "socks-hop"
+                }
+            }
+        });
+
+        let socks_chain =
+            TcpRelay::from_outbounds("vless-over-socks", &[socks_hop, vless_over_socks]).unwrap();
+        assert_eq!(socks_chain.transport(), "VLESS TLS");
+        assert!(!socks_chain.supports_redirect());
+        assert!(socks_chain.warm_pool().is_none());
+        assert!(matches!(socks_chain.outbound, TcpOutbound::Chained { .. }));
+    }
+
+    #[test]
+    fn from_outbounds_rejects_empty_missing_target_and_missing_hop() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let entry = json!({
+            "tag": "entry",
+            "protocol": "vless",
+            "settings": {
+                "address": "entry.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "entry.example"}
+            }
+        });
+        let chained_missing_hop = json!({
+            "tag": "exit",
+            "protocol": "vless",
+            "settings": {
+                "address": "exit.example",
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "exit.example"},
+                "sockopt": {
+                    "dialerProxy": "missing-hop"
+                }
+            }
+        });
+
+        assert!(matches!(
+            TcpRelay::from_outbounds("entry", &[]),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            TcpRelay::from_outbounds("missing-target", std::slice::from_ref(&entry)),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            TcpRelay::from_outbounds("exit", &[chained_missing_hop]),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            TcpRelay::from_outbounds("direct", &[json!({"tag": "direct", "protocol": "freedom"})]),
+            Err(Error::Configuration)
+        ));
     }
 }

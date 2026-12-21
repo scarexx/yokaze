@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io::{self, Read},
     net::{IpAddr, SocketAddr},
@@ -129,9 +129,9 @@ impl LivePolicy {
                 Ok((check, url))
             })
             .collect::<io::Result<_>>()?;
-        let mut server_ips = std::collections::HashSet::new();
+        let mut server_ips = HashSet::new();
         let mut relays = BTreeMap::new();
-        for (name, config) in compiled.xray_nodes {
+        for (name, config) in &compiled.xray_nodes {
             for ptr in [
                 "/settings/vnext/0/address",
                 "/settings/servers/0/address",
@@ -145,14 +145,19 @@ impl LivePolicy {
                     server_ips.insert(ip);
                 }
             }
-            let relay = TcpRelay::from_outbound(&config).map_err(io::Error::other)?;
+            let relay = if outbound_dialer_proxy(config).is_some() {
+                let chain = collect_dialer_chain(name, &compiled, &selections)?;
+                TcpRelay::from_outbounds(name, &chain).map_err(io::Error::other)?
+            } else {
+                TcpRelay::from_outbound(config).map_err(io::Error::other)?
+            };
             if redirect && !relay.supports_redirect() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "proxy node requires an unsupported redirected carrier",
                 ));
             }
-            relays.insert(name, Arc::new(relay));
+            relays.insert(name.clone(), Arc::new(relay));
         }
         let mut awg_outbounds = BTreeMap::new();
         for (name, standalone) in compiled.awg_nodes {
@@ -924,6 +929,134 @@ impl LivePolicy {
     }
 }
 
+const CHAIN_DIRECT_TAG: &str = "__yokaze_direct__";
+
+fn outbound_dialer_proxy(config: &serde_json::Value) -> Option<&str> {
+    config
+        .pointer("/streamSettings/sockopt/dialerProxy")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config
+                .pointer("/proxySettings/tag")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn rewrite_dialer_proxy(outbound: &mut serde_json::Value, new_tag: &str) {
+    if let Some(slot) = outbound.pointer_mut("/streamSettings/sockopt/dialerProxy")
+        && slot.as_str().is_some_and(|s| !s.is_empty())
+    {
+        *slot = serde_json::Value::String(new_tag.to_owned());
+    } else if let Some(slot) = outbound.pointer_mut("/proxySettings/tag")
+        && slot.as_str().is_some_and(|s| !s.is_empty())
+    {
+        *slot = serde_json::Value::String(new_tag.to_owned());
+    }
+}
+
+fn collect_dialer_chain(
+    start_name: &str,
+    compiled: &CompiledOutbounds,
+    selections: &Selections,
+) -> io::Result<Vec<serde_json::Value>> {
+    let empty_health = Health::new();
+    let empty_auto = Selections::new();
+    let mut visited = HashSet::new();
+    let mut chain = Vec::new();
+    let mut needs_direct = false;
+    let mut current_name = start_name.to_owned();
+
+    loop {
+        if !visited.insert(current_name.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dialer-proxy chain contains a cycle",
+            ));
+        }
+        let Some(raw) = compiled.xray_nodes.get(&current_name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dialer-proxy references an unavailable or unsupported outbound",
+            ));
+        };
+        let mut outbound = raw.clone();
+        let Some(obj) = outbound.as_object_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compiled outbound must be a JSON object",
+            ));
+        };
+        obj.insert(
+            "tag".to_owned(),
+            serde_json::Value::String(current_name.clone()),
+        );
+
+        let next_hop = outbound_dialer_proxy(&outbound).map(str::to_owned);
+        match next_hop {
+            None => {
+                chain.push(outbound);
+                break;
+            }
+            Some(detour) => {
+                if detour == "DIRECT"
+                    || compiled.direct_nodes.contains(&detour)
+                    || (detour.eq_ignore_ascii_case("DIRECT")
+                        && !compiled.xray_nodes.contains_key(&detour))
+                {
+                    rewrite_dialer_proxy(&mut outbound, CHAIN_DIRECT_TAG);
+                    chain.push(outbound);
+                    needs_direct = true;
+                    break;
+                } else if compiled.xray_nodes.contains_key(&detour) {
+                    chain.push(outbound);
+                    current_name = detour;
+                } else if let Some(member) =
+                    compiled
+                        .groups
+                        .resolve(&detour, selections, &empty_health, &empty_auto)
+                {
+                    if member == "DIRECT" || compiled.direct_nodes.contains(member) {
+                        rewrite_dialer_proxy(&mut outbound, CHAIN_DIRECT_TAG);
+                        chain.push(outbound);
+                        needs_direct = true;
+                        break;
+                    } else if compiled.xray_nodes.contains_key(member) {
+                        rewrite_dialer_proxy(&mut outbound, member);
+                        chain.push(outbound);
+                        current_name = member.to_owned();
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "dialer-proxy references an unavailable or unsupported outbound",
+                        ));
+                    }
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "dialer-proxy references an unavailable or unsupported outbound",
+                    ));
+                }
+            }
+        }
+    }
+
+    if needs_direct {
+        if visited.contains(CHAIN_DIRECT_TAG) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dialer-proxy chain conflicts with reserved direct outbound tag",
+            ));
+        }
+        chain.push(serde_json::json!({
+            "tag": CHAIN_DIRECT_TAG,
+            "protocol": "freedom"
+        }));
+    }
+    Ok(chain)
+}
+
 fn status_matches(status: hyper::StatusCode, expected: Option<&str>) -> bool {
     let Some(spec) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
         return status.is_success();
@@ -1293,5 +1426,126 @@ rules:
             live.health.write().unwrap().0.clear();
             assert!(live.primary_node(false).is_none());
         }
+    }
+
+    #[test]
+    fn from_compiled_loads_reality_dialer_proxy_chains() {
+        let id = uuid::Uuid::new_v4();
+        let pbk = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let yaml = format!(
+            r#"
+proxies:
+  - name: base
+    type: direct
+  - name: entry
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: {id}
+    tls: true
+    servername: entry.example
+    client-fingerprint: chrome
+    reality-opts: {{public-key: {pbk}, short-id: "01020304"}}
+  - name: mid-direct
+    type: vless
+    server: 198.51.100.15
+    port: 443
+    uuid: {id}
+    tls: true
+    servername: mid.example
+    client-fingerprint: chrome
+    reality-opts: {{public-key: {pbk}, short-id: "01020304"}}
+    dialer-proxy: base
+  - name: via-direct
+    type: vless
+    server: 198.51.100.18
+    port: 443
+    uuid: {id}
+    tls: true
+    servername: direct-hop.example
+    client-fingerprint: chrome
+    reality-opts: {{public-key: {pbk}, short-id: "01020304"}}
+    dialer-proxy: DIRECT
+  - name: exit-reality
+    type: vless
+    server: 198.51.100.20
+    port: 443
+    uuid: {id}
+    flow: xtls-rprx-vision
+    tls: true
+    servername: exit.example
+    client-fingerprint: chrome
+    reality-opts: {{public-key: {pbk}, short-id: "01020304"}}
+    dialer-proxy: entry
+  - name: exit-via-direct-chain
+    type: vless
+    server: 198.51.100.25
+    port: 443
+    uuid: {id}
+    tls: true
+    servername: exit2.example
+    client-fingerprint: chrome
+    reality-opts: {{public-key: {pbk}, short-id: "01020304"}}
+    dialer-proxy: mid-direct
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [exit-reality, exit-via-direct-chain, via-direct, entry]
+rules:
+  - MATCH,PROXY
+"#
+        );
+        let source = RoutingSource::from_bytes(yaml.as_bytes()).unwrap();
+        let live = LivePolicy::from_compiled(
+            source.compiled_outbounds().unwrap(),
+            None,
+            false,
+            None,
+            source.udp_disabled_nodes(),
+            Default::default(),
+        )
+        .unwrap();
+
+        let entry = live.relays.get("entry").expect("entry relay must exist");
+        let exit = live
+            .relays
+            .get("exit-reality")
+            .expect("chained exit relay must exist");
+        let mid_direct = live
+            .relays
+            .get("mid-direct")
+            .expect("direct-hop relay must exist");
+        let via_direct = live
+            .relays
+            .get("via-direct")
+            .expect("DIRECT-hop relay must exist");
+        let exit_via_direct = live
+            .relays
+            .get("exit-via-direct-chain")
+            .expect("multi-hop direct-terminated relay must exist");
+
+        assert!(entry.supports_redirect());
+        assert!(!exit.supports_redirect());
+        assert!(!mid_direct.supports_redirect());
+        assert!(!via_direct.supports_redirect());
+        assert!(!exit_via_direct.supports_redirect());
+        assert_eq!(live.transport_of("entry"), Some("VLESS REALITY"));
+        assert_eq!(live.transport_of("exit-reality"), Some("VLESS REALITY"));
+        assert_eq!(live.primary_node(false).as_deref(), Some("exit-reality"));
+        assert!(live.server_ips.contains(&"198.51.100.10".parse().unwrap()));
+        assert!(live.server_ips.contains(&"198.51.100.20".parse().unwrap()));
+
+        // Redirect mode must reject profiles containing chained nodes.
+        let redirect_err = LivePolicy::from_compiled(
+            source.compiled_outbounds().unwrap(),
+            None,
+            true,
+            None,
+            source.udp_disabled_nodes(),
+            Default::default(),
+        )
+        .err()
+        .expect("redirect mode should reject chained outbounds");
+        assert_eq!(redirect_err.kind(), io::ErrorKind::Unsupported);
     }
 }

@@ -1076,7 +1076,12 @@ impl TunPolicy {
                 }
             }
         }
-        let Ok(permit) = self.owner_lookups.clone().try_acquire_owned() else {
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            self.owner_lookups.clone().acquire_owned(),
+        )
+        .await
+        else {
             return if required {
                 None
             } else {

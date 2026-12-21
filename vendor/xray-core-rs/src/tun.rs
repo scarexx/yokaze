@@ -223,6 +223,9 @@ const TCP_RECV_BUFFER_IDLE: Duration = Duration::from_secs(8);
 /// Maximum time an unconsumed passive TCP listener may remain in `Listen`
 /// state before housekeeping removes it and frees its receive buffer.
 const TCP_LISTENER_IDLE_TTL: Duration = Duration::from_secs(15);
+/// Maximum time a half-open TCP socket may remain in `SynReceived` without
+/// completing the 3-way handshake before housekeeping aborts and reclaims it.
+const TCP_LISTEN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard cap on simultaneously tracked passive TCP listeners awaiting a SYN.
 const MAX_IDLE_TCP_LISTENERS: usize = 64;
 /// Minimum slab size for `PacketDevice`'s reusable outbound packet arena.
@@ -2955,10 +2958,21 @@ impl TcpBridgeCloseGuard {
 impl Drop for TcpBridgeCloseGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.stack_tx.try_send(StackEvent::RemoteAborted {
+            let event = StackEvent::RemoteAborted {
                 handle: self.handle,
                 generation: self.generation,
-            });
+            };
+            match self.stack_tx.try_send(event) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(event)) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let tx = self.stack_tx.clone();
+                        handle.spawn(async move {
+                            let _ = tx.send(event).await;
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -4283,10 +4297,10 @@ impl TcpCloseWait {
     /// How long a flow may wait in `state`: see
     /// [`abort_stalled_closed_tcp_flows`].
     fn bound(state: tcp::State) -> Duration {
-        if state == tcp::State::FinWait2 {
-            TUN_TCP_LINGER
-        } else {
-            TUN_TCP_GIVE_UP
+        match state {
+            tcp::State::SynReceived => TCP_LISTEN_HANDSHAKE_TIMEOUT,
+            tcp::State::FinWait2 => TUN_TCP_LINGER,
+            _ => TUN_TCP_GIVE_UP,
         }
     }
 
@@ -4302,10 +4316,11 @@ fn close_wait_deadline(waits: &HashMap<SocketHandle, TcpCloseWait>) -> Option<To
 }
 
 /// Aborts the sockets of the flows whose bridge is gone and that the app does
-/// not let end: smoltcp has no timer for them, and each would keep its
-/// buffers and its place under the flow limit for as long as the app keeps
-/// its side as it is.
+/// not let end, as well as half-open `SynReceived` sockets whose 3-way
+/// handshake never completes: smoltcp has no timer for them, and each would
+/// keep its buffers and its place under the flow limit indefinitely.
 ///
+/// In SYN-RECEIVED the handshake is given `TCP_LISTEN_HANDSHAKE_TIMEOUT`.
 /// In FIN-WAIT-2 everything is delivered and nothing more goes either way,
 /// and the socket is given `TUN_TCP_LINGER`. Before that the app still has
 /// data to read or a FIN to acknowledge, and the socket is given
@@ -4323,13 +4338,20 @@ fn abort_stalled_closed_tcp_flows(
     for (handle, flow) in flows {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         let state = socket.state();
-        if state != tcp::State::FinWait2 && !(flow.remote_closed && socket.is_open()) {
+        let stalled_handshake = state == tcp::State::SynReceived;
+        if !stalled_handshake
+            && state != tcp::State::FinWait2
+            && !(flow.remote_closed && socket.is_open())
+        {
             waits.remove(handle);
             continue;
         }
-        let undelivered = flow
-            .pending_remote_bytes
-            .saturating_add(socket.send_queue());
+        let undelivered = if stalled_handshake {
+            0
+        } else {
+            flow.pending_remote_bytes
+                .saturating_add(socket.send_queue())
+        };
         let wait = waits.entry(*handle).or_insert(TcpCloseWait {
             generation: flow.generation,
             state,
@@ -4943,20 +4965,34 @@ async fn bridge_tcp_flow_inner(
                                 (selection.outbound, selection.tag, Some(selection.node))
                             })
                         } else if is_dns_proxy {
-                            context
-                                .outbound_router
-                                .select_tcp_outbound_for_session_with_tag(
-                                    &route,
-                                    &dial_target,
-                                    true,
+                            let selected = match (&context.tun_router, routing_inbound_tag) {
+                                (Some(router), Some(tag)) => match router.dns_outbound_tag(tag) {
+                                    Some(outbound_tag) => context
+                                        .outbound_router
+                                        .select_tcp_outbound_for_tag(&outbound_tag),
+                                    None => context
+                                        .outbound_router
+                                        .select_tcp_outbound_for_session_with_tag(
+                                            &route,
+                                            &dial_target,
+                                            true,
+                                        ),
+                                },
+                                _ => context
+                                    .outbound_router
+                                    .select_tcp_outbound_for_session_with_tag(
+                                        &route,
+                                        &dial_target,
+                                        true,
+                                    ),
+                            };
+                            selected.map(|selection| {
+                                (
+                                    TcpSessionOutbound::Transport(selection.outbound),
+                                    selection.tag,
+                                    Some(selection.node),
                                 )
-                                .map(|selection| {
-                                    (
-                                        TcpSessionOutbound::Transport(selection.outbound),
-                                        selection.tag,
-                                        Some(selection.node),
-                                    )
-                                })
+                            })
                         } else {
                             context.outbound_router
                                 .select_tcp_session_outbound_with_tag_and_resolver(
@@ -7588,7 +7624,9 @@ fn admit_tcp_listener(
 ) {
     let now = TokioInstant::now();
     if let Some(listener) = listeners.get_mut(&endpoint) {
-        listener.created_at = now;
+        if sockets.get::<tcp::Socket>(listener.handle).is_listening() {
+            listener.created_at = now;
+        }
         return;
     }
 
@@ -7633,10 +7671,16 @@ fn prune_idle_tcp_listeners(
     let mut expired = Vec::new();
     for (endpoint, listener) in listeners.iter() {
         let socket = sockets.get::<tcp::Socket>(listener.handle);
-        if !socket.is_listening() {
-            continue;
-        }
-        let due = listener.created_at + TCP_LISTENER_IDLE_TTL;
+        let ttl = match socket.state() {
+            tcp::State::Listen => TCP_LISTENER_IDLE_TTL,
+            tcp::State::SynReceived => TCP_LISTEN_HANDSHAKE_TIMEOUT,
+            tcp::State::Closed | tcp::State::TimeWait => {
+                expired.push((*endpoint, listener.handle));
+                continue;
+            }
+            _ => continue,
+        };
+        let due = listener.created_at + ttl;
         if now >= due {
             expired.push((*endpoint, listener.handle));
         } else {
@@ -7656,8 +7700,18 @@ fn evict_oldest_idle_tcp_listener(
 ) {
     let oldest = listeners
         .iter()
-        .filter(|(_, listener)| sockets.get::<tcp::Socket>(listener.handle).is_listening())
-        .min_by_key(|(_, listener)| listener.created_at)
+        .filter(|(_, listener)| {
+            matches!(
+                sockets.get::<tcp::Socket>(listener.handle).state(),
+                tcp::State::Listen | tcp::State::SynReceived
+            )
+        })
+        .min_by_key(|(_, listener)| {
+            (
+                sockets.get::<tcp::Socket>(listener.handle).state() != tcp::State::Listen,
+                listener.created_at,
+            )
+        })
         .map(|(endpoint, listener)| (*endpoint, listener.handle));
     if let Some((endpoint, handle)) = oldest {
         listeners.remove(&endpoint);
@@ -14945,5 +14999,185 @@ mod tests {
         assert_eq!(budget.scratch_bulk_handles.capacity(), 0);
         assert_eq!(budget.scratch_closed_handles.capacity(), 0);
         assert_eq!(budget.scratch_upload_arena.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_close_guard_drop_delivers_remote_aborted_when_channel_is_full() {
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(Vec::new()),
+            tcp::SocketBuffer::new(Vec::new()),
+        ));
+        let (stack_tx, mut stack_rx) = mpsc::channel(1);
+        stack_tx
+            .try_send(StackEvent::RemoteOpened {
+                handle,
+                generation: 1,
+                upload_queue_packets: None,
+            })
+            .expect("fill bounded stack_tx channel");
+
+        let guard = TcpBridgeCloseGuard::new(handle, 7, stack_tx);
+        drop(guard);
+
+        assert!(matches!(
+            stack_rx.recv().await,
+            Some(StackEvent::RemoteOpened {
+                handle: opened_handle,
+                generation: 1,
+                ..
+            }) if opened_handle == handle
+        ));
+        let aborted = tokio::time::timeout(Duration::from_secs(2), stack_rx.recv())
+            .await
+            .expect("spawned fallback must deliver RemoteAborted once channel drains");
+        assert!(matches!(
+            aborted,
+            Some(StackEvent::RemoteAborted {
+                handle: aborted_handle,
+                generation: 7,
+            }) if aborted_handle == handle
+        ));
+    }
+
+    #[test]
+    fn stale_listen_and_syn_received_tcp_listeners_are_reclaimed_after_timeout() {
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let listen_ip = Ipv4Addr::new(203, 0, 113, 30);
+        let syn_ip = Ipv4Addr::new(203, 0, 113, 31);
+        let listen_ep = IpEndpoint::new(IpAddress::Ipv4(listen_ip), 443);
+        let syn_ep = IpEndpoint::new(IpAddress::Ipv4(syn_ip), 443);
+
+        let mut device = PacketDevice::new(1500);
+        let mut iface_config = InterfaceConfig::new(HardwareAddress::Ip);
+        iface_config.random_seed = DEFAULT_RANDOM_SEED;
+        let mut iface = Interface::new(iface_config, &mut device, Instant::now());
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut listeners = HashMap::new();
+
+        add_tcp_listener(&mut sockets, &mut listeners, listen_ep, 1500);
+        add_tcp_listener(&mut sockets, &mut listeners, syn_ep, 1500);
+        let syn_handle = listeners[&syn_ep].handle;
+
+        // Transition syn_ep to State::SynReceived (half-open handshake).
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            51_000,
+            syn_ip,
+            443,
+            1_000,
+            0,
+            TCP_SYN,
+            &[],
+        )));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        assert_eq!(
+            sockets
+                .get::<tcp::Socket>(listeners[&listen_ep].handle)
+                .state(),
+            tcp::State::Listen
+        );
+        assert_eq!(
+            sockets.get::<tcp::Socket>(syn_handle).state(),
+            tcp::State::SynReceived
+        );
+
+        let base = listeners[&listen_ep]
+            .created_at
+            .max(listeners[&syn_ep].created_at);
+        assert!(prune_idle_tcp_listeners(&mut sockets, &mut listeners, base).is_some());
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(sockets.iter().count(), 2);
+
+        let after_listen_ttl = base + TCP_LISTENER_IDLE_TTL + Duration::from_secs(1);
+        let next = prune_idle_tcp_listeners(&mut sockets, &mut listeners, after_listen_ttl);
+        assert!(!listeners.contains_key(&listen_ep));
+        assert!(listeners.contains_key(&syn_ep));
+        assert_eq!(sockets.iter().count(), 1);
+        assert!(next.is_some());
+
+        let after_handshake_timeout = base + TCP_LISTEN_HANDSHAKE_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(
+            prune_idle_tcp_listeners(&mut sockets, &mut listeners, after_handshake_timeout),
+            None
+        );
+        assert!(listeners.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+    }
+
+    #[test]
+    fn stalled_syn_received_tcp_flow_is_aborted_after_handshake_timeout() {
+        let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let server_ip = Ipv4Addr::new(203, 0, 113, 32);
+        let endpoint = IpEndpoint::new(IpAddress::Ipv4(server_ip), 443);
+
+        let mut device = PacketDevice::new(1500);
+        let mut iface_config = InterfaceConfig::new(HardwareAddress::Ip);
+        iface_config.random_seed = DEFAULT_RANDOM_SEED;
+        let mut iface = Interface::new(iface_config, &mut device, Instant::now());
+        iface.set_any_ip(true);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut listeners = HashMap::new();
+        add_tcp_listener(&mut sockets, &mut listeners, endpoint, 1500);
+        let handle = listeners.remove(&endpoint).unwrap().handle;
+
+        device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            client_ip,
+            51_001,
+            server_ip,
+            443,
+            2_000,
+            0,
+            TCP_SYN,
+            &[],
+        )));
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::SynReceived
+        );
+
+        let (to_remote, _from_stack) = mpsc::channel(1);
+        let mut flows = HashMap::from([(handle, test_tcp_flow(1, Some(to_remote)))]);
+        let mut budget = test_flow_budget(256);
+        let mut waits = HashMap::new();
+        let start = TokioInstant::now();
+
+        assert!(!abort_stalled_closed_tcp_flows(
+            &mut sockets,
+            &flows,
+            &mut waits,
+            start
+        ));
+        assert_eq!(
+            close_wait_deadline(&waits),
+            Some(start + TCP_LISTEN_HANDSHAKE_TIMEOUT)
+        );
+        assert!(!abort_stalled_closed_tcp_flows(
+            &mut sockets,
+            &flows,
+            &mut waits,
+            start + TCP_LISTEN_HANDSHAKE_TIMEOUT - Duration::from_secs(1),
+        ));
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::SynReceived
+        );
+
+        assert!(abort_stalled_closed_tcp_flows(
+            &mut sockets,
+            &flows,
+            &mut waits,
+            start + TCP_LISTEN_HANDSHAKE_TIMEOUT,
+        ));
+        assert_eq!(close_wait_deadline(&waits), None);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Closed
+        );
+        cleanup_closed_tcp_flows(&mut sockets, &mut flows, &mut budget);
+        assert!(flows.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
     }
 }
