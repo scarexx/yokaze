@@ -271,29 +271,60 @@ impl Ui {
         let progress =
             (1. - (self.rail_pos.value(self.now) - self.rail_index()).abs()).clamp(0., 1.);
         let size = if active {
-            21. + motion::stretch(progress, 2.5)
+            20. + motion::stretch(progress, 2.5)
         } else {
-            21.
+            20.
         };
-        let d = row()
-            .relative()
-            .h(px(44.))
-            .rounded(px(15.))
-            .when(self.rail_wide, |s| s.w(px(176.)).px_3().gap_3())
-            .when(!self.rail_wide, |s| s.w(px(44.)).justify_center())
-            .child(
-                row()
-                    .size(px(24.))
-                    .justify_center()
-                    .child(art::icon(icon_id, size, color)),
-            )
-            .when(self.rail_wide, |s| {
-                s.child(text(label, 14., color).font_weight(if active {
+        let d = if self.rail_wide {
+            row()
+                .relative()
+                .h(px(44.))
+                .w(px(192.))
+                .px_3()
+                .gap_3()
+                .rounded(px(15.))
+                .child(
+                    row()
+                        .size(px(24.))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(art::icon(icon_id, size, color)),
+                )
+                .child(text(label, 14., color).font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 }))
-            });
+        } else {
+            col()
+                .relative()
+                .w(px(72.))
+                .h(px(52.))
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .rounded(px(13.))
+                .child(
+                    row()
+                        .size(px(22.))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(art::icon(icon_id, size - 1., color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(14.))
+                        .text_color(rgb(if active { FG } else { PEARL }))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+        };
         interactive(d, id, label, Role::Tab, false)
             .aria_selected(active)
             .when(!self.rail_wide, |s| s.tooltip(tooltip_text(label)))
@@ -316,34 +347,80 @@ impl Ui {
         icon_id: usize,
         icon_color: u32,
         label: &'static str,
+        compact_label: &'static str,
+        active: bool,
         badge: bool,
         cx: &Context<Self>,
         action: impl Fn(&mut Ui, &mut Context<Ui>) + 'static,
     ) -> Stateful<Div> {
-        let d = row()
-            .relative()
-            .h(px(38.))
-            .rounded(px(13.))
-            .when(self.rail_wide, |s| s.w(px(176.)).px_3().gap_3())
-            .when(!self.rail_wide, |s| s.w(px(38.)).justify_center())
-            .child(
-                row()
-                    .size(px(24.))
-                    .justify_center()
-                    .child(art::icon(icon_id, 18., icon_color)),
-            )
-            .when(self.rail_wide, |s| s.child(text(label, 13., MUTED)))
-            .when(badge, |r| {
-                r.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .right(px(4.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(rgb(CORAL)),
+        let fg = if active { LAVENDER } else { icon_color };
+        let text_col = if active { FG } else { PEARL };
+        let d = if self.rail_wide {
+            row()
+                .relative()
+                .h(px(38.))
+                .w(px(192.))
+                .px_3()
+                .gap_3()
+                .rounded(px(13.))
+                .when(active, |s| s.bg(rgb(PANEL_HI)))
+                .child(
+                    row()
+                        .size(px(24.))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(art::icon(icon_id, 18., fg)),
                 )
-            });
+                .child(
+                    text(label, 13., if active { FG } else { MUTED }).font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    }),
+                )
+        } else {
+            col()
+                .relative()
+                .w(px(72.))
+                .min_h(px(44.))
+                .py(px(4.))
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .rounded(px(12.))
+                .when(active, |s| s.bg(rgb(PANEL_HI)))
+                .child(
+                    row()
+                        .size(px(20.))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(art::icon(icon_id, 16.5, fg)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(rgb(text_col))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .whitespace_nowrap()
+                        .child(compact_label),
+                )
+        }
+        .when(badge, |r| {
+            r.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(6.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(CORAL)),
+            )
+        });
         interactive(d, id, label, Role::Button, false)
             .tooltip(tooltip_text(if id == "rail-size" {
                 format!("{label}  ·  Ctrl+B")
@@ -375,28 +452,64 @@ impl Ui {
             )
         });
 
-        let (dot_col, dot_label) = if rollback {
-            (CORAL, self.t("Восстановить сеть", "Recovery needed"))
+        let (dot_col, dot_label, dot_short) = if rollback {
+            (
+                CORAL,
+                self.t("Восстановить сеть", "Recovery needed"),
+                self.t("Откат", "Fix"),
+            )
         } else if is_online && self.active_route_mode() == RouteMode::Direct {
-            (WARM, self.t("Без VPN", "Bypass VPN"))
+            (
+                WARM,
+                self.t("Без VPN", "Bypass VPN"),
+                self.t("Прямо", "Direct"),
+            )
         } else if is_online {
-            (GREEN, self.t("Туннель подключён", "Tunnel connected"))
+            (
+                GREEN,
+                self.t("Туннель подключён", "Tunnel connected"),
+                self.t("Вкл", "On"),
+            )
         } else if is_conn {
-            (WARM, self.t("Подключение…", "Connecting…"))
+            (
+                WARM,
+                self.t("Подключение…", "Connecting…"),
+                self.t("Связь…", "Sync…"),
+            )
         } else if self.scm.is_some_and(|s| s.stopped) {
-            (WARM, self.t("Служба остановлена", "Service stopped"))
+            (
+                WARM,
+                self.t("Служба остановлена", "Service stopped"),
+                self.t("Стоп", "Stop"),
+            )
         } else if self.status.is_none() && self.plan.profile == 0 {
-            (MUTED, self.t("Нет профиля", "No profile"))
+            (
+                MUTED,
+                self.t("Нет профиля", "No profile"),
+                self.t("Профиль", "Setup"),
+            )
         } else if self.status.is_none() {
-            (MUTED, self.t("Нет связи со службой", "Service unavailable"))
+            (
+                MUTED,
+                self.t("Нет связи со службой", "Service unavailable"),
+                self.t("Офлайн", "Offline"),
+            )
         } else if !self
             .status
             .as_ref()
             .is_some_and(|s| s.network == NetworkState::Disconnected)
         {
-            (WARM, self.t("Проверьте сеть", "Check network"))
+            (
+                WARM,
+                self.t("Проверьте сеть", "Check network"),
+                self.t("Сеть", "Check"),
+            )
         } else {
-            (MUTED, self.t("Туннель отключён", "Disconnected"))
+            (
+                MUTED,
+                self.t("Туннель отключён", "Disconnected"),
+                self.t("Выкл", "Off"),
+            )
         };
 
         let shield_col = if rollback {
@@ -408,11 +521,56 @@ impl Ui {
         };
 
         let status_dot = interactive(
-            row()
-                .h(px(32.))
-                .rounded_full()
-                .when(self.rail_wide, |s| s.w(px(176.)).px_3().gap_2())
-                .when(!self.rail_wide, |s| s.justify_center().w(px(32.))),
+            if self.rail_wide {
+                row()
+                    .min_h(px(34.))
+                    .w(px(192.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .rounded_full()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(rgb(dot_col))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(rems(13. / 16.))
+                            .line_height(rems(17. / 16.))
+                            .text_color(rgb(PEARL))
+                            .child(dot_label),
+                    )
+            } else {
+                row()
+                    .justify_center()
+                    .items_center()
+                    .h(px(30.))
+                    .w(px(72.))
+                    .px(px(6.))
+                    .gap(px(5.))
+                    .rounded_full()
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(rgb(dot_col))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(13.))
+                            .text_color(rgb(PEARL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .child(dot_short),
+                    )
+            },
             "rail-status-dot",
             dot_label,
             Role::Button,
@@ -424,36 +582,36 @@ impl Ui {
             dot_label
         )))
         .hover(|s| s.bg(rgb(0x121216)))
-        .child(div().size(px(8.)).rounded_full().bg(rgb(dot_col)))
-        .when(self.rail_wide, |s| {
-            s.child(text(dot_label, 12., MUTED).min_w_0().truncate())
-        })
         .on_click(cx.listener(|ui, _, _, cx| {
             ui.go(1);
             cx.notify()
         }));
 
+        let rail_step = if self.rail_wide { 52. } else { 58. };
+        let on_diag = self.page == 7;
+        let on_shield = self.page == 6 && self.settings_sub == 3;
+
         col()
-            .w(px(if self.rail_wide { 200. } else { 64. }))
+            .w(px(if self.rail_wide { 216. } else { 84. }))
             .h_full()
             .flex_shrink_0()
             .items_center()
             .bg(rgb(RAIL_BG))
             .pt(px(12.))
-            .pb_4()
+            .pb_3()
             .child(
                 col()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(if self.rail_wide { 8. } else { 6. }))
                     .relative()
                     .child(
                         div()
                             .absolute()
                             .left_0()
-                            .top(px(52. * self.rail_pos.value(self.now)))
-                            .w(px(if self.rail_wide { 176. } else { 44. }))
-                            .h(px(44.))
-                            .rounded(px(15.))
+                            .top(px(rail_step * self.rail_pos.value(self.now)))
+                            .w(px(if self.rail_wide { 192. } else { 72. }))
+                            .h(px(if self.rail_wide { 44. } else { 52. }))
+                            .rounded(px(if self.rail_wide { 15. } else { 13. }))
                             .bg(rgb(SELECTED)),
                     )
                     .child(self.rail_tab(
@@ -497,7 +655,7 @@ impl Ui {
             .child(
                 col()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(if self.rail_wide { 6. } else { 4. }))
                     .when(self.rail_toggle, |s| {
                         s.child(self.rail_icon_btn(
                             "rail-size",
@@ -508,6 +666,8 @@ impl Ui {
                             } else {
                                 self.t("Развернуть", "Expand")
                             },
+                            self.t("Шире", "Expand"),
+                            false,
                             false,
                             cx,
                             |ui, _| ui.rail_open = Some(!ui.rail_wide),
@@ -518,6 +678,8 @@ impl Ui {
                         40,
                         MUTED,
                         self.t("Диагностика", "Diagnostics"),
+                        self.t("Диагн.", "Diag."),
+                        on_diag,
                         has_alert,
                         cx,
                         |ui, _| {
@@ -530,6 +692,8 @@ impl Ui {
                         8,
                         shield_col,
                         self.t("Защита", "Protection"),
+                        self.t("Защита", "Shield"),
+                        on_shield,
                         rollback,
                         cx,
                         move |ui, _| {
@@ -542,7 +706,7 @@ impl Ui {
                     ))
                     .child(
                         div()
-                            .w(px(if self.rail_wide { 152. } else { 28. }))
+                            .w(px(if self.rail_wide { 168. } else { 52. }))
                             .h(px(1.))
                             .bg(rgb(LINE)),
                     )
@@ -957,9 +1121,11 @@ impl Ui {
                         None,
                         reset_label.to_owned(),
                         None,
+                        None,
                         is_subscription,
                         false,
                         false,
+                        None,
                         cx,
                         move |ui| ui.apply_server_modal_choice(&target_sub, None),
                     ));
@@ -976,9 +1142,11 @@ impl Ui {
                     None,
                     self.t("Через VPN", "Via VPN").to_owned(),
                     None,
+                    None,
                     is_auto,
-                    true,
                     false,
+                    false,
+                    None,
                     cx,
                     move |ui| ui.apply_server_modal_choice(&target_auto, Some("AUTO".into())),
                 ))
@@ -987,9 +1155,11 @@ impl Ui {
                     None,
                     self.t("Напрямую", "Direct").to_owned(),
                     None,
+                    None,
                     is_direct,
                     false,
                     false,
+                    None,
                     cx,
                     move |ui| ui.apply_server_modal_choice(&target_dir, Some("DIRECT".into())),
                 ))
@@ -998,9 +1168,11 @@ impl Ui {
                     None,
                     self.t("Блокировать", "Block").to_owned(),
                     None,
+                    None,
                     is_reject,
                     false,
                     false,
+                    None,
                     cx,
                     move |ui| ui.apply_server_modal_choice(&target_rej, Some("REJECT".into())),
                 ));
@@ -1020,63 +1192,29 @@ impl Ui {
             let member_cl = srv.member.clone();
             let favorite = self.favorites.contains(&srv.member);
             let pin = srv.member.clone();
+            let subtitle = crate::dashboard::distinct_node_label(&srv.display_name, &srv.member)
+                .or_else(|| {
+                    srv.country
+                        .as_ref()
+                        .filter(|c| c.to_lowercase() != srv.display_name.to_lowercase())
+                        .cloned()
+                });
+            let cursor_active = self.server_cursor.as_deref() == Some(&srv.member);
             rows = rows.child(
-                row()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            self.server_modal_row(
-                                ("modal-srv", idx),
-                                srv.iso.as_deref(),
-                                srv.display_name.clone(),
-                                srv.delay_ms,
-                                active,
-                                srv.recommended,
-                                true,
-                                cx,
-                                move |ui| {
-                                    ui.apply_server_modal_choice(
-                                        &target_cl,
-                                        Some(member_cl.clone()),
-                                    )
-                                },
-                            )
-                            .when(self.server_cursor.as_deref() == Some(&srv.member), |r| {
-                                r.border_color(rgb(LAVENDER))
-                            }),
-                        ),
-                    )
-                    .child(
-                        interactive(
-                            row().size(px(38.)).justify_center().rounded_full(),
-                            ("favorite", idx),
-                            if favorite {
-                                self.t("Убрать из избранного", "Remove favorite")
-                            } else {
-                                self.t("В избранное", "Add favorite")
-                            },
-                            Role::Button,
-                            false,
-                        )
-                        .hover(|s| s.bg(rgb(PANEL_ACTIVE)))
-                        .tooltip(tooltip_text(self.t(
-                            "Избранные серверы в начале списка",
-                            "Favorites appear first",
-                        )))
-                        .child(
-                            text(
-                                if favorite { "★" } else { "☆" },
-                                20.,
-                                if favorite { LAVENDER } else { MUTED },
-                            )
-                            .font_family("Segoe UI Symbol"),
-                        )
-                        .on_click(cx.listener(move |ui, _, _, cx| {
-                            ui.toggle_favorite(&pin);
-                            cx.notify()
-                        })),
-                    ),
+                self.server_modal_row(
+                    ("modal-srv", idx),
+                    srv.iso.as_deref(),
+                    srv.display_name.clone(),
+                    subtitle,
+                    srv.delay_ms,
+                    active,
+                    srv.recommended,
+                    true,
+                    Some((idx, favorite, pin)),
+                    cx,
+                    move |ui| ui.apply_server_modal_choice(&target_cl, Some(member_cl.clone())),
+                )
+                .when(cursor_active, |r| r.border_color(rgb(LAVENDER))),
             );
             shown += 1;
         }
@@ -1259,32 +1397,41 @@ impl Ui {
         id: impl Into<ElementId>,
         iso: Option<&str>,
         title: String,
+        subtitle: Option<String>,
         delay_ms: Option<u64>,
         active: bool,
         recommended: bool,
         allow_latency: bool,
+        favorite_ctrl: Option<(usize, bool, String)>,
         cx: &Context<Self>,
         on_pick: impl Fn(&mut Ui) + 'static,
-    ) -> Stateful<Div> {
-        let ping_text = delay_ms
-            .map(|ms| format!("{ms} {}", self.t("мс", "ms")))
-            .unwrap_or_else(|| self.t("Нет замера", "Not measured").into());
+    ) -> Div {
+        let ping_text = delay_ms.map(|ms| format!("{ms} {}", self.t("мс", "ms")));
         let ping_col = match delay_ms {
             Some(ms) if ms < 80 => GREEN,
             Some(ms) if ms < 180 => WARM,
             Some(_) => CORAL,
             None => MUTED,
         };
+        let sub_line = match (subtitle, recommended && delay_ms.is_some()) {
+            (Some(s), true) => Some(format!(
+                "{s}  ·  {}",
+                self.t("Минимальная задержка", "Lowest latency")
+            )),
+            (Some(s), false) => Some(s),
+            (None, true) => Some(self.t("Минимальная задержка", "Lowest latency").to_owned()),
+            (None, false) => None,
+        };
 
-        let d = split()
-            .w_full()
-            .flex_shrink_0()
-            .h(px(56.))
-            .px_3()
-            .rounded(px(12.))
-            .bg(rgb(if active { SELECTED } else { PANEL_HI }))
-            .border_1()
-            .border_color(rgb(if active { LAVENDER } else { PANEL_HI }))
+        let pick_inner = split()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(54.))
+            .pl_3()
+            .pr(px(if favorite_ctrl.is_some() { 6. } else { 12. }))
+            .py(px(8.))
+            .gap_3()
+            .rounded(px(11.))
             .child(
                 row()
                     .gap_3()
@@ -1293,7 +1440,7 @@ impl Ui {
                     .child(if active {
                         art::icon(12, 15., FG).into_any_element()
                     } else {
-                        div().size(px(13.)).flex_shrink_0().into_any_element()
+                        div().size(px(15.)).flex_shrink_0().into_any_element()
                     })
                     .child(if let Some(code) = iso {
                         catalog_art::country_flag(code, 22., 15.).into_any_element()
@@ -1304,43 +1451,80 @@ impl Ui {
                         col()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                text(title.clone(), 13.5, FG)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate(),
-                            )
-                            .when(recommended && delay_ms.is_some(), |c| {
-                                c.child(text(
-                                    self.t("Минимальная задержка", "Lowest latency"),
-                                    12.,
-                                    PEARL,
-                                ))
-                            }),
+                            .gap(px(2.))
+                            .child(text(title.clone(), 14., FG).font_weight(FontWeight::MEDIUM))
+                            .when_some(sub_line, |c, sub| c.child(text(sub, 12.5, MUTED))),
                     ),
             )
-            .child(
-                text(
-                    if allow_latency {
-                        ping_text
-                    } else {
-                        String::new()
-                    },
-                    12.5,
-                    ping_col,
-                )
-                .font_family("Consolas")
-                .flex_shrink_0(),
-            );
+            .when(allow_latency, |r| {
+                if let Some(pt) = ping_text {
+                    r.child(
+                        text(pt, 12.5, ping_col)
+                            .font_family("Consolas")
+                            .flex_shrink_0(),
+                    )
+                } else {
+                    r.child(text("—", 12.5, MUTED).flex_shrink_0())
+                }
+            });
 
-        interactive(d, id, title, Role::Button, false)
-            .hover(move |s| {
-                s.bg(rgb(if active { 0x202026 } else { PANEL_HI }))
-                    .border_color(rgb(BORDER_CTRL))
-            })
+        let pick_btn = interactive(pick_inner, id, title, Role::Button, false)
+            .hover(move |s| if active { s } else { s.bg(rgb(PANEL_ACTIVE)) })
             .on_click(cx.listener(move |ui, _, _, cx| {
                 on_pick(ui);
                 cx.notify()
-            }))
+            }));
+
+        let mut card = row()
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .pr(px(if favorite_ctrl.is_some() { 6. } else { 0. }))
+            .rounded(px(12.))
+            .bg(rgb(if active { SELECTED } else { PANEL_HI }))
+            .border_1()
+            .border_color(rgb(if active { LAVENDER } else { PANEL_HI }))
+            .hover(move |s| s.border_color(rgb(if active { LAVENDER } else { BORDER_CTRL })))
+            .child(pick_btn);
+
+        if let Some((idx, favorite, pin)) = favorite_ctrl {
+            card = card.child(
+                interactive(
+                    row()
+                        .size(px(34.))
+                        .justify_center()
+                        .rounded_full()
+                        .flex_shrink_0(),
+                    ("favorite", idx),
+                    if favorite {
+                        self.t("Убрать из избранного", "Remove favorite")
+                    } else {
+                        self.t("В избранное", "Add favorite")
+                    },
+                    Role::Button,
+                    false,
+                )
+                .hover(|s| s.bg(rgb(PANEL_ACTIVE)))
+                .tooltip(tooltip_text(self.t(
+                    "Избранные серверы в начале списка",
+                    "Favorites appear first",
+                )))
+                .child(
+                    text(
+                        if favorite { "★" } else { "☆" },
+                        18.,
+                        if favorite { LAVENDER } else { MUTED },
+                    )
+                    .font_family("Segoe UI Symbol"),
+                )
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    ui.toggle_favorite(&pin);
+                    cx.notify()
+                })),
+            );
+        }
+
+        card
     }
 
     fn apply_server_modal_choice(&mut self, target: &ServerModalTarget, choice: Option<String>) {
@@ -1735,8 +1919,8 @@ impl Render for Ui {
 
         let width = f32::from(w.viewport_size().width);
         self.compact = f32::from(w.viewport_size().height) < 700.;
-        self.rail_toggle = width >= 920.;
-        self.rail_wide = self.rail_toggle && self.rail_open.unwrap_or(width >= 1060.);
+        self.rail_toggle = width >= 880.;
+        self.rail_wide = self.rail_toggle && self.rail_open.unwrap_or(width >= 980.);
         let narrow = width < if self.rail_wide { 1096. } else { 960. };
 
         let is_home = self.page == 1;

@@ -130,20 +130,19 @@ impl Ui {
                         interactive(
                             row()
                                 .gap(px(6.))
-                                .h(px(40.))
-                                .px(px(13.))
+                                .h(px(38.))
+                                .px(px(14.))
                                 .rounded_full()
-                                .border(px(1.25))
-                                .border_color(rgb(LINE)),
+                                .bg(rgb(TONAL)),
                             "apps-pick-exe",
                             self.t("Добавить программу (.exe)", "Add app (.exe)"),
                             Role::Button,
                             false,
                         )
-                        .hover(|s| s.border_color(rgb(BORDER_CTRL)))
-                        .child(art::icon(11, 10., PEARL))
+                        .hover(|s| s.bg(rgb(SELECTED)))
+                        .child(art::icon(11, 10., FG))
                         .child(
-                            text(self.t("Программа", "App"), 12., FG)
+                            text(self.t("Программа", "App"), 13., FG)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .on_click(cx.listener(|ui, _, _, cx| {
@@ -155,7 +154,7 @@ impl Ui {
                         interactive(
                             row()
                                 .gap(px(6.))
-                                .h(px(40.))
+                                .h(px(38.))
                                 .px(px(13.))
                                 .rounded_full()
                                 .border(px(1.25))
@@ -165,10 +164,10 @@ impl Ui {
                             Role::Button,
                             false,
                         )
-                        .hover(|s| s.border_color(rgb(BORDER_CTRL)))
+                        .hover(|s| s.border_color(rgb(BORDER_CTRL)).bg(rgb(PANEL_HI)))
                         .child(art::icon(47, 11.5, MUTED))
                         .child(
-                            text(self.t("Папка", "Folder"), 12., PEARL)
+                            text(self.t("Папка", "Folder"), 13., PEARL)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .on_click(cx.listener(|ui, _, _, cx| {
@@ -183,14 +182,23 @@ impl Ui {
                     .gap_2()
                     .child(
                         interactive(
-                            row().h(px(40.)).px_3().rounded_full().bg(rgb(TONAL)),
+                            row()
+                                .gap(px(6.))
+                                .h(px(38.))
+                                .px(px(14.))
+                                .rounded_full()
+                                .bg(rgb(TONAL)),
                             "add-domain",
                             self.t("Добавить домен", "Add domain"),
                             Role::Button,
                             false,
                         )
                         .hover(|s| s.bg(rgb(SELECTED)))
-                        .child(text(self.t("+ Домен", "+ Domain"), 13., FG))
+                        .child(art::icon(11, 10., FG))
+                        .child(
+                            text(self.t("Домен", "Domain"), 13., FG)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
                         .on_click(cx.listener(|ui, _, w, cx| {
                             ui.services_search.clear();
                             ui.adding_custom = true;
@@ -330,9 +338,11 @@ impl Ui {
 
         interactive(
             row()
-                .gap(px(6.))
-                .h(px(40.))
-                .px(px(11.))
+                .gap(px(7.))
+                .min_h(px(36.))
+                .px(px(12.))
+                .py(px(5.))
+                .max_w(px(380.))
                 .rounded_full()
                 .bg(rgb(PANEL_HI))
                 .flex_shrink_0(),
@@ -347,19 +357,18 @@ impl Ui {
             catalog_art::country_flag(&code, 14., 10.).into_any_element()
         } else {
             div()
-                .size(px(5.))
+                .size(px(6.))
                 .rounded_full()
                 .bg(rgb(dot_col))
                 .flex_shrink_0()
                 .into_any_element()
         })
         .child(
-            text(label_str, 12.5, 0xe5e5ea)
+            text(label_str, 13., 0xe8e8ee)
                 .font_weight(FontWeight::MEDIUM)
-                .max_w(px(246.))
-                .truncate(),
+                .min_w_0(),
         )
-        .child(art::icon(18, 9., MUTED))
+        .child(art::icon(18, 9.5, MUTED))
         .on_click(cx.listener(move |ui, _, _, cx| {
             ui.open_server_modal(modal_target.clone());
             cx.notify()
@@ -456,21 +465,15 @@ impl Ui {
                                         .min_w_0()
                                         .flex_1()
                                         .child(
-                                            text(title.clone(), 13.5, FG)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate(),
+                                            text(title.clone(), 14., FG)
+                                                .font_weight(FontWeight::MEDIUM),
                                         )
                                         .when(is_folder, |c| {
-                                            c.child(
-                                                text(
-                                                    rule.app
-                                                        .trim_end_matches(['\\', '/'])
-                                                        .to_owned(),
-                                                    11.5,
-                                                    MUTED,
-                                                )
-                                                .truncate(),
-                                            )
+                                            c.child(text(
+                                                rule.app.trim_end_matches(['\\', '/']).to_owned(),
+                                                12.5,
+                                                MUTED,
+                                            ))
                                         }),
                                 ),
                             ("app-row-open", idx),
@@ -755,31 +758,34 @@ impl Ui {
                             .child(section_title(&label))
                             .child(
                                 interactive(
-                                    row()
-                                        .h(px(32.))
-                                        .px(px(10.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(rgb(if reset_confirm {
-                                            DANGER_BORDER
-                                        } else {
-                                            BORDER_CTRL
-                                        }))
-                                        .when(reset_confirm, |s| s.bg(rgb(DANGER_BG))),
+                                    row().h(px(32.)).px(px(12.)).rounded_full().when(
+                                        reset_confirm,
+                                        |s| {
+                                            s.border_1()
+                                                .border_color(rgb(DANGER_BORDER))
+                                                .bg(rgb(DANGER_BG))
+                                        },
+                                    ),
                                     "sites-reset-overrides",
                                     self.t("Сбросить к подписке", "Reset to subscription"),
                                     Role::Button,
                                     false,
                                 )
-                                .hover(|s| s.bg(rgb(PANEL_HI)))
+                                .hover(move |s| {
+                                    if reset_confirm {
+                                        s.bg(rgb(0x36181e))
+                                    } else {
+                                        s.bg(rgb(PANEL_HI))
+                                    }
+                                })
                                 .child(text(
                                     if reset_confirm {
                                         self.t("Подтвердить сброс", "Confirm reset")
                                     } else {
                                         self.t("Сбросить к подписке", "Reset to subscription")
                                     },
-                                    11.5,
-                                    if reset_confirm { CORAL } else { PEARL },
+                                    12.5,
+                                    if reset_confirm { CORAL } else { MUTED },
                                 ))
                                 .on_click(cx.listener(
                                     |ui, _, _, cx| {
@@ -830,9 +836,9 @@ impl Ui {
                                 .h(px(34.))
                                 .px_3()
                                 .gap_1()
-                                .rounded(px(11.))
+                                .rounded_full()
                                 .border_1()
-                                .border_color(rgb(if active { SELECTED } else { BORDER_CTRL }))
+                                .border_color(rgb(if active { SELECTED } else { LINE }))
                                 .when(active, |r| {
                                     r.bg(rgb(SELECTED)).child(art::icon(12, 13., FG))
                                 }),
@@ -948,11 +954,10 @@ impl Ui {
             row().gap(px(11.)).flex_1().min_w_0().child(icon).child(
                 text(
                     entry.name.clone(),
-                    13.5,
-                    if selected { FG } else { 0xd8d8de },
+                    14.,
+                    if selected { FG } else { 0xe0e0e6 },
                 )
-                .font_weight(FontWeight::MEDIUM)
-                .truncate(),
+                .font_weight(FontWeight::MEDIUM),
             ),
             SharedString::from(format!("site-row-{}", entry.id)),
             entry.name.clone(),

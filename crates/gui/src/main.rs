@@ -62,8 +62,8 @@ pub(crate) const PANEL: u32 = 0x111216;
 pub(crate) const PANEL_HI: u32 = 0x1d1e25;
 pub(crate) const PANEL_ACTIVE: u32 = 0x292a34;
 pub(crate) const FG: u32 = 0xf5f5f7;
-pub(crate) const PEARL: u32 = 0xd1d1d6;
-pub(crate) const MUTED: u32 = 0xb0b2c1;
+pub(crate) const PEARL: u32 = 0xdadbe4;
+pub(crate) const MUTED: u32 = 0xb8bac9;
 pub(crate) const LINE: u32 = 0x2a2c35;
 pub(crate) const BORDER_CTRL: u32 = 0x3e3e49;
 pub(crate) const BORDER_CTRL_HOVER: u32 = 0x5c5c6b;
@@ -274,10 +274,10 @@ pub(crate) fn col() -> Div {
 }
 
 pub(crate) fn text(label: impl Into<String>, n: f32, c: u32) -> Div {
-    let n = if n < 15. { (n + 1.).max(13.5) } else { n };
+    let n = if n < 15. { (n + 1.25).max(14.0) } else { n };
     div()
         .text_size(rems(n / 16.))
-        .line_height(rems(n * 1.4 / 16.))
+        .line_height(rems(n * 1.45 / 16.))
         .text_color(rgb(c))
         .child(label.into())
 }
@@ -298,7 +298,7 @@ pub(crate) fn tip_text(
 }
 
 pub(crate) fn caption(s: impl Into<String>) -> Div {
-    text(s, 12., MUTED)
+    text(s, 13., MUTED)
 }
 
 pub(crate) fn split() -> Div {
@@ -474,7 +474,8 @@ pub(crate) fn toggle(
 ) -> Stateful<Div> {
     let p = pos.clamp(0., 1.);
     let stretch = motion::stretch(p, 3.);
-    let track_col = motion::lerp_rgb(0x383842, GREEN, p);
+    let track_col = motion::lerp_rgb(0x383842, LAVENDER, p);
+    let thumb_col = motion::lerp_rgb(FG, BG, p);
     let track = div()
         .relative()
         .w(px(40.))
@@ -489,7 +490,7 @@ pub(crate) fn toggle(
                 .w(px(16. + stretch * 2.))
                 .h(px(16.))
                 .rounded_full()
-                .bg(rgb(0xffffff)),
+                .bg(rgb(thumb_col)),
         );
     interactive(
         row()
@@ -1548,14 +1549,22 @@ impl Ui {
         }
         let servers = self.available_servers();
         if let Some(found) = servers.iter().find(|s| s.member == target) {
-            return (found.iso.clone(), found.display_name.clone());
+            let label =
+                match crate::dashboard::distinct_node_label(&found.display_name, &found.member) {
+                    Some(extra) => format!("{} · {extra}", found.display_name),
+                    None => found.display_name.clone(),
+                };
+            return (found.iso.clone(), label);
         }
         let reg = crate::dashboard::region_info(target, self.en);
         let iso = reg.as_ref().map(|(_, _, iso)| (*iso).to_owned());
-        let name = reg
-            .as_ref()
-            .map_or_else(|| crate::dashboard::clean_node_name(target), |(l, _, _)| *l)
-            .to_owned();
+        let name = match reg {
+            Some((city, _, _)) => match crate::dashboard::distinct_node_label(city, target) {
+                Some(extra) => format!("{city} · {extra}"),
+                None => city.to_owned(),
+            },
+            None => crate::dashboard::display_node_name(target).to_owned(),
+        };
         (iso, name)
     }
 
