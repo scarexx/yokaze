@@ -87,6 +87,8 @@ impl Ui {
                     }),
                 )
                 .on_click(cx.listener(move |ui, _, _, cx| {
+                    ui.plan.full_mode = mode == RouteMode::Global;
+                    ui.save();
                     ui.send(Job::Control(Control::SetRouteMode { mode }));
                     cx.notify()
                 })),
