@@ -320,13 +320,49 @@ fn query_live_link_state() -> LinkState {
     })
 }
 
+/// Extracts the executable's parent directory from Windows SCM `lpBinaryPathName`.
+/// `windows-service 0.8.1` returns the raw command line in `ServiceConfig::executable_path`
+/// (e.g. `"C:\Program Files\Yokaze Alpha\yokaze-service.exe" --network-config "..."`),
+/// so calling `.parent()` directly fails with `ERROR_INVALID_NAME` (os error 123).
+fn parse_scm_binary_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let after = pos + 4;
+            if after == trimmed.len() || trimmed.as_bytes()[after].is_ascii_whitespace() {
+                &trimmed[..after]
+            } else {
+                trimmed.split_whitespace().next()?
+            }
+        } else {
+            trimmed.split_whitespace().next()?
+        }
+    };
+    let exe = exe.trim();
+    if exe.is_empty() {
+        return None;
+    }
+    Path::new(exe)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
 fn scm_service_binary_dir() -> Option<PathBuf> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     let svc = mgr
         .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)
         .ok()?;
     let cfg = svc.query_config().ok()?;
-    cfg.executable_path.parent().map(Path::to_path_buf)
+    let raw = cfg.executable_path.to_string_lossy();
+    parse_scm_binary_dir(&raw)
 }
 
 fn normalized_dir_key(dir: &Path) -> String {
@@ -358,7 +394,12 @@ fn sync_separate_scm_service_dir(
     if normalized_dir_key(install_dir) == normalized_dir_key(scm_dir) {
         return Ok(());
     }
-    if is_reparse_point(scm_dir)? || !scm_dir.is_dir() {
+    let meta = match fs::symlink_metadata(scm_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
         return Ok(());
     }
     fs::create_dir_all(scm_backup_dir)?;
@@ -382,6 +423,7 @@ fn sync_separate_scm_service_dir(
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(stamp_path, new_svc_sha.as_bytes());
+    let _ = cleanup_stale_old_binaries(scm_dir);
     Ok(())
 }
 
@@ -1045,10 +1087,16 @@ pub(crate) fn run_elevated_update_helper(tx_dir: &Path) -> io::Result<()> {
                         ok: true,
                         detail: "applied".into(),
                     },
-                    Err(e) => HelperReply {
-                        ok: false,
-                        detail: e.to_string(),
-                    },
+                    Err(e) => {
+                        let _ = fs::write(
+                            tx_dir.join("helper-last-error.txt"),
+                            format!("apply: {e}\n"),
+                        );
+                        HelperReply {
+                            ok: false,
+                            detail: e.to_string(),
+                        }
+                    }
                 }
             }
             HelperCommand::Restore {
@@ -1077,10 +1125,16 @@ pub(crate) fn run_elevated_update_helper(tx_dir: &Path) -> io::Result<()> {
                         ok: true,
                         detail: "restored".into(),
                     },
-                    Err(e) => HelperReply {
-                        ok: false,
-                        detail: e.to_string(),
-                    },
+                    Err(e) => {
+                        let _ = fs::write(
+                            tx_dir.join("helper-last-error.txt"),
+                            format!("apply: {e}\n"),
+                        );
+                        HelperReply {
+                            ok: false,
+                            detail: e.to_string(),
+                        }
+                    }
                 }
             }
         };
@@ -1467,14 +1521,23 @@ impl ApplyBackend for WindowsUpdateApplier {
         }
 
         // Independent post-replacement health verification on disk + live IPC if service is running.
-        verify_installed_bundle_health(
+        if let Err(err) = verify_installed_bundle_health(
             &self.install_dir,
             expected_hashes.as_ref(),
             &self.expected_wintun_sha,
-        )
-        .map_err(|_| HelperError::Interrupted)?;
+        ) {
+            let _ = fs::write(
+                tx.tx_dir.join("helper-last-error.txt"),
+                format!("bundle_health: {err}\n"),
+            );
+            return Err(HelperError::Interrupted);
+        }
 
         if tx.service_was_running && !verify_service_ipc_health() {
+            let _ = fs::write(
+                tx.tx_dir.join("helper-last-error.txt"),
+                "service_ipc_health: timed out waiting for healthy IPC v1/v2\n",
+            );
             return Ok(ConfirmedHealth {
                 outcome: ApplyOutcome::Interrupted,
                 client: target.clone(),
@@ -2354,5 +2417,31 @@ mod tests {
         assert!(root.join("staging").join("verified.zip").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_scm_binary_dir_strips_quotes_and_launch_arguments() {
+        assert_eq!(
+            parse_scm_binary_dir(
+                r#""C:\Program Files\Yokaze Alpha\yokaze-service.exe" --network-config "C:\Program Files\Yokaze Alpha\1797816381541\network.json" --control-sid S-1-5-21-1-2-3-1001"#
+            ),
+            Some(PathBuf::from(r"C:\Program Files\Yokaze Alpha"))
+        );
+        assert_eq!(
+            parse_scm_binary_dir(
+                r#"C:\Program Files\Yokaze Alpha\yokaze-service.exe --network-config C:\cfg.json"#
+            ),
+            Some(PathBuf::from(r"C:\Program Files\Yokaze Alpha"))
+        );
+        assert_eq!(
+            parse_scm_binary_dir(r#"C:\yokaze\yokaze-service.exe --flag"#),
+            Some(PathBuf::from(r"C:\yokaze"))
+        );
+        assert_eq!(
+            parse_scm_binary_dir(r#""C:\Program Files\Yokaze\yokaze-service.exe""#),
+            Some(PathBuf::from(r"C:\Program Files\Yokaze"))
+        );
+        assert_eq!(parse_scm_binary_dir(""), None);
+        assert_eq!(parse_scm_binary_dir(r#""C:\unclosed\path.exe"#), None);
     }
 }
