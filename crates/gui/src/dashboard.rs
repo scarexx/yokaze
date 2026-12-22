@@ -849,11 +849,12 @@ impl Ui {
             .and_then(|m| servers.iter().find(|s| s.member == m))
             .or_else(|| servers.iter().find(|s| s.selected))
             .or_else(|| servers.first());
-        let (srv_iso, srv_title, srv_delay) = if let Some(s) = chosen {
-            (s.iso.clone(), s.display_name.clone(), s.delay_ms)
+        let (srv_iso, srv_title, srv_sub, srv_delay) = if let Some(s) = chosen {
+            let sub = distinct_node_label(&s.display_name, &s.member);
+            (s.iso.clone(), s.display_name.clone(), sub, s.delay_ms)
         } else {
             let (iso, name) = self.default_server_label();
-            (iso, name, None)
+            (iso, name, None, None)
         };
         let proto_tag = if self.awg_profile {
             "AWG"
@@ -875,9 +876,12 @@ impl Ui {
             split()
                 .w(px(HOME_WIDTH))
                 .max_w_full()
-                .h(px(56.))
+                .min_h(px(56.))
                 .px_4()
-                .rounded(px(13.))
+                .py(px(8.))
+                .gap_3()
+                .rounded(px(14.))
+                .bg(rgb(PANEL))
                 .border(px(1.25))
                 .border_color(rgb(LINE)),
             "idle-server-pill",
@@ -885,7 +889,7 @@ impl Ui {
             Role::Button,
             false,
         )
-        .hover(|s| s.border_color(rgb(BORDER_CTRL)))
+        .hover(|s| s.border_color(rgb(BORDER_CTRL)).bg(rgb(PANEL_HI)))
         .child(
             row()
                 .gap_3()
@@ -897,9 +901,11 @@ impl Ui {
                     art::icon(19, 16., MUTED).into_any_element()
                 })
                 .child(
-                    text(srv_title, 13.5, FG)
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(text(srv_title, 14., FG).font_weight(FontWeight::MEDIUM))
+                        .when_some(srv_sub, |c, sub| c.child(text(sub, 12.5, MUTED))),
                 ),
         )
         .child(
@@ -940,9 +946,14 @@ impl Ui {
         } else {
             let max_show = 5usize;
             let extra = selected_services.len().saturating_sub(max_show);
-            let app_count = self.plan.app_rules.len();
             let pop_open = self.overflow_popover.as_deref() == Some("idle-svcs");
-            let mut strip = row().relative().gap(px(6.)).items_center().justify_center();
+            let mut strip = row()
+                .relative()
+                .flex_wrap()
+                .max_w(px(HOME_WIDTH))
+                .gap(px(6.))
+                .items_center()
+                .justify_center();
 
             let visible_groups = if selected_services.is_empty() && self.is_smart_subscription() {
                 self.visible_subscription_groups()
@@ -955,7 +966,7 @@ impl Ui {
                 for (idx, (gname, active_m)) in visible_groups.iter().take(max_show).enumerate() {
                     let clean_g = clean_node_name(gname);
                     let clean_m = region_info(active_m, self.en)
-                        .map_or_else(|| clean_node_name(active_m), |(l, _, _)| l);
+                        .map_or_else(|| display_node_name(active_m), |(l, _, _)| l);
                     let tip = format!("{clean_g} → {clean_m}");
                     let g_open = gname.clone();
                     strip = strip.child(
@@ -981,8 +992,11 @@ impl Ui {
                         interactive(
                             row()
                                 .justify_center()
-                                .size(px(32.))
+                                .h(px(32.))
+                                .min_w(px(32.))
+                                .px(px(8.))
                                 .rounded(px(9.))
+                                .bg(rgb(PANEL))
                                 .border(px(1.25))
                                 .border_color(rgb(LINE)),
                             "idle-grp-extra",
@@ -992,7 +1006,7 @@ impl Ui {
                         )
                         .hover(|s| s.border_color(rgb(BORDER_CTRL)))
                         .child(
-                            text(format!("+{extra_groups}"), 11.5, FG)
+                            text(format!("+{extra_groups}"), 12.5, PEARL)
                                 .font_family("Consolas")
                                 .font_weight(FontWeight::MEDIUM),
                         )
@@ -1002,72 +1016,47 @@ impl Ui {
                         })),
                     );
                 }
-                if app_count > 0 {
-                    strip = strip.child(
-                        interactive(
-                            row()
-                                .gap_1()
-                                .h(px(32.))
-                                .px_3()
-                                .rounded_full()
-                                .border(px(1.25))
-                                .border_color(rgb(LINE)),
-                            "idle-app-count",
-                            self.t("Правила приложений", "Application rules"),
-                            Role::Button,
-                            false,
-                        )
-                        .hover(|s| s.border_color(rgb(BORDER_CTRL)))
-                        .child(text(
-                            if self.en {
-                                format!("{app_count} apps")
-                            } else {
-                                format!("{app_count} прилож.")
-                            },
-                            11.5,
-                            PEARL,
-                        ))
-                        .on_click(cx.listener(|ui, _, _, cx| {
-                            ui.go_routing(0);
-                            cx.notify()
-                        })),
-                    );
-                }
             } else if selected_services.is_empty() {
-                let summary_label = if app_count > 0 {
-                    if self.en {
-                        format!("Subscription rules  ·  {app_count} apps")
-                    } else {
-                        format!("По подписке  ·  {app_count} прилож.")
-                    }
-                } else {
-                    self.t("По правилам подписки", "Following subscription rules")
-                        .to_owned()
-                };
                 strip = strip.child(
                     row()
                         .gap_2()
                         .h(px(32.))
                         .px_3()
-                        .rounded(px(9.))
+                        .rounded_full()
+                        .bg(rgb(PANEL))
                         .border(px(1.25))
                         .border_color(rgb(LINE))
                         .child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
-                        .child(text(summary_label, 12., PEARL)),
+                        .child(text(
+                            self.t("По правилам подписки", "Following subscription rules"),
+                            12.5,
+                            PEARL,
+                        )),
                 );
             } else {
                 for (idx, (sid, sname)) in selected_services.iter().take(max_show).enumerate() {
+                    let row_sid = sid.clone();
                     strip = strip.child(
-                        div()
-                            .id(("idle-svc", idx))
-                            .tooltip(tooltip_text(sname.clone()))
-                            .child(site_icons::render_service_by_id(
-                                &self.plan,
-                                sid,
-                                32.,
-                                Some(self.favicon_request(true)),
-                                cx,
-                            )),
+                        interactive(
+                            row().justify_center().size(px(32.)).rounded(px(9.)),
+                            ("idle-svc", idx),
+                            sname.clone(),
+                            Role::Button,
+                            false,
+                        )
+                        .tooltip(tooltip_text(sname.clone()))
+                        .hover(|s| s.opacity(0.85))
+                        .child(site_icons::render_service_by_id(
+                            &self.plan,
+                            sid,
+                            32.,
+                            Some(self.favicon_request(true)),
+                            cx,
+                        ))
+                        .on_click(cx.listener(move |ui, _, _, cx| {
+                            ui.open_server_modal(ServerModalTarget::Service(row_sid.clone()));
+                            cx.notify()
+                        })),
                     );
                 }
                 if extra > 0 {
@@ -1075,8 +1064,11 @@ impl Ui {
                         interactive(
                             row()
                                 .justify_center()
-                                .size(px(32.))
+                                .h(px(32.))
+                                .min_w(px(32.))
+                                .px(px(8.))
                                 .rounded(px(9.))
+                                .bg(rgb(PANEL))
                                 .border(px(1.25))
                                 .border_color(rgb(LINE)),
                             "idle-svc-extra",
@@ -1086,7 +1078,7 @@ impl Ui {
                         )
                         .hover(|s| s.border_color(rgb(BORDER_CTRL)))
                         .child(
-                            text(format!("+{extra}"), 11.5, FG)
+                            text(format!("+{extra}"), 12.5, PEARL)
                                 .font_family("Consolas")
                                 .font_weight(FontWeight::MEDIUM),
                         )
@@ -1100,37 +1092,6 @@ impl Ui {
                         })),
                     );
                 }
-                if app_count > 0 {
-                    strip = strip.child(
-                        interactive(
-                            row()
-                                .gap_1()
-                                .h(px(32.))
-                                .px_3()
-                                .rounded_full()
-                                .border(px(1.25))
-                                .border_color(rgb(LINE)),
-                            "idle-app-count",
-                            self.t("Правила приложений", "Application rules"),
-                            Role::Button,
-                            false,
-                        )
-                        .hover(|s| s.border_color(rgb(BORDER_CTRL)))
-                        .child(text(
-                            if self.en {
-                                format!("{app_count} apps")
-                            } else {
-                                format!("{app_count} прилож.")
-                            },
-                            11.5,
-                            PEARL,
-                        ))
-                        .on_click(cx.listener(|ui, _, _, cx| {
-                            ui.go_routing(0);
-                            cx.notify()
-                        })),
-                    );
-                }
             }
             strip = strip.child(
                 interactive(
@@ -1139,15 +1100,17 @@ impl Ui {
                         .h(px(32.))
                         .px_3()
                         .rounded_full()
-                        .border(px(1.25))
-                        .border_color(rgb(LINE)),
+                        .bg(rgb(TONAL)),
                     "idle-svc-edit",
                     self.t("Настроить маршруты", "Configure routing"),
                     Role::Button,
                     false,
                 )
-                .hover(|s| s.border_color(rgb(BORDER_CTRL)))
-                .child(text(self.t("Настроить", "Edit routes"), 12., PEARL))
+                .hover(|s| s.bg(rgb(SELECTED)))
+                .child(
+                    text(self.t("Настроить", "Edit routes"), 12.5, FG)
+                        .font_weight(FontWeight::MEDIUM),
+                )
                 .on_click(cx.listener(|ui, _, _, cx| {
                     let tab = if ui.plan.app_rules.is_empty()
                         && ui.plan.service_routes.is_empty()
@@ -1341,11 +1304,25 @@ impl Ui {
                         let pulse = self.connect_pulse.filter(|_| is_online).map(|start| {
                             (self.now.saturating_duration_since(start).as_secs_f32() / 0.28).min(1.)
                         });
+                        let mascot_ring = if rollback {
+                            Some(DANGER_BORDER)
+                        } else if is_online && route_mode == RouteMode::Direct {
+                            Some(WARN_BORDER)
+                        } else if is_online {
+                            Some(SUCCESS_BORDER)
+                        } else {
+                            None
+                        };
                         c.child(
                             div()
                                 .relative()
-                                .size(px(96.))
+                                .size(px(102.))
+                                .p(px(3.))
+                                .rounded(px(27.))
                                 .flex_shrink_0()
+                                .when_some(mascot_ring, |frame, col| {
+                                    frame.border(px(1.5)).border_color(rgb(col))
+                                })
                                 .child(site_icons::render_yokaze_logo(96., cx))
                                 .when(
                                     !rollback
@@ -1600,6 +1577,47 @@ pub(super) fn clean_node_name(name: &str) -> &str {
     }
 }
 
+fn strip_leading_flag_tokens(mut s: &str) -> &str {
+    loop {
+        let trimmed = strip_leading_decor(s);
+        let mut chars = trimmed.chars();
+        if let (Some(a), Some(b)) = (chars.next(), chars.next())
+            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&a)
+            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&b)
+        {
+            s = chars.as_str();
+            let after_arrow = s.trim_start();
+            if let Some(rest) = after_arrow
+                .strip_prefix("→")
+                .or_else(|| after_arrow.strip_prefix("->"))
+            {
+                s = rest;
+            }
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+pub(super) fn display_node_name(name: &str) -> &str {
+    let cleaned = strip_leading_flag_tokens(name);
+    if cleaned.is_empty() {
+        clean_node_name(name)
+    } else {
+        cleaned
+    }
+}
+
+pub(super) fn distinct_node_label(primary: &str, raw_member: &str) -> Option<String> {
+    let cleaned = display_node_name(raw_member);
+    let primary_trimmed = primary.trim();
+    if cleaned.is_empty() || cleaned.to_lowercase() == primary_trimmed.to_lowercase() {
+        None
+    } else {
+        Some(cleaned.to_owned())
+    }
+}
+
 const REGION_FLAGS: &[(&str, &str, &str, &str)] = &[
     ("🇳🇱", "Нидерланды", "Netherlands", "NL"),
     ("🇩🇪", "Германия", "Germany", "DE"),
@@ -1683,7 +1701,9 @@ pub(super) fn region_info(name: &str, en: bool) -> Option<(&str, &'static str, &
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_node_name, duration, mbps, region_info};
+    use super::{
+        clean_node_name, display_node_name, distinct_node_label, duration, mbps, region_info,
+    };
 
     #[test]
     fn units_long_sessions_and_region_info() {
@@ -1723,5 +1743,23 @@ mod tests {
             "SPB AWG · +1-2 мс пинг"
         );
         assert_eq!(clean_node_name("➤ Telegram"), "Telegram");
+        assert_eq!(display_node_name("🇳🇱 Амстердам"), "Амстердам");
+        assert_eq!(
+            display_node_name("🇷🇺→🇳🇱 Через SPB в Нидерланды"),
+            "Через SPB в Нидерланды"
+        );
+        assert_eq!(distinct_node_label("Амстердам", "🇳🇱 Амстердам"), None);
+        assert_eq!(
+            distinct_node_label("Швеция", "SE-Stockholm-01"),
+            Some("SE-Stockholm-01".into())
+        );
+        assert_eq!(
+            distinct_node_label("Нидерланды", "⚠️ 🇳🇱 NL-Amsterdam-01 [XHTTP]"),
+            Some("NL-Amsterdam-01 [XHTTP]".into())
+        );
+        assert_eq!(
+            distinct_node_label("Через SPB в Нидерланды", "🇷🇺→🇳🇱 Через SPB в Нидерланды"),
+            None
+        );
     }
 }

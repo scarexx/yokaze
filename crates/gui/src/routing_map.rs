@@ -869,7 +869,7 @@ impl Ui {
             .unwrap_or(self.t("Не определён", "Unmatched"));
         let region = crate::dashboard::region_info(exit_raw, self.en);
         let exit_display = region.as_ref().map_or_else(
-            || crate::dashboard::clean_node_name(exit_raw),
+            || crate::dashboard::display_node_name(exit_raw),
             |(l, _, _)| *l,
         );
         let source_tag = if is_live {
@@ -1090,10 +1090,13 @@ impl Ui {
         } else if outcome == RouteOutcome::None {
             self.t("Не определён", "Unmatched").to_owned()
         } else {
-            region.as_ref().map_or_else(
-                || crate::dashboard::clean_node_name(exit_raw).to_owned(),
-                |(label, _, _)| (*label).to_owned(),
-            )
+            match region {
+                Some((city, _, _)) => match crate::dashboard::distinct_node_label(city, exit_raw) {
+                    Some(extra) => format!("{city} · {extra}"),
+                    None => city.to_owned(),
+                },
+                None => crate::dashboard::display_node_name(exit_raw).to_owned(),
+            }
         };
         let stage4_sub = if !has_query {
             None
@@ -1142,8 +1145,13 @@ impl Ui {
                 .child(
                     row()
                         .gap_1()
-                        .child(text(step, 12., MUTED).font_family("Consolas"))
-                        .child(tip_text((id, 1usize), title, 12., MUTED)),
+                        .min_w_0()
+                        .child(
+                            text(step, 12.5, MUTED)
+                                .font_family("Consolas")
+                                .flex_shrink_0(),
+                        )
+                        .child(text(title, 12.5, MUTED).min_w_0()),
                 )
                 .child(
                     row()
@@ -1152,14 +1160,19 @@ impl Ui {
                         .when_some(leading_icon, |r, ic| r.child(art::icon(ic, 14., val_color)))
                         .when_some(iso, |r, code| r.child(art::region_badge(code, true)))
                         .child(if has_query {
-                            tip_text(id, value, 13., val_color)
+                            text(value, 13.5, val_color)
+                                .id(id)
+                                .min_w_0()
+                                .flex_1()
                                 .font_family("Consolas")
                                 .font_weight(FontWeight::SEMIBOLD)
                         } else {
-                            tip_text(id, value, 13., val_color)
+                            text(value, 13.5, val_color).id(id).min_w_0().flex_1()
                         }),
                 )
-                .when_some(sub, |c, s| c.child(tip_text((id, 2usize), s, 12., MUTED)))
+                .when_some(sub, |c, s| {
+                    c.child(text(s, 12.5, MUTED).id((id, 2usize)).min_w_0())
+                })
         };
 
         let s1 = stage_box(
@@ -1302,8 +1315,8 @@ section_title(self.t("Проверка маршрута","Route check"))
                         &self.trace_input,
                         "routing-trace-input",
                         self.t(
-                            "Домен, IP или .exe (напр., discord.com:443 или steam.exe)",
-                            "Domain, IP, or .exe (e.g. discord.com:443 or steam.exe)",
+                            "Домен, IP или .exe (напр., discord.com)",
+                            "Domain, IP, or .exe (e.g. discord.com)",
                         ),
                         self.t("Поле трассировки маршрута", "Route trace input"),
                         self.t("Очистить запрос", "Clear trace query"),

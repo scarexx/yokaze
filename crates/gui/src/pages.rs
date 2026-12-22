@@ -40,8 +40,8 @@ fn label(id: impl Into<ElementId>, a: impl Into<String>, b: impl Into<String>) -
         .min_w_0()
         .flex_1()
         .gap_1()
-        .child(tip_text(id, a, 14., FG).font_weight(FontWeight::MEDIUM))
-        .child(text(b, 13., MUTED))
+        .child(tip_text(id, a, 14.5, FG).font_weight(FontWeight::MEDIUM))
+        .child(text(b, 13.5, MUTED))
 }
 
 fn name(p: &Option<std::path::PathBuf>) -> String {
@@ -253,42 +253,79 @@ impl Ui {
             format!("Правила подписки · черновик  ·  {display_count}")
         };
 
+        let has_delays = buckets
+            .iter()
+            .any(|b| b.members.iter().any(|r| r.5.is_some()));
+        let compact_pill_btn =
+            |id: &'static str, label_txt: &'static str, active: bool, action: fn(&mut Ui)| {
+                interactive(
+                    row()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .border(px(1.25))
+                        .border_color(rgb(if active { SELECTED } else { LINE }))
+                        .when(active, |s| s.bg(rgb(SELECTED))),
+                    id,
+                    label_txt,
+                    Role::Button,
+                    false,
+                )
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.border_color(rgb(BORDER_CTRL)).bg(rgb(PANEL_HI))
+                    }
+                })
+                .child(
+                    text(label_txt, 12.5, if active { FG } else { PEARL }).font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    }),
+                )
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    action(ui);
+                    cx.notify()
+                }))
+            };
+
         out = out.child(
             split()
                 .w_full()
                 .flex_wrap()
                 .gap_2()
-                .child(text(groups_heading, 12.5, MUTED).font_weight(FontWeight::MEDIUM))
+                .child(text(groups_heading, 13., MUTED).font_weight(FontWeight::MEDIUM))
                 .child(
                     row()
                         .gap(px(6.))
                         .when(self.online() && !self.readonly, |r| {
-                            r.child(button(
-                                cx,
+                            r.child(compact_pill_btn(
                                 "proxies-ping",
                                 self.t("Проверить узлы", "Check nodes"),
                                 false,
-                                |ui, _| ui.send(Job::Control(Control::ProbeGroups)),
+                                |ui| ui.send(Job::Control(Control::ProbeGroups)),
                             ))
                         })
-                        .child(button(
-                            cx,
-                            "proxies-sort",
-                            self.t("Сортировать по задержке", "Sort ping"),
-                            self.sort_latency,
-                            |ui, _| ui.sort_latency = !ui.sort_latency,
-                        ))
+                        .when(has_delays || self.sort_latency, |r| {
+                            r.child(compact_pill_btn(
+                                "proxies-sort",
+                                self.t("Сортировать по задержке", "Sort ping"),
+                                self.sort_latency,
+                                |ui| ui.sort_latency = !ui.sort_latency,
+                            ))
+                        })
                         .when(self.online() && self.plan.profile != 0, |s| {
-                            s.child(button(
-                                cx,
+                            s.child(compact_pill_btn(
                                 "proxies-toggle-draft",
                                 if live {
                                     self.t("Черновик", "Draft")
                                 } else {
                                     self.t("Активные", "Live")
                                 },
-                                false,
-                                |ui, _| ui.draft_groups = !ui.draft_groups,
+                                !live,
+                                |ui| ui.draft_groups = !ui.draft_groups,
                             ))
                         }),
                 ),
@@ -451,18 +488,23 @@ impl Ui {
                         .contains("без vpn");
                 let region = crate::dashboard::region_info(effective, self.en);
                 let title = if effective.eq_ignore_ascii_case("DIRECT") {
-                    self.t("Напрямую", "Direct")
+                    self.t("Напрямую", "Direct").to_owned()
                 } else {
-                    region.as_ref().map_or_else(
-                        || crate::dashboard::clean_node_name(effective),
-                        |(l, _, _)| *l,
-                    )
+                    match region {
+                        Some((city, _, _)) => {
+                            match crate::dashboard::distinct_node_label(city, effective) {
+                                Some(extra) => format!("{city} · {extra}"),
+                                None => city.to_owned(),
+                            }
+                        }
+                        None => crate::dashboard::display_node_name(effective).to_owned(),
+                    }
                 };
                 let iso = region.map(|(_, _, c)| c);
                 let label = if effective != m.as_str() && selected.contains_key(m.as_str()) {
-                    format!("{}  →  {title}", crate::dashboard::clean_node_name(m))
+                    format!("{}  →  {title}", crate::dashboard::display_node_name(m))
                 } else {
-                    title.to_owned()
+                    title
                 };
                 (iso, label, *delay, is_direct)
             });
@@ -474,7 +516,7 @@ impl Ui {
             let header = interactive(
                 split()
                     .w_full()
-                    .min_h(px(56.))
+                    .min_h(px(58.))
                     .px(px(15.))
                     .py(px(8.))
                     .gap_3()
@@ -486,7 +528,7 @@ impl Ui {
                 Role::Button,
                 false,
             )
-            .hover(|s| s.bg(rgb(0x0d0d11)))
+            .hover(|s| s.bg(rgb(0x16171d)))
             .child(
                 row()
                     .gap(px(11.))
@@ -494,13 +536,13 @@ impl Ui {
                     .min_w_0()
                     .child(self.render_group_icon(bucket.name, 26., cx))
                     .child(
-                        text(g_label, 13.5, if bucket.hidden { PEARL } else { FG })
+                        text(g_label, 14., if bucket.hidden { PEARL } else { FG })
                             .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
+                            .min_w_0(),
                     )
                     .when(is_auto_group, |r| {
                         r.child(
-                            text(self.t("авто", "auto"), 11., 0x63636c)
+                            text(self.t("авто", "auto"), 12., MUTED)
                                 .font_family("Consolas")
                                 .flex_shrink_0(),
                         )
@@ -516,25 +558,32 @@ impl Ui {
                 h.child(
                     row()
                         .gap(px(7.))
+                        .min_h(px(36.))
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .bg(rgb(PANEL_HI))
                         .flex_shrink_0()
-                        .max_w(px(310.))
+                        .max_w(px(400.))
                         .when_some(iso, |r, code| {
                             r.child(catalog_art::country_flag(code, 16., 11.))
                         })
                         .when(iso.is_none() && is_direct, |r| {
-                            r.child(div().size(px(5.)).rounded_full().bg(rgb(WARM)))
+                            r.child(div().size(px(6.)).rounded_full().bg(rgb(WARM)))
                         })
                         .child(
-                            text(title, 12.5, if is_direct { 0xa1a1aa } else { PEARL }).truncate(),
+                            text(title, 13., if is_direct { PEARL } else { 0xe8e8ee })
+                                .font_weight(FontWeight::MEDIUM)
+                                .min_w_0(),
                         )
                         .when_some(delay, |r, ms| {
                             r.child(
-                                text(format!("{ms} {}", self.t("мс", "ms")), 11.5, delay_color)
+                                text(format!("{ms} {}", self.t("мс", "ms")), 12., delay_color)
                                     .font_family("Consolas")
                                     .flex_shrink_0(),
                             )
                         })
-                        .child(art::icon(if expanded { 18 } else { 9 }, 11., 0x63636c)),
+                        .child(art::icon(if expanded { 18 } else { 9 }, 10.5, MUTED)),
                 )
             })
             .on_click(cx.listener(move |ui, _, _, cx| {
@@ -569,18 +618,30 @@ impl Ui {
                     let delay_text = delay.map(|v| format!("{v} {}", self.t("мс", "ms")));
                     let region = crate::dashboard::region_info(m, self.en);
                     let is_direct_member = m.eq_ignore_ascii_case("DIRECT");
+                    let clean_m = crate::dashboard::display_node_name(m);
                     let node_title = if is_direct_member {
                         self.t("Напрямую", "Direct")
+                    } else if !clean_m.is_empty() {
+                        clean_m
                     } else {
-                        region
-                            .as_ref()
-                            .map_or_else(|| crate::dashboard::clean_node_name(m), |(l, _, _)| *l)
+                        region.as_ref().map_or(m.as_str(), |(l, _, _)| *l)
                     };
                     let resolved_sub = resolved
                         .filter(|r| *r != m.as_str() && k != "select")
-                        .map(|r| format!("→ {}", crate::dashboard::clean_node_name(r)));
-                    let country_sub = region.as_ref().map(|(_, country, _)| (*country).to_owned());
-                    let node_sub = match (resolved_sub, country_sub) {
+                        .map(|r| format!("→ {}", crate::dashboard::display_node_name(r)));
+                    let location_sub = region.as_ref().and_then(|(city, country, _)| {
+                        let title_lc = node_title.to_lowercase();
+                        let city_lc = city.to_lowercase();
+                        let country_lc = country.to_lowercase();
+                        if title_lc == country_lc {
+                            None
+                        } else if title_lc == city_lc || city_lc == country_lc {
+                            Some((*country).to_owned())
+                        } else {
+                            Some(format!("{city}, {country}"))
+                        }
+                    });
+                    let node_sub = match (resolved_sub, location_sub) {
                         (Some(res), Some(c)) => Some(format!("{c}  ·  {res}")),
                         (Some(res), None) => Some(res),
                         (None, Some(c)) => Some(c),
@@ -622,17 +683,14 @@ impl Ui {
                                 .min_w_0()
                                 .flex_1()
                                 .child(
-                                    text(node_title, 13., if selected { FG } else { 0xd8d8de })
+                                    text(node_title, 13.5, if selected { FG } else { 0xe0e0e6 })
                                         .font_weight(if selected {
                                             FontWeight::SEMIBOLD
                                         } else {
                                             FontWeight::NORMAL
-                                        })
-                                        .truncate(),
+                                        }),
                                 )
-                                .when_some(node_sub, |c, sub| {
-                                    c.child(text(sub, 11., MUTED).truncate())
-                                }),
+                                .when_some(node_sub, |c, sub| c.child(text(sub, 12.5, MUTED))),
                         );
 
                     let right_meta = row()
@@ -1381,7 +1439,7 @@ impl Ui {
                 .child(
                     text(self.t("Цель", "Target"), 12., MUTED)
                         .pl_1()
-                        .w(px(if narrow { 160. } else { 240. }))
+                        .w(px(if narrow { 176. } else { 260. }))
                         .flex_shrink_0(),
                 ),
         );
@@ -1433,31 +1491,35 @@ impl Ui {
                     })
                     .when(selected_rule == Some(i + 1), |s| s.bg(rgb(SELECTED)))
                     .px_4()
-                    .py_1()
+                    .py_2()
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(
-                        text(format!("{:03}", i + 1), 12., MUTED)
+                        text(format!("{:03}", i + 1), 12.5, MUTED)
                             .font_family("Consolas")
                             .w(px(46.))
                             .flex_shrink_0(),
                     )
                     .child(
-                        tip_text(("rule-kind", i), kind, 12., PEARL)
+                        text(kind, 12.5, PEARL)
+                            .id(("rule-kind", i))
                             .font_family("Consolas")
                             .w(px(136.))
                             .flex_shrink_0(),
                     )
                     .child(
-                        tip_text(("rule-pat", i), pattern_display, 13., FG)
-                            .font_family("Consolas")
-                            .flex_1(),
+                        text(pattern_display, 13.5, FG)
+                            .id(("rule-pat", i))
+                            .min_w_0()
+                            .flex_1()
+                            .font_family("Consolas"),
                     )
                     .child(
-                        tip_text(("rule-tgt", i), target, 12., target_color)
+                        text(target, 13., target_color)
+                            .id(("rule-tgt", i))
                             .pl_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .w(px(if narrow { 160. } else { 240. }))
+                            .w(px(if narrow { 176. } else { 260. }))
                             .flex_shrink_0(),
                     ),
             );
@@ -1625,15 +1687,15 @@ impl Ui {
                     row_el.child(
                         div()
                             .px_2()
-                            .py(px(2.))
+                            .py(px(3.))
                             .rounded(px(6.))
                             .bg(rgb(PANEL_HI))
                             .border_1()
                             .border_color(rgb(LINE))
-                            .max_w(px(124.))
+                            .max_w(px(200.))
                             .flex_shrink_0()
                             .child(
-                                tip_text(("flow-proc", id), proc, 12., PEARL)
+                                tip_text(("flow-proc", id), proc, 12.5, PEARL)
                                     .font_family("Consolas"),
                             ),
                     )
@@ -1643,30 +1705,35 @@ impl Ui {
                         .flex_1()
                         .min_w_0()
                         .gap_1()
-                        .child(tip_text(("flow-addr", id), addr.clone(), 14., FG))
+                        .child(text(addr.clone(), 14., FG).id(("flow-addr", id)).min_w_0())
                         .child(
-                            tip_text(("flow-rule", id), rule_summary.clone(), 12., MUTED)
+                            text(rule_summary.clone(), 12.5, MUTED)
+                                .id(("flow-rule", id))
+                                .min_w_0()
                                 .font_family("Consolas"),
                         ),
                 )
                 .child(
                     row()
-                        .gap_1()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded(px(6.))
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded_full()
                         .bg(rgb(out_bg))
                         .border_1()
                         .border_color(rgb(out_border))
-                        .max_w(px(184.))
+                        .max_w(px(320.))
                         .flex_shrink_0()
-                        .child(art::icon(out_icon, 12., out_color))
-                        .child(tip_text(
-                            ("flow-out", id),
-                            crate::dashboard::clean_node_name(route),
-                            12.,
-                            out_color,
-                        )),
+                        .child(art::icon(out_icon, 12.5, out_color))
+                        .child(
+                            text(
+                                crate::dashboard::display_node_name(route).to_owned(),
+                                12.5,
+                                out_color,
+                            )
+                            .id(("flow-out", id))
+                            .min_w_0(),
+                        ),
                 )
                 .child(
                     div()
@@ -2624,14 +2691,21 @@ impl Ui {
                             )
                             .child(
                                 interactive(
-                                    row().justify_center().size(px(24.)).rounded(px(6.)),
+                                    row()
+                                        .gap(px(6.))
+                                        .h(px(30.))
+                                        .px(px(11.))
+                                        .rounded_full()
+                                        .border(px(1.25))
+                                        .border_color(rgb(LINE)),
                                     "settings-refresh-uplinks",
                                     self.t("Обновить адаптеры", "Refresh adapters"),
                                     Role::Button,
                                     false,
                                 )
-                                .hover(|s| s.bg(rgb(PANEL_HI)))
+                                .hover(|s| s.border_color(rgb(BORDER_CTRL)).bg(rgb(PANEL_HI)))
                                 .child(art::icon(43, 11.5, MUTED))
+                                .child(text(self.t("Обновить", "Refresh"), 12.5, PEARL))
                                 .on_click(cx.listener(
                                     |ui, _, _, cx| {
                                         ui.uplink_adapters = setup::uplinks();
@@ -2785,18 +2859,30 @@ impl Ui {
         out.child(settings)
             .when(!self.awg_profile, |c| {
                 c.child(
-                    col()
-                        .min_w_0()
-                        .gap_1()
-                        .px_1()
-                        .child(caption(self.t(
-                            "В режиме «По правилам» загрузки игр (Steam, Epic, Battle.net, Riot) идут в обход TUN напрямую через сетевой адаптер, а торрент-клиенты по умолчанию работают через DIRECT.",
-                            "In Rules mode, game download CDNs (Steam, Epic, Battle.net, Riot) bypass TUN directly via the network adapter, and torrent clients default to DIRECT.",
-                        )))
-                        .child(caption(self.t(
-                            "Совет: привязка qBittorrent к физическому адаптеру Ethernet/Wi-Fi снижает нагрузку VPN на процессор до 0%.",
-                            "Tip: binding qBittorrent to your physical Ethernet/Wi-Fi adapter keeps VPN CPU usage at 0%.",
-                        ))),
+                    surface().py_3().gap_2().child(
+                        row()
+                            .items_start()
+                            .gap_3()
+                            .child(div().pt(px(2.)).child(art::icon(40, 16., LAVENDER)))
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(text(
+                                        self.t(
+                                            "В режиме «По правилам» загрузки игр (Steam, Epic, Battle.net, Riot) идут в обход TUN напрямую через сетевой адаптер, а торрент-клиенты по умолчанию работают через DIRECT.",
+                                            "In Rules mode, game download CDNs (Steam, Epic, Battle.net, Riot) bypass TUN directly via the network adapter, and torrent clients default to DIRECT.",
+                                        ),
+                                        13.,
+                                        PEARL,
+                                    ))
+                                    .child(caption(self.t(
+                                        "Совет: привязка qBittorrent к физическому адаптеру Ethernet/Wi-Fi снижает нагрузку VPN на процессор до 0%.",
+                                        "Tip: binding qBittorrent to your physical Ethernet/Wi-Fi adapter keeps VPN CPU usage at 0%.",
+                                    ))),
+                            ),
+                    ),
                 )
             })
             .child(self.experiments_panel(cx))
