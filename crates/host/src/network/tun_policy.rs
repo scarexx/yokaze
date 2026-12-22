@@ -1912,7 +1912,7 @@ pub(super) async fn prepare_source(
         }
     }
     let compiled = source.compiled_outbounds()?;
-    let initial_selections = options
+    let raw_initial_selections = options
         .selections
         .as_deref()
         .and_then(|path| {
@@ -1923,6 +1923,9 @@ pub(super) async fn prepare_source(
         })
         .and_then(|path| crate::policy::read_selections(path).ok())
         .unwrap_or_default();
+    let initial_selections = compiled
+        .groups
+        .retain_valid_selections(&raw_initial_selections);
     let empty_health = Default::default();
     let empty_auto = Default::default();
     let mut generated = vec![json!({"tag": DIRECT, "protocol": "freedom"})];

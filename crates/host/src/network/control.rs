@@ -15,9 +15,9 @@ pub(super) struct Settings {
     #[serde(default)]
     pub route_mode: vpn_ipc::RouteMode,
     #[serde(default)]
-    pub domain_rules: Vec<vpn_ipc::DomainRule>,
+    pub domain_rules: Option<Vec<vpn_ipc::DomainRule>>,
     #[serde(default)]
-    pub app_rules: Vec<vpn_ipc::AppRule>,
+    pub app_rules: Option<Vec<vpn_ipc::AppRule>>,
 }
 
 // RC1 parses the primary preferences with deny_unknown_fields. Keep them
@@ -132,16 +132,18 @@ impl NetworkLifecycle {
             auto_connect,
             mode: self.can_switch_mode().then(|| self.backend_mode()),
             route_mode,
-            domain_rules: self
-                .domain_rules
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            app_rules: self
-                .app_rules
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            domain_rules: Some(
+                self.domain_rules
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
+            app_rules: Some(
+                self.app_rules
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
         };
         if let Some(path) = &self.config.settings {
             crate::providers::write_atomic(
