@@ -1166,6 +1166,7 @@ impl Ui {
                                 next.carry_settings_from(&ui.plan);
                                 ui.plan = next;
                                 ui.load();
+                                ui.prune_choices();
                                 ui.save()
                             }
                             ui.go_settings(6, 1);

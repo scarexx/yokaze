@@ -1356,7 +1356,11 @@ impl Ui {
                     self.plan
                         .choices
                         .insert(srv.group.clone(), srv.member.clone());
-                    if self.online() && !self.readonly {
+                    if self.status.is_some()
+                        && !self.draft_groups
+                        && !self.readonly
+                        && !self.awg_profile
+                    {
                         self.send(Job::Control(Control::SelectGroup {
                             group: srv.group,
                             member: srv.member,

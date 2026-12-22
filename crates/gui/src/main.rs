@@ -1303,8 +1303,13 @@ impl Ui {
         self.plan.full_mode = full_mode;
         self.plan.welcome_done = true;
         self.save();
-        let (pre_controls, outbound) =
-            build_connect_controls(route_mode, self.awg_profile, &self.plan);
+        let (pre_controls, outbound) = build_connect_controls(
+            route_mode,
+            self.awg_profile,
+            self.online(),
+            &self.plan,
+            &self.groups,
+        );
         for control in pre_controls {
             let _ = self.jobs.send(Job::Sync(control));
         }
@@ -1687,12 +1692,18 @@ impl Ui {
         }
     }
 
+    fn prune_choices(&mut self) -> bool {
+        prune_plan_choices(&mut self.plan.choices, &self.groups)
+    }
+
     fn select(&mut self, group: String, member: String) {
-        if self.online() && !self.draft_groups {
-            self.send(Job::Control(Control::SelectGroup { group, member }))
-        } else {
-            self.plan.choices.insert(group, member);
-            self.save();
+        if self.readonly {
+            return;
+        }
+        self.plan.choices.insert(group.clone(), member.clone());
+        self.save();
+        if self.status.is_some() && !self.draft_groups && !self.awg_profile {
+            self.send(Job::Control(Control::SelectGroup { group, member }));
         }
     }
 
@@ -1722,17 +1733,19 @@ impl Ui {
                 self.open_proxy_group = None;
                 self.show_hidden_groups = false;
                 self.load();
+                self.prune_choices();
                 self.save();
                 self.go(1);
                 self.draft_groups = true;
             }
             Event::Refreshed { id, dns } => {
+                self.load();
                 if self.plan.profile == id {
                     self.plan.dns = dns;
                     self.dismissed_announce = None;
+                    self.prune_choices();
                     self.save();
                 }
-                self.load();
             }
             Event::Explained(decision) => {
                 let current = self.trace_input.text.trim().to_owned();
@@ -1770,6 +1783,7 @@ impl Ui {
                 self.track_awg_change(s.as_ref());
                 let was_online_ipc = self.status.is_some();
                 let prev_backend = self.details().map(|d| d.backend.clone());
+                let prev_route_mode = self.details().map(|d| d.route_mode);
                 self.scm = scm;
                 if self.details().map(|d| d.session)
                     != s.as_ref()
@@ -1809,15 +1823,49 @@ impl Ui {
                         _ => {}
                     }
                 }
-                if !self.readonly
-                    && let Some(d) = self.details()
-                    && d.can_switch_mode
-                    && (!was_online_ipc
-                        || (!self.busy && prev_backend.as_deref().is_some_and(|b| b != d.backend)))
-                {
-                    let live_tun = matches!(d.backend.as_str(), "wintun" | "awg");
-                    if self.plan.tun != live_tun {
-                        self.plan.tun = live_tun;
+                if !self.readonly {
+                    let is_online = self.online();
+                    let mut plan_dirty = false;
+                    if let Some(d) = self.status.as_ref().and_then(|s| s.details.as_deref()) {
+                        if d.can_switch_mode
+                            && (!was_online_ipc
+                                || (!self.busy
+                                    && prev_backend.as_deref().is_some_and(|b| b != d.backend)))
+                        {
+                            let live_tun = matches!(d.backend.as_str(), "wintun" | "awg");
+                            if self.plan.tun != live_tun {
+                                self.plan.tun = live_tun;
+                                plan_dirty = true;
+                            }
+                        }
+                        if !self.awg_profile
+                            && !self.busy
+                            && d.route_mode != RouteMode::Direct
+                            && (!was_online_ipc
+                                || prev_route_mode.is_some_and(|prev| prev != d.route_mode))
+                        {
+                            let live_full = d.route_mode == RouteMode::Global;
+                            if self.plan.full_mode != live_full {
+                                self.plan.full_mode = live_full;
+                                plan_dirty = true;
+                            }
+                        }
+                        if is_online
+                            && !self.busy
+                            && !self.draft_groups
+                            && !self.awg_profile
+                            && !d.more
+                            && !d.members.is_empty()
+                            && sync_live_select_choices(
+                                &mut self.plan.choices,
+                                &self.groups,
+                                &d.members,
+                            )
+                        {
+                            plan_dirty = true;
+                        }
+                    }
+                    if plan_dirty {
                         self.save();
                     }
                 }
@@ -2210,10 +2258,59 @@ impl Ui {
     }
 }
 
+fn prune_plan_choices(
+    choices: &mut std::collections::BTreeMap<String, String>,
+    groups: &[(String, String, String, bool)],
+) -> bool {
+    if groups.is_empty() || choices.is_empty() {
+        return false;
+    }
+    let before = choices.len();
+    choices.retain(|group, member| {
+        groups
+            .iter()
+            .any(|(g, k, m, _)| g == group && k == "select" && m == member)
+    });
+    choices.len() != before
+}
+
+fn sync_live_select_choices(
+    choices: &mut std::collections::BTreeMap<String, String>,
+    groups: &[(String, String, String, bool)],
+    live_members: &[vpn_ipc::GroupMember],
+) -> bool {
+    if groups.is_empty() || live_members.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for live in live_members {
+        if live.kind != "select" || !live.selected {
+            continue;
+        }
+        let Some(&(_, _, _, is_default)) = groups
+            .iter()
+            .find(|(g, k, m, _)| g == &live.group && k == "select" && m == &live.member)
+        else {
+            continue;
+        };
+        match choices.get(&live.group) {
+            Some(saved) if saved == &live.member => {}
+            None if is_default => {}
+            _ => {
+                choices.insert(live.group.clone(), live.member.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn build_connect_controls(
     route_mode: RouteMode,
     awg_profile: bool,
+    online: bool,
     plan: &Plan,
+    groups: &[(String, String, String, bool)],
 ) -> (Vec<Control>, Option<String>) {
     let mut pre = Vec::new();
     if !awg_profile {
@@ -2224,6 +2321,20 @@ fn build_connect_controls(
         pre.push(Control::SetAppRules {
             rules: plan.app_rules.clone(),
         });
+        if !online {
+            for (group, member) in &plan.choices {
+                let valid = groups.is_empty()
+                    || groups
+                        .iter()
+                        .any(|(g, k, m, _)| g == group && k == "select" && m == member);
+                if valid {
+                    pre.push(Control::SelectGroup {
+                        group: group.clone(),
+                        member: member.clone(),
+                    });
+                }
+            }
+        }
     }
     let outbound = if route_mode == RouteMode::Global {
         plan.full_server.clone()
@@ -2747,7 +2858,8 @@ fn main() {
 mod tests {
     use super::{
         Args, Plan, TrayTrimState, build_connect_controls, collect_available_servers,
-        quit_mode_for_tray, should_trim_tray_working_set,
+        prune_plan_choices, quit_mode_for_tray, should_trim_tray_working_set,
+        sync_live_select_choices,
     };
     use clap::Parser as _;
     use std::time::{Duration, Instant};
@@ -2979,7 +3091,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_controls_sync_route_mode_rules_and_full_server_outbound() {
+    fn connect_controls_sync_route_mode_rules_choices_and_full_server_outbound() {
         let mut plan = Plan {
             full_mode: true,
             full_server: Some("DE-Frankfurt-02".into()),
@@ -2987,15 +3099,35 @@ mod tests {
                 app: "cs2.exe".into(),
                 target: "DIRECT".into(),
             }],
+            choices: std::collections::BTreeMap::from([
+                ("YouTube".into(), "NL-Amsterdam-01".into()),
+                ("RemovedGroup".into(), "GhostNode".into()),
+            ]),
             ..Plan::default()
         };
         plan.service_routes
             .insert("discord".into(), "NL-Amsterdam-01".into());
+        let groups = vec![
+            (
+                "YouTube".into(),
+                "select".into(),
+                "DE-Frankfurt-02".into(),
+                true,
+            ),
+            (
+                "YouTube".into(),
+                "select".into(),
+                "NL-Amsterdam-01".into(),
+                false,
+            ),
+        ];
 
-        // Global mode sends RouteMode::Global, syncs rules, and uses full_server as outbound.
-        let (global_pre, global_out) = build_connect_controls(RouteMode::Global, false, &plan);
+        // Global mode while disconnected sends RouteMode::Global, domain/app rules, valid SelectGroup
+        // choices (pruning stale ones), and uses full_server as outbound.
+        let (global_pre, global_out) =
+            build_connect_controls(RouteMode::Global, false, false, &plan, &groups);
         assert_eq!(global_out.as_deref(), Some("DE-Frankfurt-02"));
-        assert_eq!(global_pre.len(), 3);
+        assert_eq!(global_pre.len(), 4);
         assert!(matches!(
             global_pre[0],
             Control::SetRouteMode {
@@ -3006,9 +3138,22 @@ mod tests {
             matches!(global_pre[1], Control::SetDomainRules { ref rules } if !rules.is_empty())
         );
         assert!(matches!(global_pre[2], Control::SetAppRules { ref rules } if rules.len() == 1));
+        assert!(matches!(
+            global_pre[3],
+            Control::SelectGroup {
+                ref group,
+                ref member
+            } if group == "YouTube" && member == "NL-Amsterdam-01"
+        ));
 
-        // Rule mode sends RouteMode::Rule, domain + app rules, and outbound = None.
-        let (rule_pre, rule_out) = build_connect_controls(RouteMode::Rule, false, &plan);
+        // When already online, switching mode skips redundant SelectGroup probes.
+        let (online_pre, _) =
+            build_connect_controls(RouteMode::Global, false, true, &plan, &groups);
+        assert_eq!(online_pre.len(), 3);
+
+        // Rule mode sends RouteMode::Rule, domain + app rules + choices, and outbound = None.
+        let (rule_pre, rule_out) =
+            build_connect_controls(RouteMode::Rule, false, false, &plan, &groups);
         assert_eq!(rule_out, None);
         assert!(matches!(
             rule_pre[0],
@@ -3018,7 +3163,8 @@ mod tests {
         ));
 
         // Direct mode preserves RouteMode::Direct without overriding outbound.
-        let (direct_pre, direct_out) = build_connect_controls(RouteMode::Direct, false, &plan);
+        let (direct_pre, direct_out) =
+            build_connect_controls(RouteMode::Direct, false, false, &plan, &groups);
         assert_eq!(direct_out, None);
         assert!(matches!(
             direct_pre[0],
@@ -3028,9 +3174,82 @@ mod tests {
         ));
 
         // AmneziaWG profiles skip Mihomo rule/route controls.
-        let (awg_pre, awg_out) = build_connect_controls(RouteMode::Global, true, &plan);
+        let (awg_pre, awg_out) =
+            build_connect_controls(RouteMode::Global, true, false, &plan, &groups);
         assert!(awg_pre.is_empty());
         assert_eq!(awg_out.as_deref(), Some("DE-Frankfurt-02"));
+    }
+
+    #[test]
+    fn prune_and_sync_live_select_choices_preserves_valid_and_absorbs_live_selections() {
+        let groups = vec![
+            ("YouTube".into(), "select".into(), "DE-01".into(), true),
+            ("YouTube".into(), "select".into(), "NL-01".into(), false),
+            ("AI".into(), "select".into(), "US-01".into(), true),
+            ("AI".into(), "select".into(), "FI-01".into(), false),
+            ("Auto".into(), "url-test".into(), "DE-01".into(), true),
+        ];
+
+        let mut choices = std::collections::BTreeMap::from([
+            ("YouTube".into(), "NL-01".into()),
+            ("AI".into(), "Removed-Node".into()),
+            ("Auto".into(), "DE-01".into()),
+        ]);
+        assert!(prune_plan_choices(&mut choices, &groups));
+        assert_eq!(
+            choices,
+            std::collections::BTreeMap::from([("YouTube".into(), "NL-01".into())])
+        );
+        assert!(!prune_plan_choices(&mut choices, &groups));
+
+        let live_members = vec![
+            vpn_ipc::GroupMember {
+                group: "YouTube".into(),
+                kind: "select".into(),
+                member: "DE-01".into(),
+                selected: true,
+                resolved: None,
+                delay_ms: None,
+                hidden: false,
+            },
+            vpn_ipc::GroupMember {
+                group: "AI".into(),
+                kind: "select".into(),
+                member: "FI-01".into(),
+                selected: true,
+                resolved: None,
+                delay_ms: None,
+                hidden: false,
+            },
+            vpn_ipc::GroupMember {
+                group: "ForeignProfileGroup".into(),
+                kind: "select".into(),
+                member: "Other".into(),
+                selected: true,
+                resolved: None,
+                delay_ms: None,
+                hidden: false,
+            },
+        ];
+        // Live switched YouTube back to default DE-01 and AI to non-default FI-01; unknown group ignored.
+        assert!(sync_live_select_choices(
+            &mut choices,
+            &groups,
+            &live_members
+        ));
+        assert_eq!(
+            choices,
+            std::collections::BTreeMap::from([
+                ("AI".into(), "FI-01".into()),
+                ("YouTube".into(), "DE-01".into()),
+            ])
+        );
+        // Second identical poll is a no-op (no unnecessary disk writes).
+        assert!(!sync_live_select_choices(
+            &mut choices,
+            &groups,
+            &live_members
+        ));
     }
 
     #[test]

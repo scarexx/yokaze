@@ -17,7 +17,9 @@ use windows_service::{service::*, service_manager::*};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
-    Storage::FileSystem::CreateDirectoryW,
+    Storage::FileSystem::{
+        CreateDirectoryW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    },
     System::Threading::*,
     UI::Shell::*,
 };
@@ -57,6 +59,9 @@ impl Plan {
         self.service = previous.service.clone();
         self.guard = previous.guard.clone();
         self.uplink = previous.uplink;
+        if self.choices.is_empty() {
+            self.choices = previous.choices.clone();
+        }
         if self.service_routes.is_empty() {
             self.service_routes = previous.service_routes.clone();
         }
@@ -76,6 +81,10 @@ impl Plan {
             && self.dns == other.dns
             && self.tun == other.tun
             && self.choices == other.choices
+            && self.service_routes == other.service_routes
+            && self.custom_services == other.custom_services
+            && self.app_rules == other.app_rules
+            && self.full_mode == other.full_mode
             && (!self.tun
                 || (self.uplink == other.uplink
                     && self.guard == other.guard
@@ -101,9 +110,41 @@ pub fn plan() -> Plan {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
+fn write_atomic_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!("{name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    let src_w = wide(&tmp);
+    let dst_w = wide(target);
+    let moved = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn save(p: &Plan) -> Result<()> {
-    fs::create_dir_all(home())?;
-    fs::write(home().join("draft.json"), serde_json::to_vec(p)?)?;
+    save_in(&home(), p)
+}
+
+fn save_in(base: &Path, p: &Plan) -> Result<()> {
+    let bytes = serde_json::to_vec(p)?;
+    write_atomic_file(&base.join("draft.json"), &bytes)?;
     Ok(())
 }
 pub fn list() -> Vec<u64> {
@@ -525,6 +566,57 @@ fn validate_tun_fields(p: &Plan) -> Result<()> {
     {
         return Err("invalid name".into());
     }
+    Ok(())
+}
+
+fn stage_initial_settings(
+    dir: &Path,
+    prev_dir: Option<&Path>,
+    p: &Plan,
+    is_awg: bool,
+) -> Result<()> {
+    let prev_doc = prev_dir
+        .and_then(|old| bounded(&old.join("settings.json"), 65536).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let auto_connect = prev_doc
+        .as_ref()
+        .and_then(|v| v.get("auto_connect").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let prev_gaming = prev_doc
+        .as_ref()
+        .and_then(|v| v.get("gaming").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let gaming = prev_gaming && (!p.tun || p.game.is_some());
+    let route_mode = if p.full_mode {
+        vpn_ipc::RouteMode::Global
+    } else {
+        vpn_ipc::RouteMode::Rule
+    };
+    let mode = (!is_awg).then_some(if p.tun {
+        vpn_ipc::BackendMode::FullTun
+    } else {
+        vpn_ipc::BackendMode::SystemProxy
+    });
+    let domain_rules = if is_awg {
+        Vec::new()
+    } else {
+        crate::services::build_domain_rules(p)
+    };
+    let app_rules = if is_awg {
+        Vec::new()
+    } else {
+        p.app_rules.clone()
+    };
+    let doc = json!({
+        "profile": "default",
+        "gaming": gaming,
+        "auto_connect": auto_connect,
+        "mode": mode,
+        "route_mode": route_mode,
+        "domain_rules": domain_rules,
+        "app_rules": app_rules,
+    });
+    fs::write(dir.join("settings.json"), serde_json::to_vec(&doc)?)?;
     Ok(())
 }
 
@@ -2048,10 +2140,12 @@ pub fn admin(action: &str, ctx: &AdminContext) -> Result<()> {
     let exe = root.join("yokaze-service.exe");
     let current = root.join("active");
     let mut start_override = None;
+    let mut prev_dir = None;
     if let Some(s) = &previous {
         let cfg = s.query_config()?;
         let id = fs::read_to_string(&current)?.parse::<u64>()?;
         let old = root.join(id.to_string());
+        prev_dir = Some(old.clone());
         if !cfg
             .executable_path
             .to_string_lossy()
@@ -2192,14 +2286,15 @@ pub fn admin(action: &str, ctx: &AdminContext) -> Result<()> {
             vpn_subscription::preview(&yaml)?;
             let mut s = RoutingSource::from_bytes(&yaml)?;
             s.require_supported_transports()?;
-            s.compiled_outbounds()?
+            let valid_choices = s
+                .compiled_outbounds()?
                 .groups
-                .validate_selections(&p.choices)?;
+                .retain_valid_selections(&p.choices);
             if p.dns {
                 s.import_dns()?;
             }
             fs::write(dir.join("profile.yaml"), protect(&yaml, true)?)?;
-            fs::write(dir.join("groups.json"), serde_json::to_vec(&p.choices)?)?;
+            fs::write(dir.join("groups.json"), serde_json::to_vec(&valid_choices)?)?;
         }
         let remote = src.join("source.json").try_exists()?;
         if remote {
@@ -2261,6 +2356,7 @@ pub fn admin(action: &str, ctx: &AdminContext) -> Result<()> {
         };
         let uplink_candidates: Vec<u32> = active_uplinks.iter().map(|(i, _)| *i).collect();
         let network = stage_config(&dir, &p, remote, tun_stage, &uplink_candidates)?;
+        stage_initial_settings(&dir, prev_dir.as_deref(), &p, awg.is_file())?;
         NetworkLifecycle::from_file(&network)?;
         fs::write(dir.join("plan.json"), serde_json::to_vec(&p)?)?;
         let sidecar = gui.with_file_name("yokaze-service.exe");
@@ -2954,6 +3050,7 @@ mod tests {
         assert_eq!(next.guard, prev.guard);
         assert_eq!(next.game, prev.game);
         assert_eq!(next.service, prev.service);
+        assert_eq!(next.choices, prev.choices);
         assert_eq!(next.profile, 200);
         assert!(!next.dns);
 
@@ -2969,6 +3066,70 @@ mod tests {
         };
         awg_next.carry_settings_from(&proxy_prev);
         assert!(awg_next.tun);
+    }
+
+    #[test]
+    fn save_in_writes_draft_atomically_and_matches_service_tracks_rules_and_mode() {
+        let dir = TempDir::new("atomic-draft");
+        let mut plan = Plan {
+            profile: 55,
+            dns: true,
+            tun: false,
+            full_mode: true,
+            choices: BTreeMap::from([("YouTube".into(), "DE-01".into())]),
+            service_routes: BTreeMap::from([("twitch".into(), "DIRECT".into())]),
+            custom_services: vec![CustomService {
+                id: "custom_example_org".into(),
+                name: "example.org".into(),
+                domains: vec!["example.org".into()],
+            }],
+            app_rules: vec![vpn_ipc::AppRule {
+                app: "steam.exe".into(),
+                target: "DIRECT".into(),
+            }],
+            ..Default::default()
+        };
+        save_in(&dir.0, &plan).unwrap();
+        let loaded: Plan =
+            serde_json::from_slice(&fs::read(dir.0.join("draft.json")).unwrap()).unwrap();
+        assert_eq!(loaded, plan);
+        assert!(
+            !dir.0
+                .join(format!("draft.json.tmp.{}", std::process::id()))
+                .exists()
+        );
+
+        let mut modified = plan.clone();
+        modified
+            .service_routes
+            .insert("discord".into(), "NL-01".into());
+        assert!(!plan.matches_service(&modified));
+
+        let mut modified_app = plan.clone();
+        modified_app.app_rules.clear();
+        assert!(!plan.matches_service(&modified_app));
+
+        let mut modified_mode = plan.clone();
+        modified_mode.full_mode = false;
+        assert!(!plan.matches_service(&modified_mode));
+
+        // stage_initial_settings seeds route_mode, domain_rules, app_rules and carries auto_connect.
+        let prev_dir = TempDir::new("prev-svc");
+        fs::write(
+            prev_dir.0.join("settings.json"),
+            r#"{"profile":"default","gaming":true,"auto_connect":true}"#,
+        )
+        .unwrap();
+        let next_dir = TempDir::new("next-svc");
+        plan.full_mode = true;
+        stage_initial_settings(&next_dir.0, Some(&prev_dir.0), &plan, false).unwrap();
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&fs::read(next_dir.0.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(seeded["auto_connect"], json!(true));
+        assert_eq!(seeded["gaming"], json!(true));
+        assert_eq!(seeded["route_mode"], json!(vpn_ipc::RouteMode::Global));
+        assert_eq!(seeded["app_rules"].as_array().unwrap().len(), 1);
+        assert!(!seeded["domain_rules"].as_array().unwrap().is_empty());
     }
 
     #[test]
