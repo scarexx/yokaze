@@ -636,27 +636,23 @@ impl NetworkLifecycle {
                 "invalid Remnawave refresh or application policy",
             ));
         }
-        let initial_domain_rules = if !settings.domain_rules.is_empty() {
-            settings.domain_rules
-        } else {
+        let initial_domain_rules = settings.domain_rules.unwrap_or_else(|| {
             config
                 .remnawave
                 .as_ref()
                 .map(|p| p.domain_rules.clone())
                 .unwrap_or_default()
-        };
+        });
         if !valid_domain_rules(&initial_domain_rules) {
             return Err(io::Error::other("invalid Remnawave domain rules"));
         }
-        let initial_app_rules = if !settings.app_rules.is_empty() {
-            settings.app_rules
-        } else {
+        let initial_app_rules = settings.app_rules.unwrap_or_else(|| {
             config
                 .remnawave
                 .as_ref()
                 .map(|p| p.app_rules.clone())
                 .unwrap_or_default()
-        };
+        });
         if !valid_app_rules(&initial_app_rules) {
             return Err(io::Error::other("invalid Remnawave app rules"));
         }
@@ -2494,6 +2490,42 @@ impl NetworkLifecycle {
             (false, false) => NetworkState::Disconnected,
         }
     }
+    fn select_group_offline(&self, group: &str, member: &str) -> Result<(), &'static str> {
+        let policy = self.config.remnawave.as_ref().ok_or("no live policy")?;
+        let path = policy.selections.as_deref().ok_or("no live policy")?;
+        let profile = if self.selected_profile == "default" {
+            &policy.profile
+        } else {
+            policy
+                .profiles
+                .get(&self.selected_profile)
+                .ok_or("no live policy")?
+        };
+        let source =
+            vpn_subscription::groups::RoutingSource::open(profile).map_err(|_| "no live policy")?;
+        let compiled = source.compiled_outbounds().map_err(|_| "no live policy")?;
+        let next: vpn_subscription::groups::Selections = [(group.to_owned(), member.to_owned())]
+            .into_iter()
+            .collect();
+        compiled
+            .groups
+            .validate_selections(&next)
+            .map_err(|_| "ineligible group member")?;
+        let existing = match path.try_exists() {
+            Ok(true) => crate::policy::read_selections(path).unwrap_or_default(),
+            Ok(false) => vpn_subscription::groups::Selections::new(),
+            Err(_) => return Err("could not select member"),
+        };
+        let mut saved = compiled.groups.retain_valid_selections(&existing);
+        saved.extend(next);
+        let bytes = serde_json::to_vec(&saved).map_err(|_| "could not select member")?;
+        if bytes.len() > 65_536 {
+            return Err("could not select member");
+        }
+        crate::providers::write_atomic(path, &bytes).map_err(|_| "could not select member")?;
+        Ok(())
+    }
+
     async fn apply_control(
         &mut self,
         command: Control,
@@ -2579,51 +2611,57 @@ impl NetworkLifecycle {
                 .await
                 .map_err(|_| "subscription reload failed"),
             Control::SelectGroup { group, member } => {
-                let live = self
-                    .live
-                    .as_ref()
-                    .filter(|_| !self.rollback_pending)
-                    .ok_or("no live policy")?;
-                let previous = live.resolve_dns_target(&group);
-                let resolved = live
-                    .resolve_member(&group, &member)
-                    .map_err(|_| "ineligible group member")?;
-                if let crate::policy::ResolvedTarget::Node(ref node) = resolved {
-                    let core = self.active.as_ref().ok_or("network unavailable")?;
-                    if let Some(url) = self.config.health_url.clone() {
-                        Self::probe(core, url, tun_policy::node_tag(node))
-                            .await
-                            .map_err(|_| "candidate probe failed")?;
+                if self.rollback_pending {
+                    return Err("no live policy");
+                }
+                if let Some(live) = self.live.as_ref() {
+                    let previous = live.resolve_dns_target(&group);
+                    let resolved = live
+                        .resolve_member(&group, &member)
+                        .map_err(|_| "ineligible group member")?;
+                    if let crate::policy::ResolvedTarget::Node(ref node) = resolved {
+                        let core = self.active.as_ref().ok_or("network unavailable")?;
+                        if let Some(url) = self.config.health_url.clone() {
+                            Self::probe(core, url, tun_policy::node_tag(node))
+                                .await
+                                .map_err(|_| "candidate probe failed")?;
+                        }
                     }
+                    let affected_groups = live.dependent_groups(&group);
+                    live.select(&group, &member)
+                        .map_err(|_| "could not select member")?;
+                    if should_clear_direct_offload(previous.as_ref(), Some(&resolved))
+                        && let Some(offload) = &self.kernel_offload
+                    {
+                        offload.clear_all();
+                    }
+                    let closed = self.close_connections_for_groups(&affected_groups);
+                    if closed > 0 {
+                        write_service_log(
+                            "select_group",
+                            &format!("migrated_active_flows closed={closed}"),
+                        );
+                    }
+                    self.failover_probe.abort_all();
+                    let snapshot = self
+                        .active
+                        .as_ref()
+                        .map(|core| core.recent_flow_failures(32))
+                        .unwrap_or_default();
+                    self.failover.reset_on_manual_switch(&snapshot);
+                    self.refresh_active_core_pmtu();
+                    if self.config.selector.as_ref() == Some(&group) {
+                        self.selected = Some(member);
+                    }
+                    self.counts.switches += 1;
+                    Ok(())
+                } else {
+                    self.select_group_offline(&group, &member)?;
+                    if self.config.selector.as_ref() == Some(&group) {
+                        self.selected = Some(member);
+                    }
+                    Ok(())
                 }
-                let affected_groups = live.dependent_groups(&group);
-                live.select(&group, &member)
-                    .map_err(|_| "could not select member")?;
-                if should_clear_direct_offload(previous.as_ref(), Some(&resolved))
-                    && let Some(offload) = &self.kernel_offload
-                {
-                    offload.clear_all();
-                }
-                let closed = self.close_connections_for_groups(&affected_groups);
-                if closed > 0 {
-                    write_service_log(
-                        "select_group",
-                        &format!("migrated_active_flows closed={closed}"),
-                    );
-                }
-                self.failover_probe.abort_all();
-                let snapshot = self
-                    .active
-                    .as_ref()
-                    .map(|core| core.recent_flow_failures(32))
-                    .unwrap_or_default();
-                self.failover.reset_on_manual_switch(&snapshot);
-                self.refresh_active_core_pmtu();
-                if self.config.selector.as_ref() == Some(&group) {
-                    self.selected = Some(member);
-                }
-                self.counts.switches += 1;
-                Ok(())
             }
             Control::Connect { outbound } => {
                 if outbound.as_deref().is_some_and(|name| !valid_name(name)) {
@@ -4512,6 +4550,216 @@ rules:
             .unwrap();
         assert_eq!(yt.rule.as_deref(), Some("Service: YouTube"));
         assert_eq!(yt.target.as_deref(), Some("DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn offline_select_group_persists_and_survives_node_removal_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        let groups_file = dir.path().join("groups.json");
+        let settings_file = dir.path().join("settings.json");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            r#"
+proxies:
+  - {name: de-01, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: se-01, type: vless, server: 127.0.0.1, port: 443, uuid: 22222222-2222-2222-2222-222222222222, udp: true}
+  - {name: old-node, type: vless, server: 127.0.0.1, port: 443, uuid: 33333333-3333-3333-3333-333333333333, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [de-01, se-01]}
+  - {name: YouTube, type: select, proxies: [de-01, old-node]}
+rules:
+  - DOMAIN-SUFFIX,youtube.com,YouTube
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+        let config_json = serde_json::json!({
+            "backend": {"mode": "system_proxy"},
+            "core_profile": proxy_profile,
+            "settings": settings_file,
+            "remnawave": {
+                "profile": remnawave_profile,
+                "selections": groups_file,
+            },
+        });
+        let mut manager =
+            NetworkLifecycle::new(serde_json::from_value(config_json.clone()).unwrap()).unwrap();
+
+        // Invalid member must still be rejected while disconnected.
+        assert!(
+            manager
+                .apply_control(
+                    Control::SelectGroup {
+                        group: "Proxy".into(),
+                        member: "ghost".into(),
+                    },
+                    &mut |_| {},
+                )
+                .await
+                .is_err()
+        );
+
+        // Selecting groups while disconnected persists atomically to groups.json.
+        manager
+            .apply_control(
+                Control::SelectGroup {
+                    group: "Proxy".into(),
+                    member: "se-01".into(),
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        manager
+            .apply_control(
+                Control::SelectGroup {
+                    group: "YouTube".into(),
+                    member: "old-node".into(),
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        let saved = crate::policy::read_selections(&groups_file).unwrap();
+        assert_eq!(saved.get("Proxy").map(String::as_str), Some("se-01"));
+        assert_eq!(saved.get("YouTube").map(String::as_str), Some("old-node"));
+
+        let explain = manager
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("example.test".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(explain.node.as_deref(), Some("se-01"));
+
+        // Provider updates subscription and removes `old-node`: Proxy keeps `se-01`,
+        // YouTube gracefully falls back to `de-01` instead of failing load.
+        std::fs::write(
+            &remnawave_profile,
+            r#"
+proxies:
+  - {name: de-01, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, udp: true}
+  - {name: se-01, type: vless, server: 127.0.0.1, port: 443, uuid: 22222222-2222-2222-2222-222222222222, udp: true}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [de-01, se-01]}
+  - {name: YouTube, type: select, proxies: [de-01, se-01]}
+rules:
+  - DOMAIN-SUFFIX,youtube.com,YouTube
+  - MATCH,Proxy
+"#,
+        )
+        .unwrap();
+
+        let mut restarted =
+            NetworkLifecycle::new(serde_json::from_value(config_json).unwrap()).unwrap();
+        let proxy_after = restarted
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("example.test".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(proxy_after.node.as_deref(), Some("se-01"));
+
+        let yt_after = restarted
+            .apply_control(
+                Control::ExplainRoute {
+                    host: Some("www.youtube.com".into()),
+                    process: None,
+                    port: Some(443),
+                    tcp: true,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .route_explanation
+            .unwrap();
+        assert_eq!(yt_after.node.as_deref(), Some("de-01"));
+    }
+
+    #[tokio::test]
+    async fn cleared_domain_and_app_rules_do_not_resurrect_from_network_json_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        let settings_file = dir.path().join("settings.json");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &remnawave_profile,
+            "proxies:\n  - {name: de-01, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [de-01]}\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+        // Legacy RC1 settings.json without domain_rules / app_rules keys still falls back to network.json.
+        std::fs::write(
+            &settings_file,
+            r#"{"profile":"default","gaming":false,"auto_connect":false}"#,
+        )
+        .unwrap();
+
+        let config_json = serde_json::json!({
+            "backend": {"mode": "system_proxy"},
+            "core_profile": proxy_profile,
+            "settings": settings_file,
+            "remnawave": {
+                "profile": remnawave_profile,
+                "domain_rules": [{"service": "Twitch", "suffix": "twitch.tv", "target": "DIRECT"}],
+                "app_rules": [{"app": "steam.exe", "target": "DIRECT"}],
+            },
+        });
+        let mut manager =
+            NetworkLifecycle::new(serde_json::from_value(config_json.clone()).unwrap()).unwrap();
+        assert_eq!(manager.domain_rules.read().unwrap().len(), 1);
+        assert_eq!(manager.app_rules.read().unwrap().len(), 1);
+
+        // Explicitly clearing rules persists empty arrays to settings.json.
+        manager
+            .apply_control(Control::SetDomainRules { rules: vec![] }, &mut |_| {})
+            .await
+            .unwrap();
+        manager
+            .apply_control(Control::SetAppRules { rules: vec![] }, &mut |_| {})
+            .await
+            .unwrap();
+
+        let restarted =
+            NetworkLifecycle::new(serde_json::from_value(config_json).unwrap()).unwrap();
+        assert!(restarted.domain_rules.read().unwrap().is_empty());
+        assert!(restarted.app_rules.read().unwrap().is_empty());
     }
 
     #[tokio::test]

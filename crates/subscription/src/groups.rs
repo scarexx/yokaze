@@ -679,6 +679,21 @@ impl ProxyGroups {
         Ok(())
     }
 
+    /// Keeps only selections that still refer to a valid member of a `select` group.
+    /// Used when loading persisted selections after a subscription update or profile refresh
+    /// where a provider may have renamed or removed a node.
+    pub fn retain_valid_selections(&self, selections: &Selections) -> Selections {
+        selections
+            .iter()
+            .filter(|(name, member)| {
+                self.groups.get(*name).is_some_and(|group| {
+                    group.kind == Kind::Select && group.members.contains(*member)
+                })
+            })
+            .map(|(name, member)| (name.clone(), member.clone()))
+            .collect()
+    }
+
     /// Resolve a group using measurements for its own test URL.
     pub fn resolve<'a>(
         &'a self,
@@ -1026,5 +1041,35 @@ rules:
         assert!(affected.contains("Discord"));
         assert!(!affected.contains("YouTube"));
         assert!(!affected.contains("Games"));
+    }
+
+    #[test]
+    fn retain_valid_selections_drops_disappeared_nodes_while_keeping_surviving_choices() {
+        let yaml = br#"
+proxies:
+  - {name: nl, type: socks5, server: 1.1.1.1, port: 1080}
+  - {name: de, type: socks5, server: 2.2.2.2, port: 1080}
+proxy-groups:
+  - {name: Blocked, type: select, proxies: [nl, de]}
+  - {name: YouTube, type: select, proxies: [nl, DIRECT]}
+  - {name: Auto, type: url-test, url: http://127.0.0.1/check, interval: 60, proxies: [nl, de]}
+rules:
+  - MATCH,Blocked
+"#;
+        let source = RoutingSource::from_bytes(yaml).unwrap();
+        let compiled = source.compiled_outbounds().unwrap();
+        let saved = Selections::from([
+            ("Blocked".into(), "de".into()),
+            ("YouTube".into(), "removed-node".into()),
+            ("RemovedGroup".into(), "nl".into()),
+            ("Auto".into(), "de".into()),
+        ]);
+        assert!(compiled.groups.validate_selections(&saved).is_err());
+        let retained = compiled.groups.retain_valid_selections(&saved);
+        assert_eq!(
+            retained,
+            Selections::from([("Blocked".into(), "de".into())])
+        );
+        compiled.groups.validate_selections(&retained).unwrap();
     }
 }

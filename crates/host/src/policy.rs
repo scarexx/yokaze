@@ -108,7 +108,7 @@ impl LivePolicy {
         experiments: vpn_ipc::AwgExperiments,
     ) -> io::Result<Self> {
         let selection_file = selections.map(Path::to_owned);
-        let selections = selections
+        let raw_selections = selections
             .map(|path| {
                 if path.try_exists()? {
                     read_selections(path)
@@ -118,7 +118,7 @@ impl LivePolicy {
             })
             .transpose()?
             .unwrap_or_default();
-        compiled.groups.validate_selections(&selections)?;
+        let selections = compiled.groups.retain_valid_selections(&raw_selections);
         let dialable = compiled.dialable_node_names();
         let checks = compiled
             .groups
