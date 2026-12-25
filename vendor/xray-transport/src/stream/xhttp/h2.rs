@@ -209,15 +209,45 @@ pub enum H2Error {
 }
 
 impl H2Error {
-    pub(crate) fn is_remote_goaway_before_request_commit(&self) -> bool {
+    /// Returns `true` when a pooled HTTP/2 connection failed before the new
+    /// request could be committed (remote or local GOAWAY, abrupt TCP RST/EOF,
+    /// stall-watchdog teardown, or dead connection driver).
+    pub(crate) fn is_stale_connection_before_request_commit(&self, client: &H2Client) -> bool {
+        match self {
+            Self::Protocol { context, source } => match *context {
+                // `SendRequest::ready()` takes no request payload or headers, so
+                // any failure here means the pooled connection itself is unusable
+                // before this request is sent.
+                "connection is not ready" => true,
+                // `send_request()` fails without sending the stream when the
+                // underlying connection closed or reset concurrently.
+                "request HEADERS could not be sent" => {
+                    source.is_go_away()
+                        || source.is_io()
+                        || source.is_reset()
+                        || !client.is_live()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when a pooled HTTP/2 connection died before delivering
+    /// any HTTP response HEADERS (includes `is_stale_connection_before_request_commit`
+    /// plus abrupt `broken pipe` / `RST` / `GOAWAY` while awaiting response HEADERS
+    /// on a half-open pooled socket; never matches HTTP error status codes because
+    /// non-200 responses become `H2Error::UnexpectedStatus`).
+    pub(crate) fn is_stale_connection_before_response(&self, client: &H2Client) -> bool {
+        if self.is_stale_connection_before_request_commit(client) {
+            return true;
+        }
         matches!(
             self,
-            Self::Protocol { context, source }
-                if matches!(
-                    *context,
-                    "connection is not ready" | "request HEADERS could not be sent"
-                ) && source.is_go_away()
-                    && source.is_remote()
+            Self::Protocol {
+                context: "response HEADERS failed",
+                ..
+            }
         )
     }
 }
@@ -2182,5 +2212,51 @@ mod tests {
         assert!(!client.is_live());
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_connection_classifier_marks_dead_h2_before_commit_retryable() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let conn = h2::server::handshake(server_io).await.unwrap();
+            let _ = drop_rx.await;
+            drop(conn);
+        });
+
+        let client = connect_h2_with_options(
+            Box::new(DuplexTransport(client_io)),
+            None,
+            H2ReceiveWindow::Fixed(STREAM_WINDOW_SIZE),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Abrupt server disconnect (no GOAWAY) -> opening a new request fails before commit.
+        let _ = drop_tx.send(());
+        server_task.await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.test/after-abrupt-drop")
+            .body(())
+            .unwrap();
+        let err = client
+            .start_streaming(req)
+            .await
+            .expect_err("dead connection must fail start_streaming");
+        assert!(
+            err.is_stale_connection_before_request_commit(&client),
+            "abrupt drop before commit must be retryable on a pooled carrier: {err}"
+        );
+
+        // Non-commit / status / body-reset errors must never trigger blind retry.
+        assert!(
+            !H2Error::UnexpectedStatus {
+                status: StatusCode::BAD_GATEWAY,
+            }
+            .is_stale_connection_before_request_commit(&client)
+        );
+        assert!(!H2Error::RequestBodyReset.is_stale_connection_before_request_commit(&client));
     }
 }
