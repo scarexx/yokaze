@@ -1,0 +1,47 @@
+name: Feature Request / Предложение функции
+description: Suggest an improvement or new capability for yokaze / Предложить улучшение или новую возможность
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can write in **English or Russian**. Please avoid including real subscription links, server credentials, or private profiles.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Область
+      options:
+        - UI & UX (GPUI)
+        - Routing & Remnawave / Маршрутизация и профили
+        - Transports (VLESS / XHTTP / AmneziaWG)
+        - Windows Service / Wintun / WFP
+        - Updater & Packaging / Обновления и установка
+        - Other / Другое
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case / Проблема или сценарий использования
+      description: Describe the workflow or limitation you want to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / Предлагаемое решение
+      description: Describe how you would like this feature to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context / Дополнительный контекст
+      description: Alternatives considered, screenshots, or related references (redacted).
+    validations:
+      required: false
