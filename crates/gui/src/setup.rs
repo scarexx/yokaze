@@ -1870,6 +1870,41 @@ pub fn running_user_apps() -> Vec<String> {
     by_lower.into_values().collect()
 }
 
+fn is_foreign_vpn_or_virtual_adapter(alias: &str, desc: &str) -> bool {
+    let check = |raw: &str| {
+        let s = raw.to_ascii_lowercase();
+        const BLOCKED: &[&str] = &[
+            "wintun",
+            "yokaze",
+            "nexus",
+            "wireguard",
+            "amnezia",
+            "tailscale",
+            "radmin",
+            "openvpn",
+            "tap-windows",
+            "tap-win",
+            "zerotier",
+            "hamachi",
+            "mihomo",
+            "clash",
+            "meta tunnel",
+            "sing-box",
+            "singbox",
+            "hiddify",
+            "happ",
+            "vethernet",
+            "hyper-v",
+            "virtualbox",
+            "vmware",
+            "tunnel",
+            "vpn",
+        ];
+        BLOCKED.iter().any(|needle| s.contains(needle)) || s.trim() == "meta"
+    };
+    check(alias) || check(desc)
+}
+
 pub fn uplinks() -> Vec<(u32, String)> {
     use windows_sys::Win32::NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp};
     let mut table = null_mut();
@@ -1884,16 +1919,22 @@ pub fn uplinks() -> Vec<(u32, String)> {
         );
         let mut result: Vec<_> = rows
             .iter()
-            .filter(|r| {
-                r.OperStatus == IfOperStatusUp
-                    && matches!(r.Type, 6 | 71)
-                    && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0
-            })
-            .map(|r| {
-                (
-                    r.InterfaceIndex,
-                    String::from_utf16_lossy(r.Alias.split(|&v| v == 0).next().unwrap_or_default()),
-                )
+            .filter_map(|r| {
+                if r.OperStatus != IfOperStatusUp
+                    || !matches!(r.Type, 6 | 71)
+                    || r.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+                {
+                    return None;
+                }
+                let alias =
+                    String::from_utf16_lossy(r.Alias.split(|&v| v == 0).next().unwrap_or_default());
+                let desc = String::from_utf16_lossy(
+                    r.Description.split(|&v| v == 0).next().unwrap_or_default(),
+                );
+                if is_foreign_vpn_or_virtual_adapter(&alias, &desc) {
+                    return None;
+                }
+                Some((r.InterfaceIndex, alias))
             })
             .collect();
         FreeMibTable(table.cast());
@@ -1914,6 +1955,12 @@ pub fn uplinks() -> Vec<(u32, String)> {
                 let ptr = r.as_ptr();
                 if (*ptr).DestinationPrefix.PrefixLength != 0 || (*ptr).ValidLifetime == 0 {
                     continue;
+                }
+                if family == AF_INET {
+                    let bytes = (*ptr).NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+                    if bytes[0] == 198 && (bytes[1] & 0xfe) == 18 {
+                        continue;
+                    }
                 }
                 let if_index = (*ptr).InterfaceIndex;
                 let route_metric = (*ptr).Metric;
