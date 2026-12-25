@@ -1,88 +1,122 @@
-[Windows 0.2.0 RC1 · Установка и обновления](docs/RC1.md) · [Приватные релизы](https://github.com/scarexx/yokaze/releases) · [План сети](docs/NETWORK_ROADMAP.md)
-
-[RC2: local candidate, integration map and test gates](docs/RC2.md)
+<div align="center">
 
 # yokaze (夜風)
 
-Windows 11 x64 workspace for a native GPUI VPN client. The service supports SCM, foreground mode and an embedded Rust network core. The network backend is selected with a local service configuration.
+**Нативный VPN-клиент для Windows 11 на Rust и GPUI**  
+*Native Windows 11 VPN client built with Rust, GPUI, official Wintun, and an embedded Xray/AmneziaWG core*
 
-## Phase 5 alpha
+[![Platform](https://img.shields.io/badge/Windows%2011-x64-0078D6?style=flat-square&logo=windows11&logoColor=white)](https://github.com/scarexx/yokaze/releases)
+[![Rust](https://img.shields.io/badge/Rust-1.100.1-orange?style=flat-square&logo=rust&logoColor=white)](rust-toolchain.toml)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen?style=flat-square)](LICENSE)
+[![Releases](https://img.shields.io/github/v/release/scarexx/yokaze?include_prereleases&style=flat-square&label=Release)](https://github.com/scarexx/yokaze/releases)
 
-[Windows setup, constraints and recovery](docs/PHASE5_ALPHA.md) · [IPC v2](docs/IPC.md) · [Roadmap](docs/ROADMAP.md)
+[Скачать релиз](https://github.com/scarexx/yokaze/releases) · [Возможности](#возможности) · [Установка](#установка) · [Сборка из исходников](#сборка-из-исходников) · [Документация](#архитектура-и-документация)
 
-The CLI and service now expose active connections, payload counters, protected group changes, profile preferences, scheduled HTTPS refresh, redacted diagnostic events and SCM controls. Both loopback HTTP and TUN can run the Remnawave policy. Dual-stack split defaults, the per-user Windows proxy lease, app-scoped persistent WFP blocking and standalone AmneziaWG are experimental. A real Windows cutover and acceptance of the private panel profile remain unverified. The [GPUI client](docs/DESIGN.md) imports local profiles and subscriptions, edits an installation draft and controls the verified Windows service. Service state, network state, WFP protection and Windows proxy confirmation are displayed separately.
+<br>
 
-## Native Windows test build
+<img src="docs/images/home.png" alt="yokaze — главный экран" width="820">
 
-Place the official Wintun 0.14.1 AMD64 DLL and its license in `target/release` as `wintun.dll` and `WINTUN-LICENSE.txt`. Run `py -3 tests/build_windows_bundle.py` from the workspace. It checks Wintun without creating an adapter, binds the GUI installer to the compiled service SHA-256 and produces `target/release/yokaze-windows-x64.zip`. A standalone Cargo build without `YOKAZE_SERVICE_SHA256` cannot install the service.
+</div>
 
-Extract the whole archive and open `yokaze.exe`. Select a mode and add a profile. Choose the server group, then review the installation settings. Installation and service administration require Windows elevation. Keep network-changing tests on an isolated Windows host. For UI checks, `py -3 tests/phase6_ui.py target/screens target/release` uses temporary preferences and a separate observer pipe.
+---
 
-## Earlier development evidence
+**yokaze** — быстрый нативный клиент для подписок **Remnawave / Mihomo** и кастомных профилей без Electron и WebView.  
+Интерфейс работает на GPU через [GPUI](https://crates.io/crates/gpui), а сетевой стек и туннель вынесены в изолированную системную службу Windows (SCM) с журналируемым откатом маршрутов, DNS и MTU.
 
-- The Rust network lifecycle manager integrates the official Wintun adapter, WFP User Mode filtering, and the packet interface from `xray-rust`. It checks a candidate outbound before switching and journals its own addresses, routes, and IPv4 DNS changes.
-- The System Proxy backend runs a local HTTP listener without Wintun. Its loopback tests completed 100 connect/disconnect cycles and 100 transport switches with zero lost direct TCP, UDP, or DNS probes. A separate loopback run covered forced GUI and service exits and service restart. [Continuity report](artifacts/network-continuity.json)
-- VLESS RAW, REALITY/Vision, and the three XHTTP modes were tested against Go Xray on loopback. Remnawave-style profiles and Mihomo `.mrs` rules can be inspected offline. [Transport reports](artifacts/vless-interop.json) · [Compatibility](docs/COMPATIBILITY.md)
-- The TUN integration uses live Remnawave policy and restores Fake-IP mappings before selecting an outbound. A packet-level test verifies TCP and XUDP against a local VLESS peer. [Architecture](docs/ARCHITECTURE.md)
-- A separate System Proxy test kept an active HTTP tunnel on VLESS RAW while a new tunnel used XHTTP with REALITY. The reference server confirmed both transports and both complete response bodies matched the expected SHA-256. [Phase 3 report](artifacts/network-continuity-phase3.json)
-- End-to-end Wintun, physical-network continuity, Full TUN, crash-resistant WFP enforcement, AWG and gaming acceptance remain open. [Roadmap](docs/ROADMAP.md) · [Windows acceptance](docs/NETWORK_RELIABILITY.md)
-- Phase 4 adds Wintun preflight, an isolated-host acceptance runner, atomic subscription refresh for supported profiles, and a gated persistent WFP lab guard with independent recovery. The 10-minute System Proxy soak verified HTTPS over HTTP/1.1 and HTTP/2, WSS, fresh and held TCP, and complete payload hashes on loopback. [Phase 4 acceptance](docs/PHASE4_ACCEPTANCE.md) · [Performance](docs/PERFORMANCE.md)
-- Phase 4.5 adds an independent route journal recovery command, YAML and text rule providers, and a measured `--io-workers` setting. System acceptance remains gated on a verified rollback and physical egress. [Phase 4.5 acceptance](docs/PHASE45_ACCEPTANCE.md)
+## Возможности
 
-## Build and run
+- **Нативный интерфейс без лишнего веса** — GPUI 0.3.0 (RU / EN, сворачивание в трей, тёмная и чистая AMOLED-темы, увеличенный текст, режим уменьшения анимации).
+- **Современные протоколы и транспорты** — VLESS (RAW, REALITY, Vision, XHTTP `packet-up` / `stream-up` / `stream-one`, HTTP/2 и HTTP/3), Trojan, Shadowsocks и AmneziaWG (включая UDP GSO/GRO на Windows 11).
+- **Гибкая маршрутизация (Split-Tunneling)** — режимы **«По правилам»**, **«Весь трафик»** и **«Без VPN»**; правила по приложениям (`.exe` и папки игр), по сайтам и каталогу сервисов, а также выбор узлов в группах подписки с сохранением между перезапусками.
+- **Совместимость с Remnawave и Mihomo** — импорт подписок по HTTPS и локальных YAML-профилей, бинарных правил `.mrs`, автоматическое обновление подписок по расписанию и встроенная **Проверка маршрута** (показывает точное сработавшее правило и итоговый узел).
+- **Устойчивый сетевой стек** — официальный подписанный драйвер **Wintun 0.14.1** (Full TUN) и режим системного прокси, защита приложений через **WFP User Mode**, защита от перехвата публичного UDP/53 DNS (DoH / DoT / TCP), параллельный DNS с SWR-кэшем и автопереключение узлов при сбое.
+- **Честные обновления в один клик** — автоматическая проверка публичных GitHub Releases без входа в аккаунт, криптографическая проверка Ed25519-подписи манифеста (`update-manifest.sig`), проверка `SHA256SUMS.txt` и автоматический откат при сбое установки.
+
+## Скриншоты
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/routes-sites.png" alt="yokaze — маршруты по сайтам и сервисам">
+      <br><sub><b>Маршруты</b> — правила для сайтов, программ и групп подписки</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/route-trace.png" alt="yokaze — проверка маршрута">
+      <br><sub><b>Проверка маршрута</b> — разбор сработавшего правила и таблицы маршрутизации</sub>
+    </td>
+  </tr>
+</table>
+
+## Установка
+
+Скачайте последний релиз со страницы **[GitHub Releases](https://github.com/scarexx/yokaze/releases)**:
+
+- **`yokaze-<версия>-windows-x64.msi`** *(рекомендуется)* — стандартный установщик Windows.
+- **`yokaze-<версия>-windows-x64-portable.zip`** — портативный архив (распакуйте целиком в отдельную папку и запустите `yokaze.exe`).
+
+> [!NOTE]
+> **Windows SmartScreen:** исполняемые файлы `yokaze` пока не подписаны коммерческим сертификатом Windows Authenticode, поэтому при первом запуске Windows может показать предупреждение SmartScreen (*«Подробнее» → «Выполнить в любом случае»*).
+> При этом драйвер `wintun.dll` поставляется с официальной цифровой подписью, а целостность каждого релиза можно проверить по `SHA256SUMS.txt` и встроенной Ed25519-подписи манифеста (`update-manifest.json` + `update-manifest.sig`).
+
+### Быстрый старт
+
+1. Откройте `yokaze.exe` и вставьте ссылку на подписку **Remnawave / Mihomo** (или выберите локальный `.yaml` файл).
+2. Подтвердите установку системной службы Windows (потребуется UAC один раз при установке/обновлении службы).
+3. Нажмите **«Подключить»**. В разделе **«Маршруты»** можно направить отдельные программы или сайты напрямую или через нужный узел.
+
+## Проверка целостности
 
 ```powershell
+# Проверка контрольной суммы скачанного MSI или ZIP
+Get-FileHash .\yokaze-*-windows-x64.msi -Algorithm SHA256
+# Сравните вывод с файлом SHA256SUMS.txt из того же релиза
+```
+
+## Сборка из исходников
+
+Требуется **Windows 11 x64** и зафиксированная версия Rust (`1.100.1`, подхватывается автоматически через [rust-toolchain.toml](rust-toolchain.toml)).
+
+```powershell
+# Проверка форматирования, сборка и тесты всего workspace
+cargo fmt --all -- --check
 cargo build --workspace --locked
+cargo test --workspace --locked
+```
+
+Запуск из исходников в режиме отладки:
+
+```powershell
 target\debug\yokaze-service.exe --foreground
 target\debug\yokaze-cli.exe status
 target\debug\yokaze.exe
 ```
 
-In the GUI, use Tab and Enter to navigate, or press `Ctrl+1` for Overview and `Ctrl+2` for Diagnostics. `--lang en` enables English. Network backend configuration currently uses the service CLI.
-
-`yokaze-cli preview-profile PATH` counts nodes, groups, rule providers and supported rule shapes in a local Mihomo YAML. It reports no profile credentials and does not apply the file. `py -3 tests/smoke_windows.py` runs the local IPC and CDN checks. Add `--screenshots artifacts` for a desktop run with Pillow.
-
-## Network modes
-
-Start the service with `--foreground --network-config C:\lab\network.json` and one of these backends.
-
-- `{"mode":"system_proxy"}` runs the HTTP inbound from `core_profile` on a loopback address. Use the `SYSTEM_PROXY_READY` address to configure an individual client. Windows LAN settings change only through the explicit user-session `system-proxy` command.
-- `{"mode":"wintun","dll":"C:\\lab\\wintun.dll","uplink_index":12}` uses the official Wintun 0.14.1 AMD64 DLL and a `tun` inbound. An isolated Windows admin environment is required for adapter and route tests. The test plan describes the scoped `routes` configuration. [Wintun distribution](https://www.wintun.net/)
-
-For example, `network.json` for the HTTP listener can contain `{"backend":{"mode":"system_proxy"},"core_profile":"C:\\lab\\core.json"}`. Supply a local Xray Rust profile with exactly one matching inbound. To change the outbound while the backend is running, configure `selector`, `health_url` and a `control` file. Write `{"connected":true,"outbound":"node-a"}` to the control file, using an outbound present in the profile. Write `{"connected":false}` to disconnect. Use a health URL reachable over every eligible outbound. Store the configuration in a directory writable only by the service operator.
-
-Verify a DLL package independently of adapter creation with `yokaze-service.exe --verify-wintun C:\lab\wintun.dll`. [Architecture](docs/ARCHITECTURE.md) · [Test plan](docs/TEST_PLAN.md)
-
-Use `--control-sid` to start the service in IPC-managed mode. `yokaze-cli` can connect, disconnect, select an outbound, list and select configured profiles, and report diagnostics. A foreground service requires its trusted PID when issuing control commands. [IPC](docs/IPC.md)
-
-The optional top-level `remnawave` object accepts the path of a local YAML `profile`, optional named `profiles`, local `mrs` mappings, a `provider_cache` directory, a saved `selections` file, and `import_dns`. In this mode `selector` identifies a Remnawave select group. The Wintun backend uses `uplink_index` and optionally `uplink_candidates` to identify approved uplinks when the adapter session is configured. [TUN routing](docs/ARCHITECTURE.md#маршрутизация-tun)
-
-## Experimental TCP redirect listener
+Для сборки распространяемого Windows-архива поместите официальные `wintun.dll` (Wintun 0.14.1 AMD64) и `WINTUN-LICENSE.txt` в `target/release` и выполните:
 
 ```powershell
-cargo build -p vpn-host --features experimental-wfp-redirect --locked
-target\debug\yokaze-service.exe --foreground --redirect-profile C:\lab\mihomo.yaml --redirect-node test-raw --redirect-listen 127.0.0.1:17871
+py -3 tests/build_windows_bundle.py
 ```
 
-This opt-in listener requires a valid WFP redirect context from the experimental callout. It supports a fixed outbound or per-flow routing from an operator-controlled Remnawave profile. Live redirect acceptance requires a separately built callout in a WDK test VM.
-
-## Route diagnosis
+CLI также включает оффлайн-инструменты диагностики профилей и маршрутов:
 
 ```powershell
-target\debug\yokaze-cli.exe explain-route C:\lab\mihomo.yaml --host example.com --mrs 'geosite-private=C:\lab\geosite-private.mrs'
+target\debug\yokaze-cli.exe preview-profile path\to\profile.yaml
+target\debug\yokaze-cli.exe explain-route path\to\profile.yaml --host example.com
 ```
 
-The command evaluates ordered rules with the metadata you provide and reports the matched rule or the first missing input. It supports inline domain and IP providers and cached Mihomo `.mrs` files. Supply an already known address with `--ip` or process details with `--process-name` and `--process-path`. The command runs offline. The service applies the live Remnawave policy to TUN and HTTP listener traffic. `yokaze-cli flow-owner --local ADDRESS:PORT --remote ADDRESS:PORT` looks up a TCP owner in Windows. Omit `--remote` for a UDP owner lookup.
+## Архитектура и документация
 
-## CDN laboratory
+| Документ | Описание |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Разделение GUI, IPC, SCM-службы, Wintun TUN и WFP User Mode |
+| [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) | Поддерживаемые профили Remnawave/Mihomo, `.mrs`, VLESS/XHTTP и AWG |
+| [docs/IPC.md](docs/IPC.md) | Протокол локального IPC между интерфейсом, CLI и службой |
+| [docs/SECURITY.md](docs/SECURITY.md) · [SECURITY.md](SECURITY.md) | Модель безопасности и порядок приватного репорта уязвимостей |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Профилирование TUN/TCP/UDP и замеры производительности |
+| [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | Сторонние компоненты и лицензии |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Руководство для контрибьюторов и обязательные проверки |
 
-```powershell
-target\debug\yokaze-cdn-lab.exe serve --bind 127.0.0.1:8090 --tail-delay-ms 250
-target\debug\yokaze-cdn-lab.exe probe --origin http://127.0.0.1:8090/ --label local --attempts 2 --idle-ms 500
-```
+## Лицензия
 
-Use the same fixture behind an authorized origin and CDN. Run one case per client, route, XHTTP mode and carrier. `--proxy` accepts an explicit HTTP or SOCKS5 proxy URL. To use the native VLESS path with an HTTP fixture, pass `--vless-profile PATH --node NAME` instead. It compiles one inline node from a local Mihomo YAML and opens the origin stream in process.
-
-Each case emits JSON lines with timings for response headers and first and last body bytes, size, SHA-256, and outcome. Failures produce a nonzero exit status. DNS, TCP and TLS phase times and inner XHTTP ALPN still require transport instrumentation. Keep credentials and real profiles outside the repository.
-
-[Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Compatibility](docs/COMPATIBILITY.md) · [Design](docs/DESIGN.md) · [Test plan](docs/TEST_PLAN.md)
+Проект распространяется под лицензией **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.  
+Список сторонних зависимостей, вендорных крейтов (`xray-rust`, `shaped-rustls`) и условия распространения официального `wintun.dll` приведены в [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
