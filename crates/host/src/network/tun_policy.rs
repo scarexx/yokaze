@@ -2000,6 +2000,7 @@ pub(super) async fn prepare_source(
         core.dns.enable_parallel_query = true;
         core.dns.serve_stale = true;
         core.dns.serve_expired_ttl = 3600;
+        apply_multi_server_dns_timeout(&mut core.dns);
     }
     let mut live = LivePolicy::from_compiled(
         compiled,
@@ -2138,24 +2139,97 @@ fn harden_hijacked_public_udp_dns(
             json!(format!("tls://{ip}:853")),
             json!(format!("tcp+local://{ip}:53")),
         ],
+        // - In `Direct`, all three transports carry `tag: "yokaze-dns:DIRECT"` so
+        //   `xray-config` assigns them one shared `policy_id` and `enable_parallel_query`
+        //   races DoH, DoT, and TCP/53 (plus any sibling `#DIRECT` servers) together
+        //   instead of splitting them into sequential single-server groups. Local
+        //   schemes (`https+local://`, `tcp+local://`) still bypass routing directly,
+        //   while `tls://` routes through `yokaze-direct` (`freedom`).
         (HijackedPublicUdpDns::DohDotTcp(ip), HardenedDnsRoute::Direct) => vec![
-            json!(format!("https+local://{ip}/dns-query")),
+            dns_server_object_with_tag(&format!("https+local://{ip}/dns-query"), "DIRECT"),
             dns_server_object_with_tag(&format!("tls://{ip}:853"), "DIRECT"),
-            json!(format!("tcp+local://{ip}:53")),
+            dns_server_object_with_tag(&format!("tcp+local://{ip}:53"), "DIRECT"),
         ],
         (HijackedPublicUdpDns::DohDotTcp(ip), HardenedDnsRoute::DefaultRouted) => vec![
             json!(format!("https://{ip}/dns-query")),
             json!(format!("tls://{ip}:853")),
             json!(format!("tcp://{ip}:53")),
         ],
-        (
-            HijackedPublicUdpDns::TcpOnly(ip),
-            HardenedDnsRoute::Bootstrap | HardenedDnsRoute::Direct,
-        ) => {
+        (HijackedPublicUdpDns::TcpOnly(ip), HardenedDnsRoute::Bootstrap) => {
             vec![json!(format!("tcp+local://{ip}:53"))]
+        }
+        (HijackedPublicUdpDns::TcpOnly(ip), HardenedDnsRoute::Direct) => {
+            vec![dns_server_object_with_tag(
+                &format!("tcp+local://{ip}:53"),
+                "DIRECT",
+            )]
         }
         (HijackedPublicUdpDns::TcpOnly(ip), HardenedDnsRoute::DefaultRouted) => {
             vec![json!(format!("tcp://{ip}:53"))]
+        }
+    }
+}
+
+/// Tighter per-server DNS timeout for compiled Mihomo stages that have 2+
+/// fallback/racing servers, so a blackholed primary server fails over well
+/// inside the 5s TUN DNS deadline while single-server stages retain Xray's 4s.
+const MULTI_SERVER_DNS_TIMEOUT_MS: u64 = 2_000;
+
+fn apply_multi_server_dns_timeout(dns_cfg: &mut xray_config::DnsConfig) {
+    if dns_cfg.servers.len() < 2 {
+        return;
+    }
+    for server in &mut dns_cfg.servers {
+        match server {
+            xray_config::DnsServerConfig::Policy(policy) => {
+                if policy.timeout_ms == 0 {
+                    policy.timeout_ms = MULTI_SERVER_DNS_TIMEOUT_MS;
+                }
+            }
+            xray_config::DnsServerConfig::Ip(addr) => {
+                *server = xray_config::DnsServerConfig::Policy(Box::new(
+                    xray_config::DnsNameServerConfig {
+                        endpoint: xray_config::DnsServerEndpoint::Ip(*addr),
+                        transport: xray_config::DnsServerTransport::Classic,
+                        https_path: None,
+                        domains: Default::default(),
+                        expected_ips: Default::default(),
+                        unexpected_ips: Default::default(),
+                        tag: String::new(),
+                        timeout_ms: MULTI_SERVER_DNS_TIMEOUT_MS,
+                        skip_fallback: false,
+                        query_strategy: xray_config::DnsQueryStrategy::UseIp,
+                        check_system_routes: false,
+                        final_query: false,
+                        client_ip: None,
+                        policy_key: xray_config::DEFAULT_DNS_POLICY_KEY.to_owned(),
+                    },
+                ));
+            }
+            xray_config::DnsServerConfig::Domain { domain, port } => {
+                let endpoint = xray_config::DnsServerEndpoint::Domain {
+                    domain: std::mem::take(domain),
+                    port: *port,
+                };
+                *server = xray_config::DnsServerConfig::Policy(Box::new(
+                    xray_config::DnsNameServerConfig {
+                        endpoint,
+                        transport: xray_config::DnsServerTransport::Classic,
+                        https_path: None,
+                        domains: Default::default(),
+                        expected_ips: Default::default(),
+                        unexpected_ips: Default::default(),
+                        tag: String::new(),
+                        timeout_ms: MULTI_SERVER_DNS_TIMEOUT_MS,
+                        skip_fallback: false,
+                        query_strategy: xray_config::DnsQueryStrategy::UseIp,
+                        check_system_routes: false,
+                        final_query: false,
+                        client_ip: None,
+                        policy_key: xray_config::DEFAULT_DNS_POLICY_KEY.to_owned(),
+                    },
+                ));
+            }
         }
     }
 }
@@ -2183,6 +2257,7 @@ fn compile_dns_stage(
     dns_cfg.enable_parallel_query = true;
     dns_cfg.serve_stale = true;
     dns_cfg.serve_expired_ttl = 3600;
+    apply_multi_server_dns_timeout(&mut dns_cfg);
     Ok(dns_cfg)
 }
 
@@ -2237,8 +2312,11 @@ fn compile_dns_server(raw: &str, bootstrap: bool) -> io::Result<Value> {
         return Ok(json!("localhost"));
     }
     let addr = parsed.address;
-    let is_direct = bootstrap || parsed.proxy.as_deref() == Some("DIRECT");
-    if is_direct {
+    let is_explicit_direct = parsed
+        .proxy
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("DIRECT"));
+    if bootstrap {
         if let Some(rest) = addr.strip_prefix("https://") {
             return Ok(json!(format!("https+local://{rest}")));
         }
@@ -2254,10 +2332,24 @@ fn compile_dns_server(raw: &str, bootstrap: bool) -> io::Result<Value> {
         if let Some(rest) = addr.strip_prefix("quic://") {
             return Ok(json!(format!("quic+local://{rest}")));
         }
-        if bootstrap {
-            return Ok(json!(addr));
-        }
-        return Ok(dns_server_object_with_tag(&addr, "DIRECT"));
+        return Ok(json!(addr));
+    }
+    if is_explicit_direct {
+        // Tag every `#DIRECT` entry uniformly with `yokaze-dns:DIRECT` so
+        // `xray-config` assigns one shared `policy_id` and `enable_parallel_query`
+        // races all `#DIRECT` servers together regardless of transport.
+        let local_or_direct = if let Some(rest) = addr.strip_prefix("https://") {
+            format!("https+local://{rest}")
+        } else if let Some(rest) = addr.strip_prefix("h3://") {
+            format!("h3+local://{rest}")
+        } else if let Some(rest) = addr.strip_prefix("tcp://") {
+            format!("tcp+local://{rest}")
+        } else if let Some(rest) = addr.strip_prefix("quic://") {
+            format!("quic+local://{rest}")
+        } else {
+            addr
+        };
+        return Ok(dns_server_object_with_tag(&local_or_direct, "DIRECT"));
     }
     if let Some(proxy) = parsed.proxy {
         return Ok(dns_server_object_with_tag(&addr, &proxy));
@@ -3009,7 +3101,7 @@ rules:
         );
         assert_eq!(
             compile_dns_server("h3://dns.google/dns-query#DIRECT", false).unwrap(),
-            json!("h3+local://dns.google/dns-query")
+            json!({"address": "h3+local://dns.google/dns-query", "tag": "yokaze-dns:DIRECT"})
         );
     }
 
@@ -3132,7 +3224,7 @@ rules:
         );
         assert_eq!(
             compile_dns_server_entries("208.67.222.222#DIRECT", false).unwrap(),
-            vec![json!("tcp+local://208.67.222.222:53")]
+            vec![json!({"address": "tcp+local://208.67.222.222:53", "tag": "yokaze-dns:DIRECT"})]
         );
         assert_eq!(
             compile_dns_server_entries("208.67.222.222", false).unwrap(),
@@ -3194,9 +3286,9 @@ rules:
         assert_eq!(
             compile_dns_server_entries("8.8.8.8#DIRECT", false).unwrap(),
             vec![
-                json!("https+local://8.8.8.8/dns-query"),
+                json!({"address": "https+local://8.8.8.8/dns-query", "tag": "yokaze-dns:DIRECT"}),
                 json!({"address": "tls://8.8.8.8:853", "tag": "yokaze-dns:DIRECT"}),
-                json!("tcp+local://8.8.8.8:53"),
+                json!({"address": "tcp+local://8.8.8.8:53", "tag": "yokaze-dns:DIRECT"}),
             ]
         );
         assert_eq!(
@@ -3219,9 +3311,9 @@ rules:
         assert_eq!(
             compiled["servers"],
             json!([
-                "https+local://8.8.8.8/dns-query",
+                {"address": "https+local://8.8.8.8/dns-query", "tag": "yokaze-dns:DIRECT"},
                 {"address": "tls://8.8.8.8:853", "tag": "yokaze-dns:DIRECT"},
-                "tcp+local://8.8.8.8:53",
+                {"address": "tcp+local://8.8.8.8:53", "tag": "yokaze-dns:DIRECT"},
                 {"address": "8.8.8.8", "tag": "yokaze-dns:Proxy"},
                 "https://1.1.1.1/dns-query",
                 "tls://1.1.1.1:853",
@@ -3243,6 +3335,7 @@ rules:
         let servers = &parsed.config.dns.servers;
         assert_eq!(servers.len(), 8);
         assert_eq!(servers[0].transport(), DnsServerTransport::HttpsLocal);
+        assert_eq!(servers[0].effective_tag(""), "yokaze-dns:DIRECT");
         assert_eq!(servers[1].transport(), DnsServerTransport::TlsRouted);
         assert_eq!(servers[1].effective_tag(""), "yokaze-dns:DIRECT");
         assert_eq!(
@@ -3250,6 +3343,12 @@ rules:
             DnsServerEndpoint::Ip("8.8.8.8:853".parse().unwrap())
         );
         assert_eq!(servers[2].transport(), DnsServerTransport::TcpLocal);
+        assert_eq!(servers[2].effective_tag(""), "yokaze-dns:DIRECT");
+        // All three hardened #DIRECT entries must share one policy_key so
+        // enable_parallel_query races them in one group instead of serially.
+        assert_eq!(servers[0].policy_key(), servers[1].policy_key());
+        assert_eq!(servers[1].policy_key(), servers[2].policy_key());
+        assert_ne!(servers[2].policy_key(), servers[3].policy_key());
         assert_eq!(servers[3].transport(), DnsServerTransport::Classic);
         assert_eq!(servers[3].effective_tag(""), "yokaze-dns:Proxy");
         assert_eq!(servers[4].transport(), DnsServerTransport::HttpsRouted);
@@ -3384,7 +3483,8 @@ rules:
         assert_eq!(core.dns.servers[3].transport(), DnsServerTransport::Classic);
         assert_eq!(core.dns.servers[3].effective_tag(""), "yokaze-dns:Proxy");
 
-        // 3. nameserver-policy: 1.1.1.1#DIRECT hardened (3 entries).
+        // 3. nameserver-policy: 1.1.1.1#DIRECT hardened (3 entries), all sharing one
+        //    policy_key and receiving the multi-server 2000ms failover timeout.
         assert_eq!(live.resolvers.len(), 1);
         assert_eq!(live.resolvers[0].servers.len(), 3);
         assert_eq!(
@@ -3402,6 +3502,63 @@ rules:
         assert_eq!(
             live.resolvers[0].servers[2].transport(),
             DnsServerTransport::TcpLocal
+        );
+        assert_eq!(
+            live.resolvers[0].servers[0].policy_key(),
+            live.resolvers[0].servers[1].policy_key()
+        );
+        assert_eq!(
+            live.resolvers[0].servers[1].policy_key(),
+            live.resolvers[0].servers[2].policy_key()
+        );
+        assert!(
+            live.resolvers[0]
+                .servers
+                .iter()
+                .all(|s| s.timeout_ms() == MULTI_SERVER_DNS_TIMEOUT_MS)
+        );
+        assert!(
+            core.dns
+                .servers
+                .iter()
+                .all(|s| s.timeout_ms() == MULTI_SERVER_DNS_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn compiled_direct_dns_stage_unifies_policy_key_and_scales_timeout_by_server_count() {
+        // Mixed #DIRECT transports (DoH + DoT + plain UDP) must share one policy_key
+        // so parallel_query races all of them together and fails over in 2000ms.
+        let multi = compile_dns_stage(
+            &json!([
+                "https://8.8.8.8/dns-query#DIRECT",
+                "tls://1.1.1.1:853#DIRECT",
+                "77.88.8.8#DIRECT",
+                "https://94.140.14.14/dns-query#DIRECT",
+            ]),
+            "UseIPv4",
+            false,
+        )
+        .unwrap();
+        assert_eq!(multi.servers.len(), 4);
+        let first_key = multi.servers[0].policy_key();
+        for server in &multi.servers {
+            assert_eq!(server.policy_key(), first_key);
+            assert_eq!(server.effective_tag(""), "yokaze-dns:DIRECT");
+            assert_eq!(server.timeout_ms(), MULTI_SERVER_DNS_TIMEOUT_MS);
+        }
+
+        // Single-server stage keeps Xray's full 4000ms timeout headroom.
+        let single = compile_dns_stage(
+            &json!(["https://94.140.14.14/dns-query#DIRECT"]),
+            "UseIPv4",
+            false,
+        )
+        .unwrap();
+        assert_eq!(single.servers.len(), 1);
+        assert_eq!(
+            single.servers[0].timeout_ms(),
+            xray_config::DEFAULT_DNS_SERVER_TIMEOUT_MS
         );
     }
 
