@@ -37,6 +37,8 @@ use windows_sys::{
 
 const OBSERVATION_TTL: Duration = Duration::from_millis(500);
 pub const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
+const IF_TYPE_PPP: u32 = 23;
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
@@ -242,10 +244,8 @@ impl PhysicalEgress {
         self.approved.iter().find_map(|guid| {
             let mut row = MIB_IF_ROW2::default();
             if unsafe { ConvertInterfaceGuidToLuid(guid, &mut row.InterfaceLuid) } != 0
-                || unsafe { row.InterfaceLuid.Value } == self.virtual_luid
                 || unsafe { GetIfEntry2(&mut row) } != 0
-                || row.OperStatus != IfOperStatusUp
-                || row.InterfaceIndex == 0
+                || is_yokaze_or_virtual_row(&row, self.virtual_luid)
             {
                 return None;
             }
@@ -351,31 +351,100 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
     (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
+fn is_benchmark_or_tun_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        // RFC 2544 (`198.18.0.0/15`) is used by Clash/Mihomo (`Meta`), sing-box,
+        // and Yokaze as a Fake-IP / TUN gateway subnet, never a real physical ISP gateway.
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn is_virtual_or_vpn_label(raw: &str) -> bool {
+    let s = raw.to_ascii_lowercase();
+    const BLOCKED_SUBSTRINGS: &[&str] = &[
+        "wintun",
+        "yokaze",
+        "nexus",
+        "wireguard",
+        "amnezia",
+        "tailscale",
+        "radmin",
+        "openvpn",
+        "tap-windows",
+        "tap-win",
+        "zerotier",
+        "hamachi",
+        "mihomo",
+        "clash",
+        "meta tunnel",
+        "sing-box",
+        "singbox",
+        "hiddify",
+        "happ",
+        "nekoray",
+        "nekobox",
+        "vethernet",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "npcap",
+        "loopback",
+        "teredo",
+        "isatap",
+        "6to4",
+        "tunnel",
+        "vpn",
+    ];
+    BLOCKED_SUBSTRINGS.iter().any(|needle| s.contains(needle)) || s.trim() == "meta"
+}
+
+fn is_virtual_or_vpn_interface(
+    if_type: u32,
+    hardware_interface: bool,
+    alias: &str,
+    desc: &str,
+) -> bool {
+    if matches!(
+        if_type,
+        IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL
+    ) {
+        return true;
+    }
+    // Foreign VPN/virtual Ethernet adapters (Meta/Mihomo, Tailscale, Radmin,
+    // Hyper-V vEthernet, TAP-Windows) report `HardwareInterface == false`.
+    // Keep `IF_TYPE_PPP` (23) eligible for real residential PPPoE dial-up uplinks,
+    // subject to the VPN keyword filter below.
+    if !hardware_interface && if_type != IF_TYPE_PPP {
+        return true;
+    }
+    is_virtual_or_vpn_label(alias) || is_virtual_or_vpn_label(desc)
+}
+
 fn is_yokaze_or_virtual_row(row: &MIB_IF_ROW2, virtual_luid: u64) -> bool {
     if unsafe { row.InterfaceLuid.Value } == virtual_luid
         || row.InterfaceIndex == 0
         || row.OperStatus != IfOperStatusUp
-        || row.Type == IF_TYPE_SOFTWARE_LOOPBACK
-        || row.Type == IF_TYPE_TUNNEL
     {
         return true;
     }
+    let hardware_interface = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
     let len = row
         .Alias
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(row.Alias.len());
-    let alias = String::from_utf16_lossy(&row.Alias[..len]).to_ascii_lowercase();
-    if alias.contains("wintun") || alias.contains("yokaze") || alias.contains("nexus") {
-        return true;
-    }
+    let alias = String::from_utf16_lossy(&row.Alias[..len]);
     let dlen = row
         .Description
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(row.Description.len());
-    let desc = String::from_utf16_lossy(&row.Description[..dlen]).to_ascii_lowercase();
-    desc.contains("wintun") || desc.contains("yokaze") || desc.contains("nexus")
+    let desc = String::from_utf16_lossy(&row.Description[..dlen]);
+    is_virtual_or_vpn_interface(row.Type, hardware_interface, &alias, &desc)
 }
 
 /// Discovers the lowest-metric active physical default-route (`0.0.0.0/0` or `::/0`) interface.
@@ -407,15 +476,16 @@ fn best_default_route_uplink(
     };
     let mut best: Option<((u64, bool), u32)> = None;
     for route in entries {
-        let (prefix_len, route_luid, route_metric) = unsafe {
+        let (prefix_len, route_luid, route_metric, next_hop) = unsafe {
             let ptr = route.as_ptr();
             (
                 (*ptr).DestinationPrefix.PrefixLength,
                 (*ptr).InterfaceLuid,
                 (*ptr).Metric,
+                sockaddr_inet_to_ip(&(*ptr).NextHop),
             )
         };
-        if prefix_len != 0 {
+        if prefix_len != 0 || next_hop.is_some_and(is_benchmark_or_tun_ip) {
             continue;
         }
         let luid = unsafe { route_luid.Value };
@@ -510,7 +580,7 @@ fn best_default_route_gateway(
         let Some(hop_ip) = next_hop else {
             continue;
         };
-        if prefix_len != 0 {
+        if prefix_len != 0 || is_benchmark_or_tun_ip(hop_ip) {
             continue;
         }
         let luid = unsafe { route_luid.Value };
@@ -762,19 +832,80 @@ mod tests {
         assert!(changed(&mut last, now));
     }
     #[test]
-    fn rejects_zero_index_and_filters_loopback_from_virtual_check() {
+    fn rejects_zero_index_and_filters_loopback_and_foreign_vpn_tunnels() {
         assert!(PhysicalEgress::new(0, &[], 12345).is_err());
-        let mut loopback = MIB_IF_ROW2 {
+        let mut row = MIB_IF_ROW2 {
             InterfaceIndex: 1,
             OperStatus: IfOperStatusUp,
             Type: IF_TYPE_SOFTWARE_LOOPBACK,
             ..Default::default()
         };
-        assert!(is_yokaze_or_virtual_row(&loopback, 999));
-        loopback.Type = 6; // IF_TYPE_ETHERNET_CSMACD
-        assert!(!is_yokaze_or_virtual_row(&loopback, 999));
-        loopback.InterfaceLuid.Value = 999;
-        assert!(is_yokaze_or_virtual_row(&loopback, 999));
+        assert!(is_yokaze_or_virtual_row(&row, 999));
+
+        // Hardware Ethernet passes, while same interface matching our own virtual LUID is rejected.
+        row.Type = 6; // IF_TYPE_ETHERNET_CSMACD
+        row.InterfaceAndOperStatusFlags._bitfield = 1; // HardwareInterface = true
+        assert!(!is_yokaze_or_virtual_row(&row, 999));
+        row.InterfaceLuid.Value = 999;
+        assert!(is_yokaze_or_virtual_row(&row, 999));
+
+        // Foreign VPN & virtual TUN adapters must never be selected as physical uplinks.
+        assert!(is_virtual_or_vpn_interface(
+            IF_TYPE_PROP_VIRTUAL,
+            false,
+            "Meta",
+            "Meta Tunnel"
+        ));
+        assert!(is_virtual_or_vpn_interface(
+            IF_TYPE_PROP_VIRTUAL,
+            false,
+            "Tailscale",
+            "Tailscale Tunnel"
+        ));
+        assert!(is_virtual_or_vpn_interface(
+            6,
+            false,
+            "Radmin VPN",
+            "Famatech Radmin VPN Ethernet Adapter"
+        ));
+        assert!(is_virtual_or_vpn_interface(
+            6,
+            false,
+            "vEthernet (Default Switch)",
+            "Hyper-V Virtual Ethernet Adapter"
+        ));
+        assert!(is_virtual_or_vpn_interface(
+            6,
+            false,
+            "Ethernet 2",
+            "TAP-Windows Adapter V9"
+        ));
+
+        // Real hardware NICs and residential PPPoE dial-up remain eligible.
+        assert!(!is_virtual_or_vpn_interface(
+            6,
+            true,
+            "Ethernet",
+            "Realtek Gaming GbE Family Controller"
+        ));
+        assert!(!is_virtual_or_vpn_interface(
+            71,
+            true,
+            "Wi-Fi",
+            "Intel(R) Wi-Fi 6E AX210"
+        ));
+        assert!(!is_virtual_or_vpn_interface(
+            IF_TYPE_PPP,
+            false,
+            "Broadband Connection",
+            "WAN Miniport (PPPOE)"
+        ));
+
+        // RFC 2544 (`198.18.0.0/15`) Fake-IP/TUN gateways are rejected, normal ISP gateways pass.
+        assert!(is_benchmark_or_tun_ip("198.18.0.2".parse().unwrap()));
+        assert!(is_benchmark_or_tun_ip("198.19.254.1".parse().unwrap()));
+        assert!(!is_benchmark_or_tun_ip("192.168.3.1".parse().unwrap()));
+        assert!(!is_benchmark_or_tun_ip("100.64.0.1".parse().unwrap()));
     }
 
     #[test]
