@@ -2248,45 +2248,33 @@ impl ConfiguredDnsResolver {
         let mut saw_compatible_server = false;
         let mut saw_incompatible_server = false;
 
-        // Within each policy_id group, skip servers currently in dead-server cooldown
-        // whenever at least one healthy compatible sibling exists in the same group.
-        let mut g_start = 0;
-        while g_start < plan.len() {
-            let g_end = (g_start + 1..plan.len())
-                .find(|&pos| plan[pos].1.policy_id != plan[g_start].1.policy_id)
-                .unwrap_or(plan.len());
-            let mut has_healthy_in_group = false;
-            for &(server_index, name_server) in &plan[g_start..g_end] {
-                if self
-                    .server_query_strategy(name_server, query_strategy)
-                    .is_some()
-                    && !self.is_server_in_cooldown(server_index, now)
-                {
-                    has_healthy_in_group = true;
-                    break;
-                }
+        // Skip servers currently in dead-server cooldown whenever at least one
+        // healthy compatible server exists anywhere in the plan (matching the
+        // serial path, which defers cooled-down servers across policy groups
+        // and retries them only if every healthy server fails).
+        let has_healthy_in_plan = plan.iter().any(|&(server_index, name_server)| {
+            self.server_query_strategy(name_server, query_strategy)
+                .is_some()
+                && !self.is_server_in_cooldown(server_index, now)
+        });
+        for (position, &(server_index, name_server)) in plan.iter().enumerate() {
+            if self
+                .server_query_strategy(name_server, query_strategy)
+                .is_none()
+            {
+                // It cannot answer this lookup, so it fails in its group.
+                saw_incompatible_server = true;
+                outcomes.push(Some(ServerLookup::Failed));
+                continue;
             }
-            for (offset, &(server_index, name_server)) in plan[g_start..g_end].iter().enumerate() {
-                let position = g_start + offset;
-                if self
-                    .server_query_strategy(name_server, query_strategy)
-                    .is_none()
-                {
-                    // It cannot answer this lookup, so it fails in its group.
-                    saw_incompatible_server = true;
-                    outcomes.push(Some(ServerLookup::Failed));
-                    continue;
-                }
-                saw_compatible_server = true;
-                if has_healthy_in_group && self.is_server_in_cooldown(server_index, now) {
-                    outcomes.push(Some(ServerLookup::Failed));
-                    deferred_cooldown.push(server_index);
-                    continue;
-                }
-                outcomes.push(None);
-                queued.push(position);
+            saw_compatible_server = true;
+            if has_healthy_in_plan && self.is_server_in_cooldown(server_index, now) {
+                outcomes.push(Some(ServerLookup::Failed));
+                deferred_cooldown.push(server_index);
+                continue;
             }
-            g_start = g_end;
+            outcomes.push(None);
+            queued.push(position);
         }
         let queried_mask: HashSet<usize> = queued.iter().copied().collect();
         // Lookups start in plan order, so the ones in flight are always the
@@ -9650,5 +9638,145 @@ mod tests {
         response.extend_from_slice(&0_u16.to_be_bytes());
         response.extend_from_slice(&query[12..]);
         response
+    }
+}
+
+#[cfg(test)]
+mod parallel_cooldown_tests {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use xray_routing::DomainHostIndex;
+
+    use super::{
+        ConfiguredDnsResolver, DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport,
+        DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy, TransportError,
+        DNS_SERVER_FAILURE_THRESHOLD,
+    };
+
+    struct FailClosedFallback;
+
+    #[async_trait]
+    impl DnsResolver for FailClosedFallback {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            Err(TransportError::Dns {
+                domain: domain.to_owned(),
+                port,
+                source: io::Error::new(io::ErrorKind::NotConnected, "fallback disabled"),
+            })
+        }
+    }
+
+    fn build_a_reply(query: &[u8], ip: Ipv4Addr) -> Vec<u8> {
+        let mut question_end = 12;
+        let query = match super::read_dns_question(query, &mut question_end) {
+            Ok(_) => &query[..question_end],
+            Err(_) => query,
+        };
+        let mut response = Vec::with_capacity(query.len() + 16);
+        response.extend_from_slice(&query[..2]);
+        response.extend_from_slice(&0x8180_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&0_u16.to_be_bytes());
+        response.extend_from_slice(&0_u16.to_be_bytes());
+        response.extend_from_slice(&query[12..]);
+        response.extend_from_slice(&0xC00C_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&60_u32.to_be_bytes());
+        response.extend_from_slice(&4_u16.to_be_bytes());
+        response.extend_from_slice(&ip.octets());
+        response
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parallel_query_skips_cooled_down_single_server_policy_group_and_falls_back() {
+        struct CrossGroupTransport {
+            primary: NameServer,
+            primary_answers: AtomicBool,
+            backup_fails: AtomicBool,
+            asked: Mutex<Vec<NameServer>>,
+        }
+
+        #[async_trait]
+        impl DnsQueryTransport for CrossGroupTransport {
+            async fn exchange(
+                &self,
+                server: &NameServer,
+                _transport: DnsQueryTransportKind,
+                _metadata: DnsQueryMetadata<'_>,
+                query: &[u8],
+            ) -> io::Result<Vec<u8>> {
+                self.asked.lock().unwrap().push(server.clone());
+                if *server == self.primary {
+                    if self.primary_answers.load(Ordering::Acquire) {
+                        return Ok(build_a_reply(query, Ipv4Addr::new(198, 51, 100, 1)));
+                    }
+                    std::future::pending::<()>().await;
+                }
+                if self.backup_fails.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "backup down",
+                    ));
+                }
+                Ok(build_a_reply(query, Ipv4Addr::new(198, 51, 100, 2)))
+            }
+        }
+
+        let primary = NameServer::Socket(SocketAddr::from(([192, 0, 2, 10], 53)));
+        let backup = NameServer::Socket(SocketAddr::from(([192, 0, 2, 20], 53)));
+        let transport = Arc::new(CrossGroupTransport {
+            primary: primary.clone(),
+            primary_answers: AtomicBool::new(false),
+            backup_fails: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
+        });
+
+        let mut p1 = NameServerPolicy::new(primary.clone());
+        p1.policy_id = 1;
+        p1.timeout = Some(Duration::from_millis(50));
+        let mut p2 = NameServerPolicy::new(backup.clone());
+        p2.policy_id = 2;
+        p2.timeout = Some(Duration::from_millis(50));
+
+        let resolver = ConfiguredDnsResolver::new(
+            DomainHostIndex::default(),
+            Vec::new(),
+            Arc::new(FailClosedFallback),
+        )
+        .with_name_server_policies(vec![p1, p2])
+        .with_query_transport(transport.clone())
+        .with_query_strategy(DnsQueryStrategy::UseIpv4)
+        .with_parallel_query(true);
+
+        // Two consecutive timeouts put single-server policy group 1 into cooldown.
+        for _ in 0..DNS_SERVER_FAILURE_THRESHOLD {
+            let started = tokio::time::Instant::now();
+            let addr = resolver.resolve("cold.example", 443).await.unwrap();
+            assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+            assert_eq!(started.elapsed(), Duration::from_millis(50));
+        }
+
+        // Next lookup must skip cooled-down single-server group 1 immediately (0ms).
+        transport.asked.lock().unwrap().clear();
+        let started = tokio::time::Instant::now();
+        let addr = resolver.resolve("next.example", 443).await.unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(*transport.asked.lock().unwrap(), vec![backup.clone()]);
+
+        // If backup subsequently fails, fallback must still retry the cooled-down primary.
+        transport.asked.lock().unwrap().clear();
+        transport.backup_fails.store(true, Ordering::Release);
+        transport.primary_answers.store(true, Ordering::Release);
+        let addr = resolver.resolve("recover.example", 443).await.unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        assert_eq!(*transport.asked.lock().unwrap(), vec![backup, primary]);
     }
 }

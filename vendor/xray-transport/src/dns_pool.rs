@@ -35,7 +35,11 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// the pool: nothing came back, so the next query should not wait on it too.
 /// A query that a kept connection leaves unanswered this long does the same
 /// and goes on a fresh connection as well.
-const STALLED_EXCHANGE: Duration = Duration::from_secs(2);
+///
+/// 1s is generous for a healthy live H2/QUIC DoH connection (typically
+/// 20–250 ms) while cutting silent dead-socket recovery in half on cold
+/// lookups after idle periods or middlebox resets.
+const STALLED_EXCHANGE: Duration = Duration::from_secs(1);
 /// Bounds the attempts of one query whatever its dialer reports.
 const MAX_EXCHANGE_ATTEMPTS: usize = 16;
 
@@ -1225,5 +1229,30 @@ mod tests {
         drop(pool);
 
         assert!(live.upgrade().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_kept_dns_connection_races_fresh_dial_after_one_second() {
+        assert_eq!(STALLED_EXCHANGE, Duration::from_secs(1));
+        let pool = pool(Duration::from_secs(300), 8);
+        let key = key("silent-fast-race.test");
+        let exchange = TestExchange {
+            replies: vec![Ok(address_response(0)), Ok(address_response(1))],
+            ..TestExchange::default()
+        };
+        assert_eq!(
+            exchange_pooled(&pool, &key, &exchange).await.unwrap(),
+            address_response(0)
+        );
+        exchange.silent.lock().unwrap().push(0);
+
+        let started = Instant::now();
+        let answer = tokio::time::timeout(TEST_TIMEOUT, exchange_pooled(&pool, &key, &exchange))
+            .await
+            .expect("fresh connection answers within budget")
+            .unwrap();
+        assert_eq!(answer, address_response(1));
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(exchange.dials.load(Ordering::Relaxed), 2);
     }
 }
