@@ -3182,8 +3182,8 @@ impl Ui {
                 "diag-version",
                 format!("yokaze {}", env!("CARGO_PKG_VERSION")),
                 self.t(
-                    "Для скачивания войдите в GitHub",
-                    "Sign in to GitHub to download",
+                    "Официальные релизы на GitHub",
+                    "Official releases on GitHub",
                 ),
             ))
             .child(button(

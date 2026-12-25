@@ -213,6 +213,28 @@ fn version_label(version: &str) -> String {
     version.to_owned()
 }
 
+fn github_account_subtitle<'a>(snapshot: &'a UpdateSnapshot, en: bool) -> &'a str {
+    if let Some(username) = snapshot.username.as_deref() {
+        username
+    } else if snapshot.actions.disconnect {
+        if en {
+            "Signed in"
+        } else {
+            "Подключено"
+        }
+    } else if snapshot.actions.connect {
+        if en {
+            "Public releases (no sign-in)"
+        } else {
+            "Публичные релизы (без входа)"
+        }
+    } else if en {
+        "Public releases"
+    } else {
+        "Публичные релизы"
+    }
+}
+
 fn progress(snapshot: &UpdateSnapshot) -> Option<u8> {
     let n = snapshot.total?;
     if snapshot.state != UpdateState::Downloading || n == 0 || snapshot.downloaded > n {
@@ -1261,14 +1283,12 @@ impl Ui {
                 .child(text("GitHub", 13., PEARL))
                 .child(tip_text(
                     "update-account",
-                    s.username
-                        .as_deref()
-                        .unwrap_or_else(|| self.t("Нет авторизации", "Not signed in")),
+                    github_account_subtitle(s, self.en),
                     13.,
                     MUTED,
                 )),
         );
-        let (command, label) = if s.username.is_some() {
+        let (command, label) = if s.username.is_some() || s.actions.disconnect {
             (UpdateCommand::Disconnect, self.t("Отключить", "Disconnect"))
         } else {
             (UpdateCommand::Connect, self.t("Подключить…", "Connect…"))
@@ -1305,7 +1325,8 @@ impl Ui {
 mod tests {
     use super::{
         DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, can_restart_after_update, copy,
-        progress, run_worker, run_worker_with, still_allowed, valid_device_code, version_label,
+        github_account_subtitle, progress, run_worker, run_worker_with, still_allowed,
+        valid_device_code, version_label,
     };
     use crate::worker::Event;
     use std::time::Instant;
@@ -1667,5 +1688,75 @@ mod tests {
         }));
         assert!(!view.auto_install_when_ready);
         assert!(!view.install_after_vpn_disconnect);
+    }
+
+    #[test]
+    fn github_account_subtitle_reflects_anonymous_and_signed_in_modes() {
+        let mut s = UpdateSnapshot::default();
+        s.state = UpdateState::NeverChecked;
+        s.actions.check = true;
+        s.actions.connect = true;
+        assert_eq!(
+            github_account_subtitle(&s, false),
+            "Публичные релизы (без входа)"
+        );
+        assert_eq!(
+            github_account_subtitle(&s, true),
+            "Public releases (no sign-in)"
+        );
+
+        s.actions.connect = false;
+        assert_eq!(github_account_subtitle(&s, false), "Публичные релизы");
+        assert_eq!(github_account_subtitle(&s, true), "Public releases");
+
+        s.actions.disconnect = true;
+        assert_eq!(github_account_subtitle(&s, false), "Подключено");
+        assert_eq!(github_account_subtitle(&s, true), "Signed in");
+
+        s.username = Some("scarexx".into());
+        assert_eq!(github_account_subtitle(&s, false), "scarexx");
+        assert_eq!(github_account_subtitle(&s, true), "scarexx");
+    }
+
+    #[test]
+    fn anonymous_one_click_update_works_without_github_username() {
+        let mut view = UpdateView::new(None);
+        let available = UpdateSnapshot {
+            operation_id: 1,
+            state: UpdateState::Available,
+            username: None,
+            target_version: Some("0.2.0-rc.3".into()),
+            actions: UpdateActions {
+                check: true,
+                download: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        view.receive(UpdateEvent::Snapshot(available.clone()));
+        assert!(still_allowed(
+            &view.snapshot,
+            &UpdateRequest {
+                operation_id: 2,
+                command: UpdateCommand::Download,
+            }
+        ));
+        view.auto_install_when_ready = true;
+
+        let ready = UpdateSnapshot {
+            operation_id: 2,
+            state: UpdateState::Ready,
+            username: None,
+            target_version: Some("0.2.0-rc.3".into()),
+            actions: UpdateActions {
+                check: true,
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        view.receive(UpdateEvent::Snapshot(ready));
+        assert!(view.take_auto_install_if_ready());
+        assert!(PendingInstall::new(&view.snapshot).is_some());
     }
 }

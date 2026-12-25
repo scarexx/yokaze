@@ -7,14 +7,22 @@ serializable preference model, not evidence that a worker is running.
 
 ## Inputs and trust boundary
 
-A future authenticated worker must keep tokens out of this API and out of logs.
-Pin the private repository (scarexx/yokaze), require only its release read access,
-and separate account-specific caches. Do not send credentials across redirects.
-List all release pages, not only latest. Cache ETags per account and page;
-invalidate them on logout and only reuse a 304 with a matching complete cache.
-The version filter excludes drafts, inconsistent prerelease flags, malformed
-tags, build metadata, same-version replays and downgrades. The prerelease
-channel accepts newer stable releases. A candidate is not yet a trusted package.
+Updates default to **anonymous public GitHub Releases** on the pinned repository
+(`scarexx/yokaze`) without requiring users to sign in to GitHub. Optional GitHub
+App OAuth Device Flow (`YOKAZE_UPDATE_APP_CLIENT_ID`) remains supported for
+higher API rate limits or private repository fallback (an unauthenticated `404`
+on `/releases` or `/releases/assets/{id}` maps to `SourceError::AuthRequired`).
+
+Any authenticated worker must keep tokens out of this API and out of logs,
+request only repository release read access, and separate anonymous vs
+account-specific caches (switching between anonymous and authenticated, or
+between tokens, always clears ETags and binding state). Do not send credentials
+across redirects. List all release pages, not only latest. Cache ETags per
+session binding and page; invalidate them on logout and only reuse a 304 with a
+matching complete cache. The version filter excludes drafts, inconsistent
+prerelease flags, malformed tags, build metadata, same-version replays and
+downgrades. The prerelease channel accepts newer stable releases. A candidate is
+not yet a trusted package.
 
 The two exact assets are `update-manifest.json` (UTF-8 without BOM, at most
 32 KiB) and `update-manifest.sig` (raw 64-byte Ed25519 signature over the exact

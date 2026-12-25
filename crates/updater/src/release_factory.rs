@@ -20,13 +20,40 @@ pub fn release_update_port_with_config(config: Option<ReleasePortConfig>) -> Box
 #[cfg(all(feature = "github-https", windows))]
 mod live {
     use crate::{
-        DriverReply, GitHubDevice, GitHubHttps, Provisioning, QueuedUpdatePort, ReleaseDriver,
-        ReleasePortConfig, UpdateActions, UpdateDriver, UpdatePort, UpdateSnapshot, UpdateState,
-        WindowsTokenVault, Work, WorkControl,
+        AccessToken, AuthError, DriverReply, GitHubDevice, GitHubHttps, Provisioning,
+        QueuedUpdatePort, ReleaseDriver, ReleasePortConfig, TokenVault, UpdateActions,
+        UpdateDriver, UpdatePort, UpdateSnapshot, UpdateState, WindowsTokenVault, Work,
+        WorkControl,
     };
     use std::io;
 
-    type NativeDriver = ReleaseDriver<GitHubDevice<GitHubHttps>, GitHubHttps, WindowsTokenVault>;
+    enum NativeVault {
+        Windows(WindowsTokenVault),
+        Anonymous,
+    }
+
+    impl TokenVault for NativeVault {
+        fn store(&mut self, token: &AccessToken) -> Result<(), AuthError> {
+            match self {
+                Self::Windows(vault) => vault.store(token),
+                Self::Anonymous => Err(AuthError::NotConfigured),
+            }
+        }
+        fn load(&mut self, now_unix: u64) -> Result<Option<AccessToken>, AuthError> {
+            match self {
+                Self::Windows(vault) => vault.load(now_unix),
+                Self::Anonymous => Ok(None),
+            }
+        }
+        fn clear(&mut self) -> Result<(), AuthError> {
+            match self {
+                Self::Windows(vault) => vault.clear(),
+                Self::Anonymous => Ok(()),
+            }
+        }
+    }
+
+    type NativeDriver = ReleaseDriver<GitHubDevice<GitHubHttps>, GitHubHttps, NativeVault>;
 
     // Neither TLS client nor Windows APIs are constructed from the GPUI thread.
     // Initialization only runs in an already consented background worker.
@@ -36,7 +63,10 @@ mod live {
     }
 
     fn driver(config: ReleasePortConfig, p: &Provisioning) -> Option<NativeDriver> {
-        let vault = WindowsTokenVault::new(p.client_id()).ok()?;
+        let vault = match p.client_id() {
+            Some(client_id) => NativeVault::Windows(WindowsTokenVault::new(client_id).ok()?),
+            None => NativeVault::Anonymous,
+        };
         let device = GitHubDevice(GitHubHttps::new().ok()?);
         let release = GitHubHttps::new().ok()?;
         ReleaseDriver::new(device, release, vault, config).ok()
@@ -83,7 +113,7 @@ mod live {
             state: UpdateState::NeverChecked,
             actions: UpdateActions {
                 check: true,
-                connect: true,
+                connect: provision.client_id().is_some(),
                 configure: true,
                 ..Default::default()
             },

@@ -51,19 +51,20 @@ pub trait ReleaseTransport {
     fn account_login(&mut self, _bearer: &str) -> Result<Option<String>, SourceError> {
         Ok(None)
     }
-    /// Fixed GitHub repository, HTTPS only. Pass bearer only to API origin.
+    /// Fixed GitHub repository, HTTPS only. Pass bearer only to API origin when
+    /// authenticated; `None` queries public GitHub Releases anonymously.
     /// The typed adapter disables automatic redirects and enforces byte limits
     /// before allocating the response (max_body is an independent hard cap).
     fn list(
         &mut self,
         page: u32,
         etag: Option<&str>,
-        bearer: &str,
+        bearer: Option<&str>,
         max_body: usize,
     ) -> Result<CatalogReply, SourceError>;
     /// Fixed repository asset API, application/octet-stream. Not an URL from a
     /// manifest or the GitHub JSON. Never follow redirects with credentials.
-    fn get_asset(&mut self, id: u64, bearer: &str) -> Result<AssetReply, SourceError>;
+    fn get_asset(&mut self, id: u64, bearer: Option<&str>) -> Result<AssetReply, SourceError>;
     /// Exact prevalidated CDN origin, no credentials or cookie jars. No second
     /// redirect; signed URLs must never be logged.
     fn get_anonymous(&mut self, url: &Url) -> Result<Box<dyn Read + Send>, SourceError>;
@@ -100,12 +101,16 @@ struct Cache {
     body: Vec<GitHubRelease>,
 }
 
-/// Cache is tied to one in-memory token binding. A different token always
-/// invalidates ETags and authorization; no URLs or headers are persisted.
+/// Cache is tied to one in-memory session binding (either anonymous public or a
+/// specific bearer hash). Switching between anonymous and authenticated, or
+/// between tokens, always invalidates ETags and authorization; no URLs or
+/// headers are persisted.
 #[derive(Default)]
 pub struct ReleaseClient {
     pages: BTreeMap<u32, Cache>,
     binding: Option<[u8; 32]>,
+    #[cfg(test)]
+    test_keys: Option<Vec<(&'static str, [u8; 32])>>,
 }
 pub struct ReleaseCandidate {
     metadata: Release,
@@ -172,14 +177,36 @@ impl AuthorizedPackage {
     }
 }
 
-fn bind(bearer: &str) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, bearer.as_bytes())
-        .as_ref()
-        .try_into()
-        .unwrap()
+/// Fixed binding for anonymous public GitHub Releases sessions, guaranteed
+/// distinct from any bearer token hash.
+const ANONYMOUS_BINDING: [u8; 32] = [0x00; 32];
+
+fn bind(bearer: Option<&str>) -> [u8; 32] {
+    match bearer {
+        None => ANONYMOUS_BINDING,
+        Some(bearer) => {
+            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            ctx.update(b"yokaze-bearer:");
+            ctx.update(bearer.as_bytes());
+            let mut out: [u8; 32] = ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .expect("SHA256 has a 32-byte output");
+            if out == ANONYMOUS_BINDING {
+                out[0] ^= 0xff;
+            }
+            out
+        }
+    }
 }
 
 impl ReleaseClient {
+    #[cfg(test)]
+    pub(crate) fn set_test_keys(&mut self, keys: Vec<(&'static str, [u8; 32])>) {
+        self.test_keys = Some(keys);
+    }
+
     pub fn account_login(
         &mut self,
         transport: &mut impl ReleaseTransport,
@@ -209,15 +236,18 @@ impl ReleaseClient {
     pub fn find(
         &mut self,
         transport: &mut impl ReleaseTransport,
-        token: &AccessToken,
+        token: Option<&AccessToken>,
         now_unix: u64,
         current: &Version,
         channel: Channel,
     ) -> Result<Option<ReleaseCandidate>, SourceError> {
-        let bearer = token.bearer(now_unix).map_err(|_| {
-            self.clear();
-            SourceError::AuthRequired
-        })?;
+        let bearer = match token {
+            Some(token) => Some(token.bearer(now_unix).map_err(|_| {
+                self.clear();
+                SourceError::AuthRequired
+            })?),
+            None => None,
+        };
         let binding = bind(bearer);
         if self.binding != Some(binding) {
             self.clear();
@@ -290,7 +320,7 @@ impl ReleaseClient {
         &self,
         transport: &mut impl ReleaseTransport,
         candidate: &ReleaseCandidate,
-        token: &AccessToken,
+        token: Option<&AccessToken>,
         now_unix: u64,
         current: &Version,
         channel: Channel,
@@ -301,8 +331,24 @@ impl ReleaseClient {
         let signature = candidate.asset("update-manifest.sig")?;
         let raw = read_bounded(transport, manifest, bearer, MAX_MANIFEST_BYTES)?;
         let sig = read_bounded(transport, signature, bearer, 64)?;
-        let verified = verify_manifest(&raw, &sig, &candidate.metadata, current, channel, kind)
-            .map_err(|_| SourceError::Untrusted)?;
+        let verified = {
+            #[cfg(test)]
+            let res = match &self.test_keys {
+                Some(keys) => crate::manifest::verify_pinned(
+                    &raw,
+                    &sig,
+                    &candidate.metadata,
+                    current,
+                    channel,
+                    kind,
+                    keys,
+                ),
+                None => verify_manifest(&raw, &sig, &candidate.metadata, current, channel, kind),
+            };
+            #[cfg(not(test))]
+            let res = verify_manifest(&raw, &sig, &candidate.metadata, current, channel, kind);
+            res.map_err(|_| SourceError::Untrusted)?
+        };
         let asset = candidate.asset(verified.file_name())?;
         if asset.size != verified.size() || asset.size > MAX_PACKAGE_BYTES {
             return Err(SourceError::WrongRelease);
@@ -317,12 +363,17 @@ impl ReleaseClient {
     fn authorized<'a>(
         &self,
         binding: [u8; 32],
-        token: &'a AccessToken,
+        token: Option<&'a AccessToken>,
         now_unix: u64,
-    ) -> Result<&'a str, SourceError> {
-        let bearer = token
-            .bearer(now_unix)
-            .map_err(|_| SourceError::AuthRequired)?;
+    ) -> Result<Option<&'a str>, SourceError> {
+        let bearer = match token {
+            Some(token) => Some(
+                token
+                    .bearer(now_unix)
+                    .map_err(|_| SourceError::AuthRequired)?,
+            ),
+            None => None,
+        };
         if self.binding != Some(binding) || binding != bind(bearer) {
             return Err(SourceError::AuthRequired);
         }
@@ -333,7 +384,7 @@ impl ReleaseClient {
         &self,
         transport: &mut impl ReleaseTransport,
         package: AuthorizedPackage,
-        token: &AccessToken,
+        token: Option<&AccessToken>,
         now_unix: u64,
     ) -> Result<(VerifiedManifest, Box<dyn Read + Send>), SourceError> {
         let bearer = self.authorized(package.binding, token, now_unix)?;
@@ -345,7 +396,7 @@ impl ReleaseClient {
 fn read_bounded(
     t: &mut impl ReleaseTransport,
     a: &Asset,
-    bearer: &str,
+    bearer: Option<&str>,
     cap: usize,
 ) -> Result<Vec<u8>, SourceError> {
     if a.size > cap as u64 {
@@ -377,7 +428,7 @@ pub(crate) fn valid_asset_url(url: &Url) -> bool {
 fn open(
     t: &mut impl ReleaseTransport,
     id: u64,
-    bearer: &str,
+    bearer: Option<&str>,
 ) -> Result<Box<dyn Read + Send>, SourceError> {
     match t.get_asset(id, bearer)? {
         AssetReply::Body(b) => Ok(b),

@@ -14,7 +14,7 @@ impl UpdateDriver for SyntheticDriver {
         control: &WorkControl<'_>,
         publish: &mut dyn FnMut(UpdateSnapshot),
     ) -> DriverReply {
-        assert_eq!(provision.client_id(), "fixture_only_non_network");
+        assert_eq!(provision.client_id(), Some("fixture_only_non_network"));
         let (label, state) = match work {
             Work::Foreground(UpdateCommand::Check) => {
                 self.work.send("foreground-checking").unwrap();
@@ -77,6 +77,20 @@ fn no_release_provision_no_live_worker() {
         release_update_port().snapshot().state,
         UpdateState::Unavailable
     );
+}
+#[test]
+fn provisioning_allows_anonymous_public_when_trusted_keys_present() {
+    assert!(Provisioning::test_build(false, None).is_none());
+    assert!(Provisioning::test_build(false, Some("valid_app_1")).is_none());
+
+    let anonymous = Provisioning::test_build(true, None).unwrap();
+    assert_eq!(anonymous.client_id(), None);
+
+    let with_oauth = Provisioning::test_build(true, Some("valid_app_1")).unwrap();
+    assert_eq!(with_oauth.client_id(), Some("valid_app_1"));
+
+    assert!(Provisioning::test_build(true, Some("invalid-client-id")).is_none());
+    assert!(Provisioning::test_build(true, Some("")).is_none());
 }
 #[test]
 fn worker_nonblocking_cancel_discards_old_result() {

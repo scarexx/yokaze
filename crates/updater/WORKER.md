@@ -7,11 +7,22 @@ that feature does not activate the port.
 
 ## Wiring after owner provisioning
 
-1. Register a **GitHub App**, enable Device Flow, and install it only on the
-   private `scarexx/yokaze` repository with Contents read permission. Agree on
-   the public App client ID separately. No app PEM, personal token, OAuth
-   client secret, release signing secret, or shared credentials belong in the
-   client. Tests use synthetic IDs and payloads.
+1. **Default public GitHub Releases (no sign-in required):** provision
+   compile-time trusted Ed25519 public key pins (`YOKAZE_UPDATE_TRUSTED_KEYS`).
+   The updater queries the pinned `scarexx/yokaze` GitHub Releases API
+   anonymously (sending `X-GitHub-Api-Version` and `Accept` with no
+   `Authorization` header), verifies the signed Ed25519 manifest and SHA-256
+   package digest, and downloads assets through the same pinned CDN allowlist.
+   If the repository is private and GitHub returns `404` for an unauthenticated
+   `/releases` or `/releases/assets/{id}` request, `GitHubHttps` maps it to
+   `SourceError::AuthRequired` so OAuth fallback still prompts cleanly.
+   **Optional GitHub App OAuth Device Flow:** to support higher API rate limits
+   or private repository fallback, also register a GitHub App, enable Device
+   Flow with Contents read permission on `scarexx/yokaze`, and compile in its
+   public App client ID via `YOKAZE_UPDATE_APP_CLIENT_ID`. Without a compiled
+   client ID, `actions.connect` is disabled and Credential Manager is untouched.
+   No app PEM, personal token, OAuth client secret, release signing secret, or
+   shared credentials belong in the client. Tests use synthetic IDs and payloads.
 2. Run `ReleaseDriver` (`GitHubDevice<GitHubHttps>` plus `UpdateSession`) on a dedicated
    blocking worker. Issue a new operation ID for each command; schedule the
    first poll according to the response interval, honor slow_down, expiration
@@ -19,12 +30,15 @@ that feature does not activate the port.
    adapter does not open a browser. The UI can display only the verified
    GitHub URL and user code. The optional transport pins API and auth origins,
    allows only one CDN redirect, then removes all credentials and cookies.
-3. `WindowsTokenVault` is user-scoped Credential Manager persistence, not
-   config or service IPC. Current credentials expire; rotate the device-flow access/refresh pair together, or reauthorize instead of
-   treating an expired token as connected. The concrete driver obtains a bounded
-   login label during checks. Scheduler state persistence and profile migration
-   are not wired. Clear local state on disconnect; server
-   grant revocation is a separate owner action on GitHub.
+3. When optional OAuth is compiled in, `WindowsTokenVault` provides user-scoped
+   Credential Manager persistence, not config or service IPC. Current
+   credentials expire; rotate the device-flow access/refresh pair together, or
+   clear stale tokens and fall back cleanly to anonymous public releases (while
+   propagating transient network/cancellation errors). Anonymous sessions skip
+   `/user` login lookup and isolate their ETag cache under a fixed anonymous
+   binding distinct from any bearer hash. Clear local state on disconnect and
+   return to `NeverChecked` so public updates remain available; server grant
+   revocation is a separate owner action on GitHub.
 4. Schedule checking and download separately from installation. Use
    `next_poll` for retries and account-specific ETags. The transport caps
    response sizes and duration. No auto/next-start install behavior is enabled
@@ -69,8 +83,11 @@ Run the named synthetic cases only when approval includes testing.
 
 ## Background port contract
 
-`Provisioning::release()` requires a compile-time App ID and verified public
-pins; both are deliberately unprovisioned. `QueuedUpdatePort` implements the
+`Provisioning::release()` requires compile-time verified Ed25519 public pins
+(`YOKAZE_UPDATE_TRUSTED_KEYS`); the GitHub App client ID
+(`YOKAZE_UPDATE_APP_CLIENT_ID`) is optional and enables GitHub OAuth Device Flow
+when present. Default development builds have no trusted pins and stay offline.
+`QueuedUpdatePort` implements the
 same `UpdatePort` shape and hands I/O off to a dedicated thread. `dispatch`
 returns an intent acknowledgement; subsequent `snapshot` calls observe latest
 confirmed results. The bounded mailbox keeps one intent, newer Cancel or
@@ -95,14 +112,15 @@ follow durable rollback instead.
 ## Concrete checking/download driver
 
 `release_update_port_with_config(Some(config))` can construct an operational
-worker only with `github-https` on Windows, the compile-time App ID,
-non-empty reviewed Ed25519 public pins, and explicit app-owned configuration.
-The production App ID/pins are not provisioned. The shipping GUI still passes
-no configuration. `ReleasePortConfig::foreground` has no background opt-in or
+worker only with `github-https` on Windows, non-empty reviewed Ed25519 public
+pins (`YOKAZE_UPDATE_TRUSTED_KEYS`), and explicit app-owned configuration (plus
+an optional `YOKAZE_UPDATE_APP_CLIENT_ID` for GitHub OAuth sign-in).
+Default dev builds have no pins provisioned and stay offline. `ReleasePortConfig::foreground` has no background opt-in or
 download provider by default. A future host may inject an independently
 verified private staging directory and disk reserve through `ProtectedStaging`;
-otherwise check/connect can be exposed but Download is not advertised.
-The worker owns the vault/HTTPS client and no test invokes either.
+otherwise check (and connect when OAuth is compiled in) can be exposed while
+Download is not advertised. The worker owns the vault/HTTPS client and no test
+invokes either.
 
 Access and refresh tokens are stored as one opaque per-user Credential Manager
 record. A successful rotation replaces both. A revoked credential or failed

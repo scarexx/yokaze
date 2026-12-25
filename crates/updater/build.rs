@@ -87,17 +87,23 @@ fn main() {
 
     let (client_expr, keys_expr) = match (client_id, trusted_keys) {
         (None, None) => ("None".to_owned(), "&[]".to_owned()),
-        (Some(_), None) | (None, Some(_)) => {
+        (Some(_), None) => {
             panic!(
-                "Both {ENV_CLIENT_ID} and {ENV_TRUSTED_KEYS} must be set together for a provisioned build"
+                "{ENV_TRUSTED_KEYS} must be set whenever {ENV_CLIENT_ID} is set for a provisioned build"
             );
         }
-        (Some(id), Some(raw_keys)) => {
-            if !valid_client_id(&id) {
-                panic!(
-                    "Invalid {ENV_CLIENT_ID}: must be 1..=128 ASCII alphanumeric or '_' characters"
-                );
-            }
+        (opt_id, Some(raw_keys)) => {
+            let client_expr = match opt_id {
+                Some(id) => {
+                    if !valid_client_id(&id) {
+                        panic!(
+                            "Invalid {ENV_CLIENT_ID}: must be 1..=128 ASCII alphanumeric or '_' characters"
+                        );
+                    }
+                    format!("Some(\"{id}\")")
+                }
+                None => "None".to_owned(),
+            };
             let keys =
                 parse_keys(&raw_keys).unwrap_or_else(|e| panic!("Invalid {ENV_TRUSTED_KEYS}: {e}"));
             let mut list = String::from("&[\n");
@@ -112,7 +118,7 @@ fn main() {
                 list.push_str("]),\n");
             }
             list.push(']');
-            (format!("Some(\"{id}\")"), list)
+            (client_expr, list)
         }
     };
 

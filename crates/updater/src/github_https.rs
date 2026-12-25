@@ -43,36 +43,55 @@ fn unix_s() -> u64 {
 fn sender(req: RequestBuilder) -> Result<Response, SourceError> {
     req.send().map_err(|_| SourceError::Network)
 }
-fn api_auth(req: RequestBuilder, bearer: &str) -> Result<RequestBuilder, SourceError> {
-    let auth_text = Zeroizing::new(format!("Bearer {bearer}"));
-    let mut value =
-        header::HeaderValue::from_str(auth_text.as_str()).map_err(|_| SourceError::AuthRequired)?;
-    value.set_sensitive(true);
-    Ok(req
-        .header(header::AUTHORIZATION, value)
-        .header("X-GitHub-Api-Version", GITHUB_RELEASE_API_VERSION))
+fn api_headers(req: RequestBuilder, bearer: Option<&str>) -> Result<RequestBuilder, SourceError> {
+    let req = req.header("X-GitHub-Api-Version", GITHUB_RELEASE_API_VERSION);
+    match bearer {
+        Some(token) => {
+            let auth_text = Zeroizing::new(format!("Bearer {token}"));
+            let mut value = header::HeaderValue::from_str(auth_text.as_str())
+                .map_err(|_| SourceError::AuthRequired)?;
+            value.set_sensitive(true);
+            Ok(req.header(header::AUTHORIZATION, value))
+        }
+        None => Ok(req),
+    }
 }
 fn header_u64(r: &Response, h: &'static str) -> Option<u64> {
     r.headers().get(h)?.to_str().ok()?.parse().ok()
 }
-fn status_error(r: &Response) -> SourceError {
-    match r.status() {
+fn map_status(
+    status: StatusCode,
+    ratelimit_remaining: Option<u64>,
+    retry_after: Option<u64>,
+    ratelimit_reset: Option<u64>,
+    now_unix: u64,
+    anonymous_api: bool,
+) -> SourceError {
+    match status {
         StatusCode::UNAUTHORIZED => SourceError::AuthRequired,
-        StatusCode::FORBIDDEN
-            if header_u64(r, "x-ratelimit-remaining") != Some(0)
-                && r.headers().get(header::RETRY_AFTER).is_none() =>
-        {
+        StatusCode::NOT_FOUND if anonymous_api => SourceError::AuthRequired,
+        StatusCode::FORBIDDEN if ratelimit_remaining != Some(0) && retry_after.is_none() => {
             SourceError::Forbidden
         }
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-            let retry_after = header_u64(r, "retry-after")
-                .or_else(|| header_u64(r, "x-ratelimit-reset").map(|v| v.saturating_sub(unix_s())))
+            let wait = retry_after
+                .or_else(|| ratelimit_reset.map(|v| v.saturating_sub(now_unix)))
                 .unwrap_or(60);
-            SourceError::RateLimited(retry_after)
+            SourceError::RateLimited(wait)
         }
         code if code.is_server_error() => SourceError::Network,
         _ => SourceError::Invalid,
     }
+}
+fn status_error(r: &Response, anonymous_api: bool) -> SourceError {
+    map_status(
+        r.status(),
+        header_u64(r, "x-ratelimit-remaining"),
+        header_u64(r, "retry-after"),
+        header_u64(r, "x-ratelimit-reset"),
+        unix_s(),
+        anonymous_api,
+    )
 }
 fn bounded(response: Response, limit: usize) -> Result<Vec<u8>, SourceError> {
     if response.content_length().is_some_and(|v| v > limit as u64) {
@@ -147,15 +166,15 @@ impl ReleaseTransport for GitHubHttps {
         struct UserLogin {
             login: String,
         }
-        let req = api_auth(
+        let req = api_headers(
             self.client.get(format!("{GITHUB_RELEASE_ORIGIN}/user")),
-            bearer,
+            Some(bearer),
         )?
         .header(header::ACCEPT, "application/vnd.github+json")
         .timeout(Duration::from_secs(12));
         let reply = sender(req)?;
         if reply.status() != StatusCode::OK {
-            return Err(status_error(&reply));
+            return Err(status_error(&reply, false));
         }
         let mut bytes = Zeroizing::new(bounded(reply, 64 * 1024)?);
         let login: Result<UserLogin, _> = serde_json::from_slice(bytes.as_mut_slice());
@@ -167,11 +186,11 @@ impl ReleaseTransport for GitHubHttps {
         &mut self,
         page: u32,
         etag: Option<&str>,
-        bearer: &str,
+        bearer: Option<&str>,
         cap: usize,
     ) -> Result<CatalogReply, SourceError> {
         let path = release_path(page).ok_or(SourceError::Invalid)?;
-        let mut req = api_auth(
+        let mut req = api_headers(
             self.client.get(format!("{GITHUB_RELEASE_ORIGIN}{path}")),
             bearer,
         )?
@@ -209,19 +228,20 @@ impl ReleaseTransport for GitHubHttps {
                     more,
                 })
             }
-            _ => Err(status_error(&r)),
+            _ => Err(status_error(&r, bearer.is_none())),
         }
     }
 
-    fn get_asset(&mut self, id: u64, bearer: &str) -> Result<AssetReply, SourceError> {
+    fn get_asset(&mut self, id: u64, bearer: Option<&str>) -> Result<AssetReply, SourceError> {
         if id == 0 {
             return Err(SourceError::Invalid);
         }
         let request = self.client.get(format!(
             "{GITHUB_RELEASE_ORIGIN}/repos/scarexx/yokaze/releases/assets/{id}"
         ));
-        let r =
-            sender(api_auth(request, bearer)?.header(header::ACCEPT, "application/octet-stream"))?;
+        let r = sender(
+            api_headers(request, bearer)?.header(header::ACCEPT, "application/octet-stream"),
+        )?;
         match r.status() {
             StatusCode::OK => Ok(AssetReply::Body(Box::new(r))),
             StatusCode::FOUND => {
@@ -232,7 +252,7 @@ impl ReleaseTransport for GitHubHttps {
                     .ok_or(SourceError::BadRedirect)?;
                 Ok(AssetReply::Redirect(val.to_owned()))
             }
-            _ => Err(status_error(&r)),
+            _ => Err(status_error(&r, bearer.is_none())),
         }
     }
     fn get_anonymous(&mut self, url: &Url) -> Result<Box<dyn Read + Send>, SourceError> {
@@ -247,7 +267,81 @@ impl ReleaseTransport for GitHubHttps {
         if r.status() == StatusCode::OK {
             Ok(Box::new(r))
         } else {
-            Err(status_error(&r))
+            Err(status_error(&r, false))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_404_and_401_map_to_auth_required() {
+        assert_eq!(
+            map_status(StatusCode::NOT_FOUND, None, None, None, 1000, true),
+            SourceError::AuthRequired
+        );
+        assert_eq!(
+            map_status(StatusCode::NOT_FOUND, None, None, None, 1000, false),
+            SourceError::Invalid
+        );
+        assert_eq!(
+            map_status(StatusCode::UNAUTHORIZED, None, None, None, 1000, true),
+            SourceError::AuthRequired
+        );
+        assert_eq!(
+            map_status(StatusCode::UNAUTHORIZED, None, None, None, 1000, false),
+            SourceError::AuthRequired
+        );
+        assert_eq!(
+            map_status(StatusCode::FORBIDDEN, Some(0), None, Some(1120), 1000, true),
+            SourceError::RateLimited(120)
+        );
+        assert_eq!(
+            map_status(StatusCode::FORBIDDEN, Some(10), None, None, 1000, true),
+            SourceError::Forbidden
+        );
+    }
+
+    #[test]
+    fn api_headers_omits_authorization_for_anonymous_requests() {
+        let https = GitHubHttps::new().unwrap();
+        let anon = api_headers(
+            https.client.get(format!(
+                "{GITHUB_RELEASE_ORIGIN}/repos/scarexx/yokaze/releases"
+            )),
+            None,
+        )
+        .unwrap()
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .build()
+        .unwrap();
+        assert!(anon.headers().get(header::AUTHORIZATION).is_none());
+        assert_eq!(
+            anon.headers()
+                .get("X-GitHub-Api-Version")
+                .and_then(|v| v.to_str().ok()),
+            Some(GITHUB_RELEASE_API_VERSION)
+        );
+        assert_eq!(
+            anon.headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.github+json")
+        );
+
+        let authed = api_headers(
+            https.client.get(format!(
+                "{GITHUB_RELEASE_ORIGIN}/repos/scarexx/yokaze/releases"
+            )),
+            Some("synthetic_token"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let auth_hdr = authed.headers().get(header::AUTHORIZATION).unwrap();
+        assert!(auth_hdr.is_sensitive());
+        assert_eq!(auth_hdr.to_str().unwrap(), "Bearer synthetic_token");
     }
 }
