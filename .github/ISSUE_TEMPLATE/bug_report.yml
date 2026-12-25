@@ -1,0 +1,93 @@
+name: Bug Report / Сообщить об ошибке
+description: Report a bug or unexpected behavior in yokaze / Сообщить о сбое или проблеме в работе yokaze
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! You can write in **English or Russian**.
+        **Privacy warning:** Never paste real subscription URLs, VLESS UUIDs, REALITY/AWG private keys, or raw YAML profiles here. Use the redacted diagnostics report from **Settings → Diagnostics** (`Настройки → Диагностика`).
+
+  - type: input
+    id: version
+    attributes:
+      label: Yokaze version / Версия Yokaze
+      description: Version shown in Settings or the downloaded release tag.
+      placeholder: "e.g. 0.2.0-rc.5"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows version / Версия Windows
+      description: Run `winver` to see your Windows 11 version and build number.
+      placeholder: "e.g. Windows 11 24H2 x64 (Build 26100)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Install type / Способ установки
+      options:
+        - MSI installer
+        - Portable ZIP
+        - Local source build / Сборка из исходников
+    validations:
+      required: true
+
+  - type: dropdown
+    id: route_mode
+    attributes:
+      label: Network & route mode / Режим сети и маршрутизации
+      options:
+        - Wintun TUN — Rules / Правила
+        - Wintun TUN — Global / Глобально
+        - Wintun TUN — Direct / Напрямую
+        - System Proxy
+        - Disconnected / Service issue / Проблема службы
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / Шаги воспроизведения
+      description: Clear step-by-step instructions to reproduce the issue.
+      placeholder: |
+        1. Open yokaze and select profile...
+        2. Click Connect...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior / Ожидаемое и фактическое поведение
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics / Обезличенная диагностика (Settings → Diagnostics)
+      description: |
+        Paste the redacted diagnostics report from Settings → Diagnostics (`Настройки → Диагностика`).
+        DO NOT paste raw subscription links, UUIDs, private keys, or full profile YAML!
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Privacy & triage checklist / Проверка перед отправкой
+      options:
+        - label: I removed all real subscription URLs, UUIDs, private keys, and raw profile files. / Я убедился, что в отчёте нет ссылок на подписки, ключей и сырых профилей.
+          required: true
+        - label: This is not a security vulnerability (security issues belong in GitHub Security Advisories). / Это не уязвимость безопасности.
+          required: true

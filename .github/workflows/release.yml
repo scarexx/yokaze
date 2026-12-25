@@ -89,7 +89,11 @@ jobs:
           if ($env:GITHUB_REPOSITORY -cne 'scarexx/yokaze') { throw "Unexpected repository: $env:GITHUB_REPOSITORY" }
           python packaging/release.py --check-project --tag "$env:GITHUB_REF_NAME"
           if ($LASTEXITCODE -ne 0) { throw 'Tag does not match Cargo.toml / Cargo.lock' }
-          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_APP_CLIENT_ID)) { throw 'Missing repo variable YOKAZE_UPDATE_APP_CLIENT_ID' }
+          if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_APP_CLIENT_ID)) {
+            Write-Host 'YOKAZE_UPDATE_APP_CLIENT_ID is unset; building public anonymous-release updater configuration.'
+          } elseif ($env:YOKAZE_UPDATE_APP_CLIENT_ID -cnotmatch '^[a-zA-Z0-9_]{1,128}$') {
+            throw 'Invalid YOKAZE_UPDATE_APP_CLIENT_ID format'
+          }
           if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_TRUSTED_KEYS)) { throw 'Missing repo variable YOKAZE_UPDATE_TRUSTED_KEYS' }
           if ([string]::IsNullOrWhiteSpace($env:YOKAZE_UPDATE_KEY_ID)) { throw 'Missing repo variable YOKAZE_UPDATE_KEY_ID' }
           if ($env:YOKAZE_UPDATE_KEY_ID -cnotmatch '^[a-zA-Z0-9_-]{1,64}$') { throw 'Invalid YOKAZE_UPDATE_KEY_ID format' }
@@ -146,15 +150,28 @@ jobs:
             $releaseId = [uint64]$rel.id
             Write-Host "Reusing existing draft release id=$releaseId for $tag"
           } else {
-            $channelLabel = if ($isPrerelease) { 'Предварительный релиз (RC)' } else { 'Стабильный релиз' }
+            $channelLabel = if ($isPrerelease) { 'Предварительный релиз (RC) / Prerelease' } else { 'Стабильный релиз / Stable' }
             $bodyLines = @(
-              "# Yokaze $version · Windows x64"
+              "# Yokaze $version · Windows 11 x64"
               ""
-              "- Канал: $channelLabel"
-              "- Подпись манифеста: Ed25519 (``key_id=$($env:YOKAZE_UPDATE_KEY_ID)``)"
-              "- Комплект: установщик MSI, портативный ZIP, подписанный ``update-manifest.json`` + ``update-manifest.sig`` и ``SHA256SUMS.txt``"
+              "- **Канал / Channel:** $channelLabel"
+              "- **Подпись манифеста / Manifest signature:** Ed25519 (``key_id=$($env:YOKAZE_UPDATE_KEY_ID)``)"
               ""
-              "Проверьте целостность файлов по ``SHA256SUMS.txt`` или обновитесь через встроенный модуль обновлений Yokaze."
+              "## Установка / Installation"
+              ""
+              "- **MSI Installer (рекомендуется / recommended):** скачайте и запустите ``yokaze-$version-windows-x64.msi`` для установки в ``Program Files\yokaze`` с ярлыком в меню «Пуск»."
+              "- **Portable ZIP:** скачайте ``yokaze-$version-windows-x64-portable.zip``, распакуйте **весь архив** в отдельную папку и запустите ``yokaze.exe``."
+              ""
+              "## Windows SmartScreen"
+              ""
+              "Исполняемые файлы Yokaze сейчас распространяются без платного сертификата Authenticode (независимый open-source проект), поэтому Windows SmartScreen может показать предупреждение при первом запуске («Подробнее» → «Выполнить в любом случае»). Входящий в комплект ``wintun.dll`` — официальная библиотека Wintun 0.14.1 AMD64 с действующей подписью Authenticode и проверенным SHA-256."
+              ""
+              "_Yokaze executables are currently unsigned (indie open-source release), so Windows SmartScreen may prompt on first launch (""More info"" → ""Run anyway""). The bundled ``wintun.dll`` is the official Authenticode-signed Wintun 0.14.1 AMD64 DLL verified by SHA-256._"
+              ""
+              "## Проверка целостности / Verification"
+              ""
+              "- Сверьте контрольные суммы по ``SHA256SUMS.txt`` (например, ``Get-FileHash <file> -Algorithm SHA256``)."
+              "- ``update-manifest.json`` и ``update-manifest.sig`` подписаны ключом Ed25519 (``key_id=$($env:YOKAZE_UPDATE_KEY_ID)``) и автоматически проверяются встроенным модулем обновлений Yokaze."
             )
             $payload = @{
               tag_name         = $tag

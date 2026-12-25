@@ -3971,7 +3971,7 @@ rules:
             let mut rules = app_rules.write().unwrap();
             rules.clear();
             rules.push(vpn_ipc::AppRule {
-                app: r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe".into(),
+                app: r"C:\Users\alice\AppData\Local\Programs\antigravity\Antigravity.exe".into(),
                 target: "node-a".into(),
             });
         }
@@ -4034,12 +4034,12 @@ rules:
     #[test]
     fn exe_app_rule_matches_nested_helpers_inside_isolated_app_dirs_only() {
         // Antigravity Electron shell + nested language_server.exe
-        let agy = r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe";
+        let agy = r"C:\Users\alice\AppData\Local\Programs\antigravity\Antigravity.exe";
         assert!(app_rule_matches(
             agy,
             Some("language_server.exe"),
             Some(
-                r"C:\Users\scare\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"
+                r"C:\Users\alice\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"
             ),
         ));
         // Steam + nested steamwebhelper.exe
@@ -4051,9 +4051,9 @@ rules:
         ));
         // Unrelated sibling in same folder must NOT match
         assert!(!app_rule_matches(
-            r"C:\Users\scare\AppData\Local\Programs\antigravity\Antigravity.exe",
+            r"C:\Users\alice\AppData\Local\Programs\antigravity\Antigravity.exe",
             Some("other.exe"),
-            Some(r"C:\Users\scare\AppData\Local\Programs\antigravity\other.exe"),
+            Some(r"C:\Users\alice\AppData\Local\Programs\antigravity\other.exe"),
         ));
         // Shared roots (Windows, System32, Downloads, Program Files root, shallow C:\Tools) must NOT match nested binaries
         assert!(!app_rule_matches(
@@ -4062,9 +4062,9 @@ rules:
             Some(r"C:\Windows\System32\drivers\helper.exe"),
         ));
         assert!(!app_rule_matches(
-            r"C:\Users\scare\Downloads\app.exe",
+            r"C:\Users\alice\Downloads\app.exe",
             Some("other.exe"),
-            Some(r"C:\Users\scare\Downloads\sub\other.exe"),
+            Some(r"C:\Users\alice\Downloads\sub\other.exe"),
         ));
         assert!(!app_rule_matches(
             r"C:\Program Files\launcher.exe",

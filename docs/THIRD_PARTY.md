@@ -1,6 +1,6 @@
 # Third-party components
 
-The locked dependency graph is in `Cargo.lock`. Product builds use the following components and their transitive dependencies.
+yokaze itself is licensed under the Mozilla Public License Version 2.0 ([`LICENSE`](../LICENSE)). The locked dependency graph is recorded in `Cargo.lock`. Product builds use the following components and their transitive dependencies.
 
 | Component | Role | License source |
 |---|---|---|
@@ -12,4 +12,4 @@ The locked dependency graph is in `Cargo.lock`. Product builds use the following
 | Mihomo 1.19.34 | Independent rules reference in the laboratory | [Reference repository](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) |
 | Go Xray 26.11.9 | Independent laboratory server | [Reference repository](https://github.com/XTLS/Xray-core/tree/v26.11.9) |
 
-Review the individual vendored crates and native build dependencies before distributing a release. The product bill of materials, required notices and source distribution have yet to be verified for a shipping package.
+Release packages distribute the unmodified official signed `wintun.dll` (Wintun 0.14.1 AMD64, pinned by SHA-256 and Authenticode-checked during packaging) alongside `WINTUN-LICENSE.txt` and this `THIRD_PARTY.md` notice file. Modified vendored `xray-rust` crates (`vendor/xray-core-rs`, `vendor/xray-transport`, `vendor/xray-config`, `vendor/xray-proxy`, `vendor/xray-wireguard`) are distributed in full source form under MPL-2.0 in this repository with patch provenance recorded in [`vendor/xray-core-rs/UPSTREAM.md`](../vendor/xray-core-rs/UPSTREAM.md).
