@@ -340,9 +340,39 @@ impl LivePolicy {
             .any(|(group, kind, _, _)| group == name && kind == "select")
     }
 
+    fn ordered_select_groups(&self, preferred_selector: Option<&str>) -> Vec<String> {
+        let mut ordered = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in preferred_selector.into_iter().chain(["PROXY", "GLOBAL"]) {
+            if self.is_select_group(name) && seen.insert(name.to_owned()) {
+                ordered.push(name.to_owned());
+            }
+        }
+        for (group, kind, _, _) in self.groups.members() {
+            if kind == "select" && seen.insert(group.to_owned()) {
+                ordered.push(group.to_owned());
+            }
+        }
+        ordered
+    }
+
+    fn current_selected_member(&self, group: &str) -> Option<String> {
+        let selections = self.selections.read().ok()?;
+        if let Some(chosen) = selections.get(group) {
+            return Some(chosen.clone());
+        }
+        self.groups
+            .members()
+            .find(|(g, kind, _, default_selected)| {
+                *g == group && *kind == "select" && *default_selected
+            })
+            .map(|(_, _, m, _)| m.to_owned())
+    }
+
     /// Resolves the primary user-selectable (`select`) proxy group and its currently active
     /// dialable proxy node. Returns `None` when the primary group is automatic (`url-test` /
     /// `fallback`) or currently resolves to `DIRECT` / `REJECT` / non-dialable.
+    #[cfg(test)]
     pub(crate) fn primary_select_node(
         &self,
         preferred_selector: Option<&str>,
@@ -377,6 +407,88 @@ impl LivePolicy {
             }
         }
         None
+    }
+
+    /// Returns all unique dialable proxy exit nodes currently active across all
+    /// user-selectable (`select`) groups, ordered with the primary selector first.
+    pub(crate) fn active_select_nodes(&self, preferred_selector: Option<&str>) -> Vec<String> {
+        let mut nodes = Vec::new();
+        let mut seen = BTreeSet::new();
+        for group in self.ordered_select_groups(preferred_selector) {
+            if let Some(node) = self.resolve_target(&group, false)
+                && !self.is_direct_node(&node)
+                && !self.is_reject_node(&node)
+                && !self.is_dns_node(&node)
+                && seen.insert(node.clone())
+            {
+                nodes.push(node);
+            }
+        }
+        nodes
+    }
+
+    /// Returns the root `select` groups currently resolving to `node`, excluding
+    /// child `select` groups that merely delegate to another `select` group
+    /// resolving to the same `node` (so switching root groups migrates nested
+    /// groups cleanly without breaking subscription hierarchy).
+    pub(crate) fn select_groups_for_node(
+        &self,
+        node: &str,
+        preferred_selector: Option<&str>,
+    ) -> Vec<String> {
+        let resolving: Vec<String> = self
+            .ordered_select_groups(preferred_selector)
+            .into_iter()
+            .filter(|group| self.resolve_target(group, false).as_deref() == Some(node))
+            .collect();
+        let roots: Vec<String> = resolving
+            .iter()
+            .filter(|group| {
+                let delegates_to_same_select =
+                    self.current_selected_member(group).is_some_and(|member| {
+                        self.is_select_group(&member)
+                            && self.resolve_target(&member, false).as_deref() == Some(node)
+                    });
+                !delegates_to_same_select
+            })
+            .cloned()
+            .collect();
+        if roots.is_empty() { resolving } else { roots }
+    }
+
+    /// Finds a valid member of `select` group `group` that resolves to `target_node`
+    /// (preferring a direct leaf member over a nested group reference).
+    pub(crate) fn select_member_for_node(&self, group: &str, target_node: &str) -> Option<String> {
+        if !self.is_select_group(group) {
+            return None;
+        }
+        let health = self.health.read().expect("group health lock");
+        let current = self.selections.read().expect("group selection lock");
+        let mut indirect: Option<String> = None;
+        for (grp, kind, member, _) in self.groups.members() {
+            if grp != group || kind != "select" {
+                continue;
+            }
+            if self.is_direct_node(member)
+                || self.is_reject_node(member)
+                || self.is_dns_node(member)
+            {
+                continue;
+            }
+            let Some(resolved) = self.groups.resolve(member, &current, &health.0, &health.1) else {
+                continue;
+            };
+            if resolved != target_node || !self.relays.contains_key(resolved) {
+                continue;
+            }
+            if !self.groups.contains(member) {
+                return Some(member.to_owned());
+            }
+            if indirect.is_none() {
+                indirect = Some(member.to_owned());
+            }
+        }
+        indirect
     }
 
     /// Collects up to `limit` alternative dialable proxy candidates from `group`,
