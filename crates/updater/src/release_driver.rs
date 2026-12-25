@@ -54,6 +54,7 @@ pub struct ReleaseDriver<D, T, V> {
     last_source_error: Option<SourceError>,
     last_auth_error: Option<AuthError>,
     manual_download_required: bool,
+    oauth_configured: bool,
 }
 
 fn unix_now() -> u64 {
@@ -81,7 +82,13 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
             last_source_error: None,
             last_auth_error: None,
             manual_download_required: false,
+            oauth_configured: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_keys(&mut self, keys: Vec<(&'static str, [u8; 32])>) {
+        self.session.set_test_keys(keys);
     }
 
     fn next_id(&mut self) -> u64 {
@@ -90,8 +97,11 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
     }
     fn capture(&self) -> UpdateSnapshot {
         let mut s = self.session.snapshot();
-        if s.state == UpdateState::NeverChecked {
+        if s.state != UpdateState::Installing {
             s.actions.check = true;
+        }
+        if !self.oauth_configured {
+            s.actions.connect = false;
         }
         if self.config.staging.is_none() {
             s.actions.download = false;
@@ -115,13 +125,13 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
                 AuthError::Cancelled => UpdateState::Cancelled,
                 _ => UpdateState::AuthRequired,
             };
-            s.actions.check = error == AuthError::Network && s.actions.check;
+            s.actions.check = s.state != UpdateState::Installing;
             s.actions.download = false;
-            s.actions.connect = error != AuthError::Cancelled;
+            s.actions.connect = self.oauth_configured && error != AuthError::Cancelled;
         }
         s
     }
-    fn check(&mut self, client_id: &str, control: &WorkControl<'_>) {
+    fn check(&mut self, client_id: Option<&str>, control: &WorkControl<'_>) {
         let now = unix_now();
         let mut device = GuardDevice {
             inner: &mut self.device,
@@ -152,7 +162,7 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
     }
     fn download(
         &mut self,
-        client_id: &str,
+        client_id: Option<&str>,
         control: &WorkControl<'_>,
         publish: &mut dyn FnMut(UpdateSnapshot),
     ) {
@@ -231,6 +241,7 @@ impl<
         control: &WorkControl<'_>,
         publish: &mut dyn FnMut(UpdateSnapshot),
     ) -> DriverReply {
+        self.oauth_configured = provision.client_id().is_some();
         if control.cancelled() {
             return DriverReply {
                 snapshot: self.capture(),
@@ -243,19 +254,23 @@ impl<
         let now_s = self.clock_start.elapsed().as_secs();
         match work {
             Work::Foreground(UpdateCommand::Connect) => {
-                let id = self.next_id();
-                self.last_auth_error = self
-                    .session
-                    .authorize(
-                        id,
-                        provision.client_id(),
-                        now_s,
-                        &mut GuardDevice {
-                            inner: &mut self.device,
-                            control,
-                        },
-                    )
-                    .err();
+                if let Some(client_id) = provision.client_id() {
+                    let id = self.next_id();
+                    self.last_auth_error = self
+                        .session
+                        .authorize(
+                            id,
+                            client_id,
+                            now_s,
+                            &mut GuardDevice {
+                                inner: &mut self.device,
+                                control,
+                            },
+                        )
+                        .err();
+                } else {
+                    self.last_auth_error = Some(AuthError::NotConfigured);
+                }
             }
             Work::AuthorizationPoll => {
                 let id = self.session.snapshot().operation_id;
@@ -401,7 +416,7 @@ impl<T: ReleaseTransport> ReleaseTransport for GuardReleases<'_, '_, T> {
         &mut self,
         page: u32,
         etag: Option<&str>,
-        bearer: &str,
+        bearer: Option<&str>,
         limit: usize,
     ) -> Result<CatalogReply, SourceError> {
         if self.control.cancelled() {
@@ -413,7 +428,7 @@ impl<T: ReleaseTransport> ReleaseTransport for GuardReleases<'_, '_, T> {
         }
         reply
     }
-    fn get_asset(&mut self, id: u64, bearer: &str) -> Result<AssetReply, SourceError> {
+    fn get_asset(&mut self, id: u64, bearer: Option<&str>) -> Result<AssetReply, SourceError> {
         if self.control.cancelled() {
             return Err(SourceError::Interrupted);
         }

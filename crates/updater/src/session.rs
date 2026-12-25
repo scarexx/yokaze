@@ -21,6 +21,7 @@ pub struct UpdateSession<V> {
     selected_identity: Option<ManifestIdentity>,
     staged: Option<StagedPackage>,
     local_logout: bool,
+    vault_loaded: bool,
 }
 
 impl<V: TokenVault> UpdateSession<V> {
@@ -39,17 +40,22 @@ impl<V: TokenVault> UpdateSession<V> {
             selected_identity: None,
             staged: None,
             local_logout: false,
+            vault_loaded: false,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_keys(&mut self, keys: Vec<(&'static str, [u8; 32])>) {
+        self.releases.set_test_keys(keys);
     }
     pub fn snapshot(&self) -> UpdateSnapshot {
         let mut s = self.snapshot.clone();
         let connected = self.token.is_some();
         let installing = s.state == UpdateState::Installing;
         s.actions = UpdateActions {
-            check: connected && !installing,
+            check: !installing,
             connect: !connected && self.flow.is_none() && !installing,
             disconnect: connected && !installing,
-            download: connected && self.candidate.is_some() && !installing,
+            download: self.candidate.is_some() && !installing,
             cancel: (self.flow.is_some() || self.staged.is_some()) && !installing,
             install: self.staged.is_some()
                 && matches!(s.state, UpdateState::Ready | UpdateState::DeferredVpn),
@@ -81,11 +87,8 @@ impl<V: TokenVault> UpdateSession<V> {
         self.releases.clear();
         self.clear_candidate();
         self.token = token;
-        self.snapshot.state = if self.token.is_some() {
-            UpdateState::NeverChecked
-        } else {
-            UpdateState::AuthRequired
-        };
+        self.vault_loaded = true;
+        self.snapshot.state = UpdateState::NeverChecked;
         Ok(())
     }
     pub fn configure(&mut self, operation_id: u64, settings: UpdateSettings) {
@@ -94,11 +97,7 @@ impl<V: TokenVault> UpdateSession<V> {
         }
         if self.snapshot.settings.channel != settings.channel {
             self.clear_candidate();
-            self.snapshot.state = if self.token.is_some() {
-                UpdateState::NeverChecked
-            } else {
-                UpdateState::AuthRequired
-            };
+            self.snapshot.state = UpdateState::NeverChecked;
         }
         self.snapshot.settings = settings;
     }
@@ -110,10 +109,11 @@ impl<V: TokenVault> UpdateSession<V> {
         self.clear_candidate();
         self.token = None;
         self.local_logout = true;
+        self.vault_loaded = true;
         self.releases.clear();
         self.snapshot.last_checked_unix = None;
         self.snapshot.username = None;
-        self.snapshot.state = UpdateState::AuthRequired;
+        self.snapshot.state = UpdateState::NeverChecked;
         self.vault.clear()
     }
     fn cancel_inner(&mut self) {
@@ -165,6 +165,7 @@ impl<V: TokenVault> UpdateSession<V> {
         self.snapshot.last_checked_unix = None;
         self.snapshot.username = None;
         self.local_logout = true;
+        self.vault_loaded = true;
         if self.token.take().is_some() {
             self.vault.clear()?;
         }
@@ -211,6 +212,7 @@ impl<V: TokenVault> UpdateSession<V> {
                     return Err(AuthError::Cancelled);
                 }
                 self.local_logout = false;
+                self.vault_loaded = true;
                 self.token = Some(token);
                 self.snapshot.state = UpdateState::NeverChecked;
                 Ok(())
@@ -225,19 +227,19 @@ impl<V: TokenVault> UpdateSession<V> {
     }
     pub(crate) fn ensure_credential(
         &mut self,
-        client_id: &str,
+        client_id: Option<&str>,
         transport: &mut impl DeviceTransport,
         now_unix: u64,
         may_commit: impl Fn() -> bool,
     ) -> Result<(), AuthError> {
-        if self.token.is_none() && !self.local_logout {
+        if self.token.is_none() && !self.local_logout && !self.vault_loaded {
             if !may_commit() {
                 return Err(AuthError::Cancelled);
             }
             self.load_credential(now_unix)?;
         }
         let Some(token) = self.token.as_ref() else {
-            return Err(AuthError::Expired);
+            return Ok(());
         };
         if !token.refresh_due(now_unix) {
             return token.bearer(now_unix).map(|_| ());
@@ -248,22 +250,35 @@ impl<V: TokenVault> UpdateSession<V> {
             }
             let _ = self.release_identity();
             self.clear_candidate();
-            return Err(AuthError::Expired);
+            self.snapshot.state = UpdateState::NeverChecked;
+            return Ok(());
+        };
+        let Some(client_id) = client_id else {
+            if token.bearer(now_unix).is_ok() {
+                return Ok(());
+            }
+            let _ = self.release_identity();
+            self.clear_candidate();
+            self.snapshot.state = UpdateState::NeverChecked;
+            return Ok(());
         };
         if !may_commit() {
             return Err(AuthError::Cancelled);
         }
         let reply = transport.request_refresh(client_id, refresh);
         // Any accepted refresh invalidates the previous pairing. Persist both
-        // new strings together, or clear them and require authorization again.
+        // new strings together; if refresh is expired/rejected, clear the stale
+        // token and fall back cleanly to anonymous public releases.
         let token = match reply {
             Ok(token) => token,
-            Err(error) => {
-                if !matches!(error, AuthError::Cancelled | AuthError::Network) {
-                    let _ = self.release_identity();
-                    self.clear_candidate();
-                }
+            Err(error @ (AuthError::Cancelled | AuthError::Network)) => {
                 return Err(error);
+            }
+            Err(_) => {
+                let _ = self.release_identity();
+                self.clear_candidate();
+                self.snapshot.state = UpdateState::NeverChecked;
+                return Ok(());
             }
         };
         self.releases.clear();
@@ -285,6 +300,7 @@ impl<V: TokenVault> UpdateSession<V> {
         }
         self.token = Some(token);
         self.local_logout = false;
+        self.vault_loaded = true;
         Ok(())
     }
 
@@ -306,46 +322,44 @@ impl<V: TokenVault> UpdateSession<V> {
         self.cancel_inner();
         self.clear_candidate();
         self.snapshot.state = UpdateState::Checking;
-        if self.snapshot.username.is_none() {
-            if let Some(token) = &self.token {
-                match self.releases.account_login(transport, token, now_unix) {
-                    Ok(name) => self.snapshot.username = name,
-                    Err(error @ (SourceError::AuthRequired | SourceError::Forbidden)) => {
-                        self.source_error(error);
-                        return Err(error);
-                    }
-                    // Metadata/release availability remains independently useful.
-                    Err(_) => {}
+        if self.snapshot.username.is_none()
+            && let Some(token) = &self.token
+        {
+            match self.releases.account_login(transport, token, now_unix) {
+                Ok(name) => self.snapshot.username = name,
+                Err(error @ (SourceError::AuthRequired | SourceError::Forbidden)) => {
+                    self.source_error(error);
+                    return Err(error);
                 }
+                // Metadata/release availability remains independently useful.
+                Err(_) => {}
             }
         }
-        let result = match &self.token {
-            Some(token) => self
-                .releases
-                .find(
-                    transport,
-                    token,
-                    now_unix,
-                    current,
-                    self.snapshot.settings.channel,
-                )
-                .and_then(|candidate| match candidate {
-                    Some(candidate) => {
-                        let valid = self.releases.prepare(
-                            transport,
-                            &candidate,
-                            token,
-                            now_unix,
-                            current,
-                            self.snapshot.settings.channel,
-                            kind,
-                        )?;
-                        Ok(Some((candidate, valid.identity())))
-                    }
-                    None => Ok(None),
-                }),
-            None => Err(SourceError::AuthRequired),
-        };
+        let token = self.token.as_ref();
+        let result = self
+            .releases
+            .find(
+                transport,
+                token,
+                now_unix,
+                current,
+                self.snapshot.settings.channel,
+            )
+            .and_then(|candidate| match candidate {
+                Some(candidate) => {
+                    let valid = self.releases.prepare(
+                        transport,
+                        &candidate,
+                        token,
+                        now_unix,
+                        current,
+                        self.snapshot.settings.channel,
+                        kind,
+                    )?;
+                    Ok(Some((candidate, valid.identity())))
+                }
+                None => Ok(None),
+            });
         match result {
             Ok(candidate) => {
                 self.snapshot.last_checked_unix = Some(now_unix);
@@ -389,7 +403,7 @@ impl<V: TokenVault> UpdateSession<V> {
         self.snapshot.total = None;
         self.snapshot.state = UpdateState::Verifying;
         let result = (|| {
-            let token = self.token.as_ref().ok_or(SourceError::AuthRequired)?;
+            let token = self.token.as_ref();
             let candidate = self.candidate.as_ref().ok_or(SourceError::WrongRelease)?;
             let package = self.releases.prepare(
                 transport,
@@ -503,11 +517,13 @@ impl<V: TokenVault> UpdateSession<V> {
             SourceError::AuthRequired | SourceError::Forbidden => {
                 self.clear_candidate();
                 self.releases.clear();
-                self.token = None;
-                self.local_logout = true;
-                // Do not recover a revoked bearer on the next launch. A
-                // protected-store failure does not reactivate this session.
-                let _ = self.vault.clear();
+                if self.token.take().is_some() {
+                    self.local_logout = true;
+                    self.vault_loaded = true;
+                    // Do not recover a revoked bearer on the next launch. A
+                    // protected-store failure does not reactivate this session.
+                    let _ = self.vault.clear();
+                }
                 self.snapshot.username = None;
                 UpdateState::AuthRequired
             }

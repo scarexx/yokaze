@@ -11,28 +11,42 @@ const APP_CLIENT_ID: Option<&str> = crate::provisioning::COMPILED_APP_CLIENT_ID;
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const MAX_DELAY: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Shipping grant. Constructed only from an independently provisioned App
-/// client ID and trusted verifier pins, never from a GUI request or a URL.
+/// Shipping grant. Constructed only from compile-time trusted verifier pins
+/// (with an optional GitHub App client ID for OAuth Device Flow), never from a
+/// GUI request or a URL.
 pub struct Provisioning {
-    client_id: &'static str,
+    client_id: Option<&'static str>,
 }
 impl Provisioning {
-    pub fn release() -> Option<Self> {
-        let client_id = APP_CLIENT_ID.filter(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })?;
-        crate::manifest::has_trusted_keys().then_some(Self { client_id })
+    fn build(has_keys: bool, raw_client_id: Option<&'static str>) -> Option<Self> {
+        if !has_keys {
+            return None;
+        }
+        let client_id = match raw_client_id {
+            Some(raw) => Some(crate::provisioning::parse_client_id(raw).ok()?),
+            None => None,
+        };
+        Some(Self { client_id })
     }
-    pub fn client_id(&self) -> &'static str {
+    pub fn release() -> Option<Self> {
+        Self::build(crate::manifest::has_trusted_keys(), APP_CLIENT_ID)
+    }
+    pub fn client_id(&self) -> Option<&'static str> {
         self.client_id
     }
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
         Self {
-            client_id: "fixture_only_non_network",
+            client_id: Some("fixture_only_non_network"),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_anonymous() -> Self {
+        Self { client_id: None }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_build(has_keys: bool, raw_client_id: Option<&'static str>) -> Option<Self> {
+        Self::build(has_keys, raw_client_id)
     }
 }
 
