@@ -14,7 +14,7 @@ body:
     attributes:
       label: Yokaze version / Версия Yokaze
       description: Version shown in Settings or the downloaded release tag.
-      placeholder: "e.g. 0.2.0-rc.5"
+      placeholder: "e.g. 0.2.0-rc.6"
     validations:
       required: true
 
