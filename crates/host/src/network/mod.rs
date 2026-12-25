@@ -1706,14 +1706,10 @@ impl NetworkLifecycle {
             return;
         };
         let failures = core.recent_flow_failures(32);
-        let Some((group, active_node)) = live.primary_select_node(self.config.selector.as_deref())
-        else {
-            self.failover.observe(None, &failures, now);
+        let active_nodes = live.active_select_nodes(self.config.selector.as_deref());
+        let Some(failing_node) = self.failover.observe_active(&active_nodes, &failures, now) else {
             return;
         };
-        if !self.failover.observe(Some(&active_node), &failures, now) {
-            return;
-        }
         if !self.failover_probe.is_empty() {
             return;
         }
@@ -1726,16 +1722,20 @@ impl NetworkLifecycle {
             self.failover.enter_cooldown(now, &failures);
             return;
         };
-        let candidates =
-            live.failover_candidates(&group, &active_node, failover::MAX_PROBE_CANDIDATES);
-        if candidates.is_empty() {
+        let groups = live.select_groups_for_node(&failing_node, self.config.selector.as_deref());
+        let selected_group = groups.into_iter().find_map(|group| {
+            let candidates =
+                live.failover_candidates(&group, &failing_node, failover::MAX_PROBE_CANDIDATES);
+            (!candidates.is_empty()).then_some((group, candidates))
+        });
+        let Some((group, candidates)) = selected_group else {
             self.failover.enter_cooldown(now, &failures);
             write_service_log(
                 "auto_failover",
-                &format!("skipped group={group} from={active_node} reason=no_backup_candidates"),
+                &format!("skipped node={failing_node} reason=no_backup_candidates"),
             );
             return;
-        }
+        };
         self.failover.mark_probe_started();
         let session = self.session;
         let live = live.clone();
@@ -1761,7 +1761,7 @@ impl NetworkLifecycle {
             failover::FailoverProbeOutcome {
                 session,
                 group,
-                from_node: active_node,
+                from_node: failing_node,
                 selected,
                 probed_count,
             }
@@ -1800,10 +1800,7 @@ impl NetworkLifecycle {
         let Some(live) = self.live.as_ref() else {
             return false;
         };
-        if live
-            .primary_select_node(self.config.selector.as_deref())
-            .as_ref()
-            != Some(&(outcome.group.clone(), outcome.from_node.clone()))
+        if live.resolve_target(&outcome.group, false).as_deref() != Some(outcome.from_node.as_str())
         {
             return false;
         }
@@ -1827,10 +1824,29 @@ impl NetworkLifecycle {
         {
             return false;
         }
-        let affected_groups = live.dependent_groups(&outcome.group);
+        let mut affected_groups = live.dependent_groups(&outcome.group);
         if live.select(&outcome.group, &candidate.member).is_err() {
             self.failover.enter_cooldown(now, &snapshot);
             return false;
+        }
+        // Migrate any sibling root select groups stuck on the exact same failing exit node
+        // onto the verified replacement node without breaking nested group indirection.
+        let mut switched_groups = vec![outcome.group.clone()];
+        let sibling_roots =
+            live.select_groups_for_node(&outcome.from_node, self.config.selector.as_deref());
+        for sibling in sibling_roots {
+            if sibling == outcome.group {
+                continue;
+            }
+            if let Some(sibling_member) = live.select_member_for_node(&sibling, &resolved_node)
+                && live.select(&sibling, &sibling_member).is_ok()
+            {
+                affected_groups.extend(live.dependent_groups(&sibling));
+                if self.config.selector.as_deref() == Some(sibling.as_str()) {
+                    self.selected = Some(sibling_member);
+                }
+                switched_groups.push(sibling);
+            }
         }
         self.primary_checks.abort_all();
         self.primary_result = None;
@@ -1847,8 +1863,8 @@ impl NetworkLifecycle {
         write_service_log(
             "auto_failover",
             &format!(
-                "switched group={} from={} to={} member={} delay_ms={:?} closed={closed}",
-                outcome.group,
+                "switched groups={} from={} to={} member={} delay_ms={:?} closed={closed}",
+                switched_groups.join(","),
                 outcome.from_node,
                 resolved_node,
                 candidate.member,

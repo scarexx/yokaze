@@ -1,13 +1,13 @@
 //! Hysteresis-protected live node auto-failover (`NET-05`).
 //!
 //! Observes bounded [`FlowFailureRecord`] snapshots from `xray-core-rs`, counts
-//! only failures belonging to the currently active primary proxy outbound inside
-//! a sliding 30-second window, and requests non-blocking backup verification
-//! once the failure threshold is crossed.
+//! failures per active proxy outbound across user-selectable (`select`) groups
+//! inside a sliding 30-second window, and requests non-blocking backup
+//! verification once the failure threshold is crossed.
 //!
 //! Safety invariants:
 //! - Single spikes or fewer than 4 failures within 30s never trigger failover.
-//! - Failures on `DIRECT`, `REJECT`, or non-primary outbounds never trigger failover.
+//! - Failures on `DIRECT`, `REJECT`, or inactive outbounds never trigger failover.
 //! - A 60-second cooldown suppresses flapping after any automatic switch or
 //!   all-candidates-failed probe pass.
 //! - Manual switches, reconnects, and disconnects reset tracking immediately and
@@ -15,7 +15,7 @@
 //! - Auto-failover never falls back to `DIRECT` or `REJECT`.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -45,9 +45,8 @@ pub(crate) struct FailoverTracker {
     window: Duration,
     threshold: usize,
     cooldown: Duration,
-    tracked_node: Option<String>,
     last_snapshot: Vec<FlowFailureRecord>,
-    recent_primary_failures: VecDeque<Instant>,
+    recent_failures_by_node: BTreeMap<String, VecDeque<Instant>>,
     cooldown_until: Option<Instant>,
     in_flight: bool,
 }
@@ -64,9 +63,8 @@ impl FailoverTracker {
             window: FAILOVER_WINDOW,
             threshold: FAILOVER_THRESHOLD,
             cooldown: FAILOVER_COOLDOWN,
-            tracked_node: None,
             last_snapshot: Vec::new(),
-            recent_primary_failures: VecDeque::new(),
+            recent_failures_by_node: BTreeMap::new(),
             cooldown_until: None,
             in_flight: false,
         }
@@ -81,61 +79,85 @@ impl FailoverTracker {
     /// Ingests the latest chronological slice from `core.recent_flow_failures(32)`
     /// and returns `true` when the active primary proxy node has reached the
     /// failure threshold and is eligible to start a backup probe pass.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn observe(
         &mut self,
         active_primary: Option<&str>,
         recent_failures: &[FlowFailureRecord],
         now: Instant,
     ) -> bool {
+        let active: Vec<String> = active_primary.map(str::to_owned).into_iter().collect();
+        self.observe_active(&active, recent_failures, now).is_some()
+    }
+
+    /// Ingests the latest chronological slice from `core.recent_flow_failures(32)`
+    /// across all currently active `select`-group proxy exit nodes (priority-ordered)
+    /// and returns the first active proxy node that crossed the failure threshold.
+    pub(crate) fn observe_active(
+        &mut self,
+        active_nodes: &[String],
+        recent_failures: &[FlowFailureRecord],
+        now: Instant,
+    ) -> Option<String> {
         let overlap = suffix_prefix_overlap(&self.last_snapshot, recent_failures);
         let new_records = &recent_failures[overlap..];
         self.last_snapshot.clear();
         self.last_snapshot.extend_from_slice(recent_failures);
 
-        let active =
-            active_primary.filter(|name| !name.is_empty() && !Self::is_non_proxy_outbound(name));
-        if self.tracked_node.as_deref() != active {
-            self.tracked_node = active.map(str::to_owned);
-            self.recent_primary_failures.clear();
-        }
+        let eligible: Vec<&str> = active_nodes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.is_empty() && !Self::is_non_proxy_outbound(name))
+            .collect();
+        let eligible_set: BTreeSet<&str> = eligible.iter().copied().collect();
+        self.recent_failures_by_node
+            .retain(|node, _| eligible_set.contains(node.as_str()));
 
-        while let Some(&front) = self.recent_primary_failures.front() {
-            if now.saturating_duration_since(front) > self.window {
-                self.recent_primary_failures.pop_front();
-            } else {
-                break;
+        for stamps in self.recent_failures_by_node.values_mut() {
+            while let Some(&front) = stamps.front() {
+                if now.saturating_duration_since(front) > self.window {
+                    stamps.pop_front();
+                } else {
+                    break;
+                }
             }
         }
+        self.recent_failures_by_node
+            .retain(|_, stamps| !stamps.is_empty());
 
         if let Some(until) = self.cooldown_until {
             if now < until {
-                self.recent_primary_failures.clear();
-                return false;
+                self.recent_failures_by_node.clear();
+                return None;
             }
             self.cooldown_until = None;
         }
 
-        if self.in_flight {
-            return false;
+        if self.in_flight || eligible.is_empty() {
+            return None;
         }
-
-        let Some(primary) = active else {
-            return false;
-        };
 
         for record in new_records {
             let Some(cleaned) = tun_policy::clean_outbound_tag(record.outbound_tag.clone()) else {
                 continue;
             };
-            if Self::is_non_proxy_outbound(&cleaned) {
+            if Self::is_non_proxy_outbound(&cleaned) || !eligible_set.contains(cleaned.as_str()) {
                 continue;
             }
-            if cleaned == primary {
-                self.recent_primary_failures.push_back(now);
-            }
+            self.recent_failures_by_node
+                .entry(cleaned)
+                .or_default()
+                .push_back(now);
         }
 
-        self.recent_primary_failures.len() >= self.threshold
+        eligible
+            .into_iter()
+            .find(|node| {
+                self.recent_failures_by_node
+                    .get(*node)
+                    .is_some_and(|stamps| stamps.len() >= self.threshold)
+            })
+            .map(str::to_owned)
     }
 
     pub(crate) fn mark_probe_started(&mut self) {
@@ -148,7 +170,7 @@ impl FailoverTracker {
 
     pub(crate) fn enter_cooldown(&mut self, now: Instant, snapshot: &[FlowFailureRecord]) {
         self.in_flight = false;
-        self.recent_primary_failures.clear();
+        self.recent_failures_by_node.clear();
         self.cooldown_until = Some(now + self.cooldown);
         self.last_snapshot.clear();
         self.last_snapshot.extend_from_slice(snapshot);
@@ -157,12 +179,11 @@ impl FailoverTracker {
     pub(crate) fn on_auto_failover_committed(
         &mut self,
         now: Instant,
-        new_primary: &str,
+        _new_primary: &str,
         snapshot: &[FlowFailureRecord],
     ) {
         self.in_flight = false;
-        self.tracked_node = Some(new_primary.to_owned());
-        self.recent_primary_failures.clear();
+        self.recent_failures_by_node.clear();
         self.cooldown_until = Some(now + self.cooldown);
         self.last_snapshot.clear();
         self.last_snapshot.extend_from_slice(snapshot);
@@ -170,8 +191,7 @@ impl FailoverTracker {
 
     pub(crate) fn reset_on_manual_switch(&mut self, snapshot: &[FlowFailureRecord]) {
         self.in_flight = false;
-        self.tracked_node = None;
-        self.recent_primary_failures.clear();
+        self.recent_failures_by_node.clear();
         self.cooldown_until = None;
         self.last_snapshot.clear();
         self.last_snapshot.extend_from_slice(snapshot);
@@ -179,15 +199,18 @@ impl FailoverTracker {
 
     pub(crate) fn reset_session(&mut self) {
         self.in_flight = false;
-        self.tracked_node = None;
-        self.recent_primary_failures.clear();
+        self.recent_failures_by_node.clear();
         self.cooldown_until = None;
         self.last_snapshot.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn recent_failure_count(&self) -> usize {
-        self.recent_primary_failures.len()
+        self.recent_failures_by_node
+            .values()
+            .map(VecDeque::len)
+            .max()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -682,5 +705,108 @@ rules:
                 .is_some()
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_primary_active_select_group_node_triggers_failover_and_switches_root_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_profile = dir.path().join("proxy.json");
+        let remnawave_profile = dir.path().join("remnawave.yaml");
+        std::fs::write(
+            &proxy_profile,
+            r#"{"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":0,"tag":"http"}],"outbounds":[{"protocol":"freedom","tag":"default"}]}"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(
+            &remnawave_profile,
+            format!(
+                r#"
+proxies:
+  - {{name: RU-01, type: vless, server: 127.0.0.1, port: 19201, uuid: {id}, udp: true}}
+  - {{name: NL-MAIN, type: vless, server: 127.0.0.1, port: 19202, uuid: {id}, udp: true}}
+  - {{name: NL-BACKUP, type: vless, server: 127.0.0.1, port: 19203, uuid: {id}, udp: true}}
+proxy-groups:
+  - {{name: PROXY, type: select, proxies: [RU-01, NL-MAIN, NL-BACKUP]}}
+  - {{name: BLOCKED, type: select, proxies: [NL-MAIN, NL-BACKUP, DIRECT]}}
+  - {{name: OTHER, type: select, proxies: [NL-MAIN, NL-BACKUP, DIRECT]}}
+  - {{name: TELEGRAM, type: select, proxies: [BLOCKED, NL-MAIN, NL-BACKUP, DIRECT]}}
+  - {{name: CHATGPT, type: select, proxies: [NL-BACKUP, NL-MAIN]}}
+rules:
+  - MATCH,OTHER
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut manager = NetworkLifecycle::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": {"mode": "system_proxy"},
+                "core_profile": proxy_profile,
+                "selector": "PROXY",
+                "health_url": "http://127.0.0.1:80/generate_204",
+                "remnawave": {"profile": remnawave_profile},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manager.connect(None).await.unwrap();
+
+        let live = manager.live.as_ref().unwrap();
+        // PROXY is on healthy RU-01, while BLOCKED/OTHER/TELEGRAM resolve to failing NL-MAIN.
+        let active_nodes = live.active_select_nodes(Some("PROXY"));
+        assert_eq!(active_nodes, vec!["RU-01", "NL-MAIN", "NL-BACKUP"]);
+
+        let mut tracker = FailoverTracker::new();
+        let t0 = Instant::now();
+        let failures = vec![
+            failure(500, Some("yokaze-node:NL-MAIN"), 443),
+            failure(501, Some("yokaze-node:NL-MAIN"), 443),
+            failure(502, Some("yokaze-node:NL-MAIN"), 80),
+            failure(503, Some("yokaze-node:NL-MAIN"), 443),
+        ];
+        assert_eq!(
+            tracker.observe_active(&active_nodes, &failures, t0),
+            Some("NL-MAIN".into())
+        );
+
+        // Root select groups for NL-MAIN are BLOCKED and OTHER (not child TELEGRAM which delegates to BLOCKED).
+        let roots = live.select_groups_for_node("NL-MAIN", Some("PROXY"));
+        assert_eq!(roots, vec!["BLOCKED", "OTHER"]);
+
+        let outcome = FailoverProbeOutcome {
+            session: manager.session,
+            group: "BLOCKED".into(),
+            from_node: "NL-MAIN".into(),
+            selected: Some(FailoverCandidate {
+                member: "NL-BACKUP".into(),
+                node: "NL-BACKUP".into(),
+                delay_ms: Some(32),
+            }),
+            probed_count: 1,
+        };
+        assert!(manager.apply_failover_outcome(outcome, t0 + Duration::from_secs(1)));
+
+        let live = manager.live.as_ref().unwrap();
+        // Both root groups switched to NL-BACKUP, child TELEGRAM followed automatically, PROXY stayed on RU-01.
+        assert_eq!(
+            live.resolve_target("BLOCKED", false).as_deref(),
+            Some("NL-BACKUP")
+        );
+        assert_eq!(
+            live.resolve_target("OTHER", false).as_deref(),
+            Some("NL-BACKUP")
+        );
+        assert_eq!(
+            live.resolve_target("TELEGRAM", false).as_deref(),
+            Some("NL-BACKUP")
+        );
+        assert_eq!(
+            live.resolve_target("PROXY", false).as_deref(),
+            Some("RU-01")
+        );
+        assert_eq!(manager.counts.switches, 1);
+
+        manager.disconnect().await.unwrap();
     }
 }
