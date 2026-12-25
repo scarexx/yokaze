@@ -156,12 +156,18 @@ const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Duration without inbound socket progress while an HTTP/2 connection has
 /// active in-flight stream work before firing a rapid stall-probe PING.
-pub const STALL_PROBE_IDLE: Duration = Duration::from_secs(4);
+///
+/// Kept at 8s so heavy multiplexed uploads and brief 1–3s WAN packet-loss
+/// spikes do not trigger unnecessary probes on healthy carriers while real
+/// ISP/DPI mid-stream blackholes are still evicted far faster than TCP RTO
+/// or idle keepalive.
+pub const STALL_PROBE_IDLE: Duration = Duration::from_secs(8);
 
-/// Tight PING ACK timeout for an active in-flight stall probe. Exceeding this
+/// PING ACK timeout for an active in-flight stall probe. Exceeding this
 /// marks the connection unhealthy and tears it down immediately instead of
-/// hanging behind idle keepalive timings (e.g. ISP/DPI 16 KiB blackholes).
-pub const STALL_PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// hanging behind idle keepalive timings (e.g. ISP/DPI 16 KiB blackholes),
+/// while giving 6s of headroom for queued PINGs during bulk uploads.
+pub const STALL_PING_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Upper bound on backoff between consecutive stall probes when a live peer
 /// keeps answering PINGs on a legitimately quiet long-lived stream.
@@ -2258,5 +2264,15 @@ mod tests {
             .is_stale_connection_before_request_commit(&client)
         );
         assert!(!H2Error::RequestBodyReset.is_stale_connection_before_request_commit(&client));
+    }
+
+    #[test]
+    fn default_stall_watchdog_config_matches_tuned_thresholds() {
+        let cfg = H2StallWatchdogConfig::default();
+        assert_eq!(cfg.probe_idle, Duration::from_secs(8));
+        assert_eq!(cfg.ping_timeout, Duration::from_secs(6));
+        assert_eq!(cfg.probe_idle, STALL_PROBE_IDLE);
+        assert_eq!(cfg.ping_timeout, STALL_PING_TIMEOUT);
+        assert!(cfg.ping_timeout < PING_TIMEOUT);
     }
 }
