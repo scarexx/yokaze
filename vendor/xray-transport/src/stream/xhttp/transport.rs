@@ -1016,9 +1016,20 @@ impl XhttpTransport {
                 let (checkout, upload, pending) = self
                     .start_h2_streaming_with_retry(&client, dial.stream()?, &prepared)
                     .await?;
+                let h2_client = checkout.client.clone();
+                let lifecycle = Arc::clone(&checkout.activity.lifecycle);
                 let opening: OpenReadFuture = Box::pin(async move {
-                    let response = pending.open().await?;
-                    Ok(h2_response_reader(response, auto_gzip))
+                    match pending.open().await {
+                        Ok(response) => Ok(h2_response_reader(response, auto_gzip)),
+                        Err(error) => {
+                            if !h2_client.is_live()
+                                || error.is_stale_connection_before_response(&h2_client)
+                            {
+                                lifecycle.retire();
+                            }
+                            Err(XhttpTransportError::Http2(error))
+                        }
+                    }
                 });
                 (
                     Box::new(upload) as BoxedWrite,
@@ -1106,6 +1117,7 @@ impl XhttpTransport {
                     .start_h2_streaming_with_retry(&client, Arc::clone(&h2_dial), &prepared)
                     .await?;
                 let monitor_h2 = checkout.client.clone();
+                let monitor_lifecycle = Arc::clone(&checkout.activity.lifecycle);
                 let monitor_failure = Arc::clone(&failure);
                 let monitor = tokio::spawn(async move {
                     let _activity = checkout.activity;
@@ -1125,6 +1137,15 @@ impl XhttpTransport {
                             }
                         }
                         Err(error) => {
+                            if !monitor_h2.is_live()
+                                || matches!(
+                                    &error,
+                                    XhttpTransportError::Http2(h2_err)
+                                        if h2_err.is_stale_connection_before_response(&monitor_h2)
+                                )
+                            {
+                                monitor_lifecycle.retire();
+                            }
                             if error.retires_client() {
                                 monitor_client.mark_closed();
                             }
@@ -1249,12 +1270,44 @@ impl XhttpTransport {
                 (opening, Vec::new())
             }
             XhttpHttpVersion::Http2 => {
+                let h2_dial = dial.stream()?;
                 let (checkout, pending) = self
-                    .start_h2_download_with_retry(client, dial.stream()?, &prepared)
+                    .start_h2_download_with_retry(client, Arc::clone(&h2_dial), &prepared)
                     .await?;
+                let was_pooled = checkout.was_pooled;
+                let h2_client = checkout.client.clone();
+                let lifecycle = Arc::clone(&checkout.activity.lifecycle);
+                let retry_client = Arc::clone(client);
+                let retry_endpoint = self.endpoint.clone();
                 let opening: OpenReadFuture = Box::pin(async move {
-                    let response = pending.open().await?;
-                    Ok(h2_response_reader(response, auto_gzip))
+                    match pending.open().await {
+                        Ok(response) => Ok(h2_response_reader(response, auto_gzip)),
+                        Err(error)
+                            if was_pooled
+                                && error.is_stale_connection_before_response(&h2_client) =>
+                        {
+                            lifecycle.retire();
+                            let _ = retry_client.prewarm_h2(Arc::clone(&h2_dial)).await;
+                            let checkout2 = retry_client.h2_client(h2_dial).await?;
+                            let request = h2_request(&prepared.request, &retry_endpoint, None)?;
+                            let pending2 =
+                                checkout2.client.start_fixed(request, Bytes::new()).await?;
+                            let response = pending2.open().await?;
+                            let reader = h2_response_reader(response, auto_gzip);
+                            Ok(Box::new(LeasedRead {
+                                inner: reader,
+                                _lease: checkout2.activity,
+                            }) as BoxedRead)
+                        }
+                        Err(error) => {
+                            if !h2_client.is_live()
+                                || error.is_stale_connection_before_response(&h2_client)
+                            {
+                                lifecycle.retire();
+                            }
+                            Err(XhttpTransportError::Http2(error))
+                        }
+                    }
                 });
                 (opening, vec![checkout.activity])
             }
@@ -1539,60 +1592,220 @@ impl XhttpTransport {
         mut prepared: PreparedRequest,
         uploaded: oneshot::Sender<Result<(), StoredFailure>>,
     ) -> Result<(), XhttpTransportError> {
-        let body = take_fixed_packet_body(&mut prepared.request)?;
+        let mut body = take_fixed_packet_body(&mut prepared.request)?;
         let auto_gzip = prepared.auto_gzip;
-        let exchange = async {
-            let mut retried_goaway = false;
-            loop {
-                let checkout = client.h2_client(Arc::clone(&dial)).await?;
-                let request = h2_request(&prepared.request, &self.endpoint, Some(body.len()))?;
-                // Go's HTTP/2 client ends a bodyless request on its HEADERS
-                // frame; header/cookie data placement has no body at all.
-                let opened = if body.is_empty() {
-                    checkout
-                        .client
-                        .start_fixed(request, Bytes::new())
-                        .await
-                        .map(|pending| (None, pending))
-                } else {
-                    checkout
-                        .client
-                        .start_streaming(request)
-                        .await
-                        .map(|(upload, pending)| (Some(upload), pending))
-                };
-                match opened {
-                    Ok((upload, pending)) => return Ok((checkout, upload, pending)),
+        let mut retried_stale = false;
+        let mut uploaded = Some(uploaded);
+        loop {
+            let checkout = match client.h2_client(Arc::clone(&dial)).await {
+                Ok(checkout) => checkout,
+                Err(error) => {
+                    if let Some(sender) = uploaded.take() {
+                        let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                    }
+                    return Err(error);
+                }
+            };
+            let request = match h2_request(&prepared.request, &self.endpoint, Some(body.len())) {
+                Ok(request) => request,
+                Err(error) => {
+                    if let Some(sender) = uploaded.take() {
+                        let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                    }
+                    return Err(error);
+                }
+            };
+            // Go's HTTP/2 client ends a bodyless request on its HEADERS
+            // frame; header/cookie data placement has no body at all.
+            let opened = if body.is_empty() {
+                checkout
+                    .client
+                    .start_fixed(request, Bytes::new())
+                    .await
+                    .map(|pending| (None, pending))
+            } else {
+                checkout
+                    .client
+                    .start_streaming(request)
+                    .await
+                    .map(|(upload, pending)| (Some(upload), pending))
+            };
+            let (upload, pending) = match opened {
+                Ok(pair) => pair,
+                Err(error)
+                    if !retried_stale
+                        && checkout.was_pooled
+                        && error.is_stale_connection_before_request_commit(&checkout.client) =>
+                {
+                    client
+                        .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
+                        .await;
+                    retried_stale = true;
+                    continue;
+                }
+                Err(error) => {
+                    if !checkout.client.is_live() {
+                        checkout.retire();
+                    }
+                    let error = XhttpTransportError::Http2(error);
+                    if let Some(sender) = uploaded.take() {
+                        let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                    }
+                    return Err(error);
+                }
+            };
+
+            let h2_client = checkout.client.clone();
+            let was_pooled = checkout.was_pooled;
+            let Some(mut upload) = upload else {
+                match pending.open().await {
+                    Ok(response) => {
+                        drop(prepared);
+                        if let Some(sender) = uploaded.take() {
+                            let _ = sender.send(Ok(()));
+                        }
+                        let _activity = checkout.activity;
+                        let result = drain_h2_response(response, auto_gzip).await;
+                        if result.is_ok()
+                            && !h2_client.is_live()
+                            && !client.is_closed()
+                            && client.has_active_usage()
+                        {
+                            let _ = client.prewarm_h2(dial).await;
+                        }
+                        return result;
+                    }
                     Err(error)
-                        if !retried_goaway
-                            && checkout.was_pooled
-                            && error.is_remote_goaway_before_request_commit() =>
+                        if !retried_stale
+                            && was_pooled
+                            && error.is_stale_connection_before_response(&h2_client) =>
                     {
                         client
                             .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
                             .await;
-                        retried_goaway = true;
+                        retried_stale = true;
+                        continue;
                     }
-                    Err(error) => return Err(XhttpTransportError::Http2(error)),
+                    Err(error) => {
+                        if !h2_client.is_live()
+                            || error.is_stale_connection_before_response(&h2_client)
+                        {
+                            checkout.retire();
+                        }
+                        let error = XhttpTransportError::Http2(error);
+                        if let Some(sender) = uploaded.take() {
+                            let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                        }
+                        return Err(error);
+                    }
+                }
+            };
+
+            let attempt_body = if !retried_stale && was_pooled {
+                body.clone()
+            } else {
+                std::mem::take(&mut body)
+            };
+            let mut upload_future = Box::pin(async move {
+                upload
+                    .send_owned(attempt_body)
+                    .await
+                    .map_err(XhttpTransportError::Http2)
+            });
+            let mut response_future = Box::pin(pending.open());
+            let mut response = None;
+            let mut retry_attempt = false;
+
+            loop {
+                tokio::select! {
+                    upload_result = &mut upload_future => {
+                        match upload_result {
+                            Ok(()) => {
+                                if let Some(sender) = uploaded.take() {
+                                    let _ = sender.send(Ok(()));
+                                }
+                                break;
+                            }
+                            Err(error) => {
+                                let stale_before_ack = !retried_stale
+                                    && was_pooled
+                                    && uploaded.is_some()
+                                    && matches!(
+                                        &error,
+                                        XhttpTransportError::Http2(h2_err)
+                                            if h2_err.is_stale_connection_before_response(&h2_client)
+                                                || !h2_client.is_live()
+                                    );
+                                if stale_before_ack {
+                                    retry_attempt = true;
+                                    break;
+                                }
+                                if !h2_client.is_live() {
+                                    checkout.retire();
+                                }
+                                if let Some(sender) = uploaded.take() {
+                                    let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    response_result = &mut response_future, if response.is_none() => {
+                        match response_result {
+                            Ok(body) => response = Some(body),
+                            Err(error) => {
+                                let stale_before_ack = !retried_stale
+                                    && was_pooled
+                                    && uploaded.is_some()
+                                    && error.is_stale_connection_before_response(&h2_client);
+                                if stale_before_ack {
+                                    retry_attempt = true;
+                                    break;
+                                }
+                                if !h2_client.is_live()
+                                    || error.is_stale_connection_before_response(&h2_client)
+                                {
+                                    checkout.retire();
+                                }
+                                let error = XhttpTransportError::Http2(error);
+                                if let Some(sender) = uploaded.take() {
+                                    let _ = sender.send(Err(StoredFailure::from_error(&error)));
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        .await;
-        let (checkout, upload, pending) = match exchange {
-            Ok(exchange) => exchange,
-            Err(error) => {
-                let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                return Err(error);
+            drop(upload_future);
+
+            if retry_attempt {
+                drop(response_future);
+                client
+                    .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
+                    .await;
+                retried_stale = true;
+                continue;
             }
-        };
-        // Headers and any header/cookie padding in `prepared` are no longer
-        // needed once the request head has been handed to H2.
-        drop(prepared);
-        let h2_client = checkout.client.clone();
-        let _activity = checkout.activity;
-        let Some(mut upload) = upload else {
-            let _ = uploaded.send(Ok(()));
-            let response = pending.open().await?;
+
+            // Headers and any header/cookie padding in `prepared` are no longer
+            // needed once the request body and/or response head succeeded.
+            drop(prepared);
+            let _activity = checkout.activity;
+            let response = match response {
+                Some(response) => response,
+                None => match response_future.await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if !h2_client.is_live()
+                            || error.is_stale_connection_before_response(&h2_client)
+                        {
+                            _activity.lifecycle.retire();
+                        }
+                        return Err(XhttpTransportError::Http2(error));
+                    }
+                },
+            };
             let result = drain_h2_response(response, auto_gzip).await;
             if result.is_ok()
                 && !h2_client.is_live()
@@ -1602,65 +1815,7 @@ impl XhttpTransport {
                 let _ = client.prewarm_h2(dial).await;
             }
             return result;
-        };
-
-        let mut uploaded = Some(uploaded);
-        let mut upload_future = Box::pin(async move {
-            upload
-                .send_owned(body)
-                .await
-                .map_err(XhttpTransportError::Http2)
-        });
-        let mut response_future = Box::pin(pending.open());
-        let mut response = None;
-
-        loop {
-            tokio::select! {
-                upload_result = &mut upload_future => {
-                    match upload_result {
-                        Ok(()) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Ok(()));
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-                response_result = &mut response_future, if response.is_none() => {
-                    match response_result {
-                        Ok(body) => response = Some(body),
-                        Err(error) => {
-                            let error = XhttpTransportError::Http2(error);
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-            }
         }
-        drop(upload_future);
-
-        let response = match response {
-            Some(response) => response,
-            None => response_future.await?,
-        };
-        let result = drain_h2_response(response, auto_gzip).await;
-        if result.is_ok()
-            && !h2_client.is_live()
-            && !client.is_closed()
-            && client.has_active_usage()
-        {
-            let _ = client.prewarm_h2(dial).await;
-        }
-        result
     }
 
     async fn send_h3_packet(
@@ -1774,23 +1929,28 @@ impl XhttpTransport {
         dial: XhttpDial,
         prepared: &PreparedRequest,
     ) -> Result<(H2Checkout, H2Upload, H2PendingResponse), XhttpTransportError> {
-        let mut retried_goaway = false;
+        let mut retried_stale = false;
         loop {
             let checkout = client.h2_client(Arc::clone(&dial)).await?;
             let request = h2_request(&prepared.request, &self.endpoint, None)?;
             match checkout.client.start_streaming(request).await {
                 Ok((upload, pending)) => return Ok((checkout, upload, pending)),
                 Err(error)
-                    if !retried_goaway
+                    if !retried_stale
                         && checkout.was_pooled
-                        && error.is_remote_goaway_before_request_commit() =>
+                        && error.is_stale_connection_before_request_commit(&checkout.client) =>
                 {
                     client
                         .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
                         .await;
-                    retried_goaway = true;
+                    retried_stale = true;
                 }
-                Err(error) => return Err(XhttpTransportError::Http2(error)),
+                Err(error) => {
+                    if !checkout.client.is_live() {
+                        checkout.retire();
+                    }
+                    return Err(XhttpTransportError::Http2(error));
+                }
             }
         }
     }
@@ -1801,23 +1961,28 @@ impl XhttpTransport {
         dial: XhttpDial,
         prepared: &PreparedRequest,
     ) -> Result<(H2Checkout, H2PendingResponse), XhttpTransportError> {
-        let mut retried_goaway = false;
+        let mut retried_stale = false;
         loop {
             let checkout = client.h2_client(Arc::clone(&dial)).await?;
             let request = h2_request(&prepared.request, &self.endpoint, None)?;
             match checkout.client.start_fixed(request, Bytes::new()).await {
                 Ok(pending) => return Ok((checkout, pending)),
                 Err(error)
-                    if !retried_goaway
+                    if !retried_stale
                         && checkout.was_pooled
-                        && error.is_remote_goaway_before_request_commit() =>
+                        && error.is_stale_connection_before_request_commit(&checkout.client) =>
                 {
                     client
                         .retire_h2_and_prewarm(&checkout, Arc::clone(&dial))
                         .await;
-                    retried_goaway = true;
+                    retried_stale = true;
                 }
-                Err(error) => return Err(XhttpTransportError::Http2(error)),
+                Err(error) => {
+                    if !checkout.client.is_live() {
+                        checkout.retire();
+                    }
+                    return Err(XhttpTransportError::Http2(error));
+                }
             }
         }
     }
@@ -3281,6 +3446,21 @@ struct ConnectionActivityLease {
     lifecycle: Arc<ConnectionLifecycle>,
 }
 
+struct LeasedRead {
+    inner: BoxedRead,
+    _lease: ConnectionActivityLease,
+}
+
+impl AsyncRead for LeasedRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
 impl Drop for ConnectionActivityLease {
     fn drop(&mut self) {
         if self.lifecycle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -4400,6 +4580,113 @@ mod xmux_reservation_tests {
         assert_eq!(tail, b"part2");
 
         drop((stream1, stream2));
+        for task in lock_unpoisoned(&server_tasks).drain(..) {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_abrupt_drop_on_pooled_connection_retries_once_on_fresh_dial() {
+        let config = XhttpConfig::normalize(super::super::config::XhttpConfigInput {
+            mode: super::super::config::XhttpModeSelection::PacketUp,
+            ..super::super::config::XhttpConfigInput::default()
+        })
+        .expect("packet-up config");
+        let endpoint = XhttpEndpoint::new(super::super::config::XhttpScheme::Https, "example.test")
+            .expect("endpoint");
+        let transport = XhttpTransport::new(
+            config,
+            endpoint,
+            XhttpHttpVersion::Http2,
+            XhttpXmuxPolicy {
+                max_connections: XhttpRange::exact(1),
+                ..XhttpXmuxPolicy::default()
+            },
+        )
+        .expect("transport");
+
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let kill_rx = Arc::new(AsyncMutex::new(Some(kill_rx)));
+        let server_tasks = Arc::new(StdMutex::new(Vec::<JoinHandle<()>>::new()));
+
+        let dial_count_ref = Arc::clone(&dial_count);
+        let kill_rx_ref = Arc::clone(&kill_rx);
+        let server_tasks_ref = Arc::clone(&server_tasks);
+        let dial: XhttpDial = Arc::new(move || {
+            let n = dial_count_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let kill_rx = Arc::clone(&kill_rx_ref);
+            let server_tasks = Arc::clone(&server_tasks_ref);
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let task = tokio::spawn(async move {
+                    let mut conn = h2::server::handshake(server_io).await.unwrap();
+                    if n == 1 {
+                        // Serve GET downlink for stream 1.
+                        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(Bytes::from_static(b"first"), true).unwrap();
+                        // Keep driving `conn` so stream 1's 200 OK + body actually flush,
+                        // then abruptly drop the H2 connection without GOAWAY once signaled
+                        // (simulates DPI/NAT RST/EOF on a pooled carrier).
+                        if let Some(rx) = kill_rx.lock().await.take() {
+                            tokio::select! {
+                                _ = rx => {}
+                                _ = async { while conn.accept().await.is_some() {} } => {}
+                            }
+                        }
+                        drop(send);
+                        drop(conn);
+                    } else {
+                        // Replacement connection serves stream 2 cleanly (GET downlink + POST uplink).
+                        while let Some(Ok((req, mut respond))) = conn.accept().await {
+                            let is_get = req.method() == http::Method::GET;
+                            let resp = http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(resp, !is_get).unwrap();
+                            if is_get {
+                                send.send_data(Bytes::from_static(b"fresh-after-drop"), true)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                });
+                lock_unpoisoned(&server_tasks).push(task);
+                Ok(Box::new(client_io) as BoxedTransportStream)
+            })
+        });
+
+        let mut stream1 = transport
+            .open_stream_with_dial(Arc::clone(&dial))
+            .await
+            .expect("open stream 1 on conn 1");
+        let mut body1 = Vec::new();
+        stream1.read_to_end(&mut body1).await.unwrap();
+        assert_eq!(body1, b"first");
+        drop(stream1);
+        assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+        // Kill conn 1 abruptly without GOAWAY right before stream 2 opens (racing
+        // the pool checkout so pending.open() hits broken pipe / connection reset).
+        let _ = kill_tx.send(());
+        tokio::task::yield_now().await;
+
+        let mut stream2 = transport
+            .open_stream_with_dial(Arc::clone(&dial))
+            .await
+            .expect("stream 2 open");
+        let mut body2 = Vec::new();
+        stream2.read_to_end(&mut body2).await.unwrap();
+        assert_eq!(body2, b"fresh-after-drop");
+        assert_eq!(dial_count.load(Ordering::SeqCst), 2);
+
+        drop(stream2);
         for task in lock_unpoisoned(&server_tasks).drain(..) {
             task.abort();
         }
