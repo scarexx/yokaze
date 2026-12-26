@@ -40,6 +40,28 @@ fn can_restart_after_update(state: UpdateState, readonly: bool) -> bool {
     state == UpdateState::Installed && !readonly
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryUpdateAction {
+    Install,
+    Download,
+}
+
+fn primary_update_action(
+    snapshot: &UpdateSnapshot,
+    install_after_vpn_disconnect: bool,
+) -> Option<PrimaryUpdateAction> {
+    if install_after_vpn_disconnect {
+        return None;
+    }
+    if snapshot.allows(&UpdateCommand::Install) && installable(snapshot) {
+        Some(PrimaryUpdateAction::Install)
+    } else if snapshot.allows(&UpdateCommand::Download) {
+        Some(PrimaryUpdateAction::Download)
+    } else {
+        None
+    }
+}
+
 fn poll(s: &UpdateSnapshot) -> bool {
     matches!(
         s.state,
@@ -195,6 +217,7 @@ pub(super) struct UpdateView {
     waiting: Option<u64>,
     confirmation: Option<PendingInstall>,
     auto_install_when_ready: bool,
+    auto_install_awaiting_snapshot: bool,
     pub(super) install_after_vpn_disconnect: bool,
     dismissed_banner_version: Option<String>,
     auto_relaunch_attempted: bool,
@@ -357,6 +380,7 @@ impl UpdateView {
             waiting: None,
             confirmation: None,
             auto_install_when_ready: false,
+            auto_install_awaiting_snapshot: false,
             install_after_vpn_disconnect: false,
             dismissed_banner_version: None,
             auto_relaunch_attempted: false,
@@ -394,11 +418,16 @@ impl UpdateView {
                 if self.waiting.is_none()
                     && snapshot.operation_id >= self.snapshot.operation_id =>
             {
+                self.auto_install_awaiting_snapshot = false;
                 snapshot
             }
             UpdateEvent::Reply(id, snapshot) if self.waiting == Some(id) => {
                 self.waiting = None;
                 self.action_rejected = snapshot.operation_id != id;
+                if self.action_rejected {
+                    self.auto_install_when_ready = false;
+                    self.auto_install_awaiting_snapshot = false;
+                }
                 if snapshot.operation_id < self.snapshot.operation_id {
                     return;
                 }
@@ -436,6 +465,7 @@ impl UpdateView {
                 | UpdateState::Ready
         ) {
             self.auto_install_when_ready = false;
+            self.auto_install_awaiting_snapshot = false;
         }
         if !matches!(
             snapshot.state,
@@ -462,6 +492,7 @@ impl UpdateView {
 
     fn take_auto_install_if_ready(&mut self) -> bool {
         if self.auto_install_when_ready
+            && !self.auto_install_awaiting_snapshot
             && self.waiting.is_none()
             && matches!(
                 self.snapshot.state,
@@ -530,6 +561,7 @@ impl Ui {
         }
         if matches!(command, UpdateCommand::Cancel) {
             self.update_view.auto_install_when_ready = false;
+            self.update_view.auto_install_awaiting_snapshot = false;
             self.update_view.install_after_vpn_disconnect = false;
             crate::update_apply::clear_reconnect_after_update_marker();
         }
@@ -551,12 +583,16 @@ impl Ui {
 
     pub(super) fn updater_one_click(&mut self) {
         self.update_view.dismissed_banner_version = None;
-        if self.updater_action(&UpdateCommand::Download) {
-            self.updater_download_and_install();
-        } else if self.updater_action(&UpdateCommand::Install)
-            && installable(&self.update_view.snapshot)
-        {
-            self.updater_install_now();
+        if self.readonly || self.update_requests.is_none() || self.update_view.waiting.is_some() {
+            return;
+        }
+        match primary_update_action(
+            &self.update_view.snapshot,
+            self.update_view.install_after_vpn_disconnect,
+        ) {
+            Some(PrimaryUpdateAction::Install) => self.updater_install_now(),
+            Some(PrimaryUpdateAction::Download) => self.updater_download_and_install(),
+            None => {}
         }
     }
 
@@ -564,15 +600,19 @@ impl Ui {
         if !self.updater_action(&UpdateCommand::Download) {
             return;
         }
-        self.update_view.auto_install_when_ready = true;
         self.update_view.dismissed_banner_version = None;
         if let Some(sender) = &self.update_requests {
             self.update_view.request(sender, UpdateCommand::Download);
+            if self.update_view.waiting.is_some() {
+                self.update_view.auto_install_when_ready = true;
+                self.update_view.auto_install_awaiting_snapshot = true;
+            }
         }
     }
 
     fn updater_install_now(&mut self) {
         self.update_view.auto_install_when_ready = false;
+        self.update_view.auto_install_awaiting_snapshot = false;
         if !self.updater_action(&UpdateCommand::Install) || !installable(&self.update_view.snapshot)
         {
             return;
@@ -685,29 +725,6 @@ impl Ui {
                 }));
             }
         }
-        if self.updater_action(&UpdateCommand::Download) {
-            present = true;
-            actions = actions.child(button(
-                cx,
-                "update-download",
-                self.t("Обновить", "Update"),
-                true,
-                |ui, _| ui.updater_download_and_install(),
-            ));
-        }
-        if self.updater_action(&UpdateCommand::Install)
-            && installable(s)
-            && !self.update_view.install_after_vpn_disconnect
-        {
-            present = true;
-            actions = actions.child(button(
-                cx,
-                "update-install",
-                self.t("Обновить", "Update"),
-                true,
-                |ui, _| ui.updater_install_now(),
-            ));
-        }
         if can_restart_after_update(s.state, self.readonly) {
             present = true;
             actions = actions.child(button(
@@ -717,6 +734,33 @@ impl Ui {
                 true,
                 |ui, cx| ui.relaunch_after_update(cx),
             ));
+        } else if !self.readonly
+            && self.update_requests.is_some()
+            && self.update_view.waiting.is_none()
+        {
+            match primary_update_action(s, self.update_view.install_after_vpn_disconnect) {
+                Some(PrimaryUpdateAction::Install) => {
+                    present = true;
+                    actions = actions.child(button(
+                        cx,
+                        "update-install",
+                        self.t("Установить", "Install"),
+                        true,
+                        |ui, _| ui.updater_install_now(),
+                    ));
+                }
+                Some(PrimaryUpdateAction::Download) => {
+                    present = true;
+                    actions = actions.child(button(
+                        cx,
+                        "update-download",
+                        self.t("Обновить", "Update"),
+                        true,
+                        |ui, _| ui.updater_download_and_install(),
+                    ));
+                }
+                None => {}
+            }
         }
         present.then_some(actions.py_2())
     }
@@ -821,7 +865,8 @@ impl Ui {
         let actionable = matches!(
             s.state,
             UpdateState::Available | UpdateState::Ready | UpdateState::DeferredVpn
-        ) && s.target_version.as_ref().is_some_and(|v| !v.is_empty());
+        ) && s.target_version.as_ref().is_some_and(|v| !v.is_empty())
+            && primary_update_action(s, self.update_view.install_after_vpn_disconnect).is_some();
 
         if !in_flight && !actionable {
             return None;
@@ -1324,9 +1369,9 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_URI, PendingInstall, UpdateEvent, UpdateView, can_restart_after_update, copy,
-        github_account_subtitle, progress, run_worker, run_worker_with, still_allowed,
-        valid_device_code, version_label,
+        DEVICE_URI, PendingInstall, PrimaryUpdateAction, UpdateEvent, UpdateView,
+        can_restart_after_update, copy, github_account_subtitle, primary_update_action, progress,
+        run_worker, run_worker_with, still_allowed, valid_device_code, version_label,
     };
     use crate::worker::Event;
     use std::time::Instant;
@@ -1758,5 +1803,94 @@ mod tests {
         view.receive(UpdateEvent::Snapshot(ready));
         assert!(view.take_auto_install_if_ready());
         assert!(PendingInstall::new(&view.snapshot).is_some());
+    }
+
+    #[test]
+    fn primary_update_action_prefers_install_over_download_and_hides_during_vpn_disconnect() {
+        let both_ready = UpdateSnapshot {
+            operation_id: 4,
+            state: UpdateState::Ready,
+            target_version: Some("0.2.0-rc.6".into()),
+            actions: UpdateActions {
+                check: true,
+                cancel: true,
+                download: true,
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_update_action(&both_ready, false),
+            Some(PrimaryUpdateAction::Install)
+        );
+        assert_eq!(primary_update_action(&both_ready, true), None);
+
+        let available = UpdateSnapshot {
+            operation_id: 2,
+            state: UpdateState::Available,
+            target_version: Some("0.2.0-rc.6".into()),
+            actions: UpdateActions {
+                check: true,
+                download: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_update_action(&available, false),
+            Some(PrimaryUpdateAction::Download)
+        );
+
+        let installed = UpdateSnapshot {
+            operation_id: 5,
+            state: UpdateState::Installed,
+            target_version: Some("0.2.0-rc.6".into()),
+            actions: UpdateActions {
+                check: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(primary_update_action(&installed, false), None);
+    }
+
+    #[test]
+    fn auto_install_ignores_stale_ready_reply_until_fresh_snapshot_arrives() {
+        let mut view = UpdateView::new(None);
+        let ready = UpdateSnapshot {
+            operation_id: 2,
+            state: UpdateState::Ready,
+            target_version: Some("0.2.0-rc.6".into()),
+            actions: UpdateActions {
+                check: true,
+                install: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        view.waiting = Some(2);
+        view.auto_install_when_ready = true;
+        view.auto_install_awaiting_snapshot = true;
+
+        // Even if a port echoes Ready in Reply(2), auto-install must not fire before a fresh Snapshot.
+        view.receive(UpdateEvent::Reply(2, ready.clone()));
+        assert!(!view.action_rejected);
+        assert!(!view.take_auto_install_if_ready());
+        assert!(view.auto_install_when_ready);
+
+        // Once the worker publishes an authoritative Snapshot(Ready), auto-install fires once.
+        view.receive(UpdateEvent::Snapshot(ready.clone()));
+        assert!(view.take_auto_install_if_ready());
+        assert!(!view.take_auto_install_if_ready());
+
+        // A rejected Reply clears pending auto-install intent.
+        view.waiting = Some(3);
+        view.auto_install_when_ready = true;
+        view.auto_install_awaiting_snapshot = true;
+        view.receive(UpdateEvent::Reply(3, ready));
+        assert!(view.action_rejected);
+        assert!(!view.auto_install_when_ready);
+        assert!(!view.auto_install_awaiting_snapshot);
     }
 }

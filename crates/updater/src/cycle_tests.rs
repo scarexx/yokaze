@@ -689,16 +689,31 @@ fn anonymous_check_ed25519_verify_download_and_stage_without_token() {
     assert_eq!(ready.state, UpdateState::Ready);
     assert_eq!(ready.username, None);
     assert!(ready.actions.install);
+    assert!(!ready.actions.download);
     assert_eq!(ready.downloaded, super::tests::ZIP.len() as u64);
     assert_eq!(ready.total, Some(super::tests::ZIP.len() as u64));
     assert!(!seen_bytes.is_empty());
 
+    let mut defer_backend = Installer::new(ApplyOutcome::Confirmed);
+    defer_backend.link = [LinkState::Active].into();
+    assert_eq!(
+        session.install(3, &mut defer_backend),
+        Some(ApplyResult::Deferred(Gate::DeferVpn))
+    );
+    let deferred = session.snapshot();
+    assert_eq!(deferred.state, UpdateState::DeferredVpn);
+    assert!(deferred.actions.install);
+    assert!(!deferred.actions.download);
+
     let mut backend = Installer::new(ApplyOutcome::Confirmed);
     assert_eq!(
-        session.install(3, &mut backend),
+        session.install(4, &mut backend),
         Some(ApplyResult::Installed)
     );
-    assert_eq!(session.snapshot().state, UpdateState::Installed);
+    let installed = session.snapshot();
+    assert_eq!(installed.state, UpdateState::Installed);
+    assert!(!installed.actions.download);
+    assert!(!installed.actions.install);
 }
 
 #[test]

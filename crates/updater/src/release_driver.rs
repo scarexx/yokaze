@@ -192,8 +192,10 @@ impl<D: DeviceTransport, T: ReleaseTransport, V: TokenVault> ReleaseDriver<D, T,
         let id = self.next_id();
         let mut template = self.capture();
         template.state = UpdateState::Downloading;
-        template.actions.cancel = true;
-        template.actions.download = false;
+        template.actions = UpdateActions {
+            cancel: true,
+            ..Default::default()
+        };
         let mut transport = GuardReleases {
             inner: &mut self.transport,
             control,
