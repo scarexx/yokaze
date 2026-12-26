@@ -422,15 +422,27 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
+fn classify_h2_specific(lower: &str) -> Option<&'static str> {
+    if lower.contains("stall watchdog") || lower.contains("h2_stall_timeout") {
+        Some("h2_stall_timeout")
+    } else if lower.contains("goaway") || lower.contains("go_away") {
+        Some("h2_goaway")
+    } else {
+        None
+    }
+}
+
 /// Classifies an I/O error into a privacy-safe static diagnostic category.
 pub fn classify_io_error(err: &io::Error) -> &'static str {
     let lower = err.to_string().to_ascii_lowercase();
     match err.kind() {
-        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::TimedOut => classify_h2_specific(&lower).unwrap_or("timeout"),
         io::ErrorKind::ConnectionRefused => "conn_refused",
         io::ErrorKind::BrokenPipe => "broken_pipe",
         io::ErrorKind::UnexpectedEof => {
-            if lower.contains("xhttp") {
+            if let Some(h2) = classify_h2_specific(&lower) {
+                h2
+            } else if lower.contains("xhttp") {
                 "xhttp_eof"
             } else if lower.contains("http/2") || lower.contains("h2") {
                 "h2_reset"
@@ -441,9 +453,10 @@ pub fn classify_io_error(err: &io::Error) -> &'static str {
             }
         }
         io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
-            if lower.contains("http/2")
+            if let Some(h2) = classify_h2_specific(&lower) {
+                h2
+            } else if lower.contains("http/2")
                 || lower.contains("h2")
-                || lower.contains("goaway")
                 || lower.contains("rst_stream")
             {
                 "h2_reset"
@@ -460,7 +473,9 @@ pub fn classify_io_error(err: &io::Error) -> &'static str {
         | io::ErrorKind::NetworkDown
         | io::ErrorKind::AddrNotAvailable => "unreachable",
         _ => {
-            if lower.contains("xhttp")
+            if let Some(h2) = classify_h2_specific(&lower) {
+                h2
+            } else if lower.contains("xhttp")
                 && (lower.contains("eof")
                     || lower.contains("closed")
                     || lower.contains("reset")
@@ -469,7 +484,6 @@ pub fn classify_io_error(err: &io::Error) -> &'static str {
                 "xhttp_eof"
             } else if lower.contains("http/2")
                 || lower.contains("h2")
-                || lower.contains("goaway")
                 || lower.contains("rst_stream")
             {
                 "h2_reset"
@@ -499,7 +513,9 @@ pub fn classify_io_error(err: &io::Error) -> &'static str {
 }
 
 fn classify_message(lower: &str, default: &'static str) -> &'static str {
-    if lower.contains("timed out") || lower.contains("timeout") {
+    if let Some(h2) = classify_h2_specific(lower) {
+        h2
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
     } else if lower.contains("xhttp")
         && (lower.contains("eof")
@@ -508,11 +524,7 @@ fn classify_message(lower: &str, default: &'static str) -> &'static str {
             || lower.contains("unexpected"))
     {
         "xhttp_eof"
-    } else if lower.contains("http/2")
-        || lower.contains("h2")
-        || lower.contains("goaway")
-        || lower.contains("rst_stream")
-    {
+    } else if lower.contains("http/2") || lower.contains("h2") || lower.contains("rst_stream") {
         "h2_reset"
     } else if lower.contains("tls")
         && (lower.contains("eof") || lower.contains("close_notify") || lower.contains("closed"))
@@ -569,15 +581,16 @@ pub fn classify_core_error(err: &crate::CoreError) -> &'static str {
             },
             TransportError::Xhttp(msg) => {
                 let lower = msg.to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
+                if let Some(h2) = classify_h2_specific(&lower) {
+                    h2
+                } else if lower.contains("timed out") || lower.contains("timeout") {
                     "timeout"
                 } else if lower.contains("eof")
                     || lower.contains("closed")
                     || lower.contains("stopped")
                 {
                     "xhttp_eof"
-                } else if lower.contains("goaway")
-                    || lower.contains("rst_stream")
+                } else if lower.contains("rst_stream")
                     || lower.contains("http/2")
                     || lower.contains("h2")
                     || lower.contains("reset")
@@ -842,6 +855,45 @@ mod tests {
             super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
                 "HTTP/2 GOAWAY from peer".to_owned()
             ))),
+            "h2_goaway"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
+                "HTTP/2 stall watchdog timeout (response HEADERS failed): broken pipe".to_owned()
+            ))),
+            "h2_stall_timeout"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
+                "HTTP/2 response HEADERS failed: RST_STREAM".to_owned()
+            ))),
+            "h2_reset"
+        );
+        assert_eq!(
+            super::classify_core_error(&crate::CoreError::Transport(TransportError::Xhttp(
+                "HTTP/2 connect timed out".to_owned()
+            ))),
+            "timeout"
+        );
+        assert_eq!(
+            super::classify_io_error(&io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "HTTP/2 stall watchdog timeout (response DATA failed): broken pipe"
+            )),
+            "h2_stall_timeout"
+        );
+        assert_eq!(
+            super::classify_io_error(&io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "HTTP/2 GOAWAY (response DATA failed): connection error received: enhancing your calm"
+            )),
+            "h2_goaway"
+        );
+        assert_eq!(
+            super::classify_io_error(&io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "HTTP/2 response DATA failed: stream no longer needed"
+            )),
             "h2_reset"
         );
         assert_eq!(

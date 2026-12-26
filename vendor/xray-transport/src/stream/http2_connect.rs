@@ -53,6 +53,7 @@ impl Http2ConnectError {
     fn from_engine(error: H2Error, live: bool) -> Self {
         match error {
             H2Error::UnexpectedStatus { status } => Self::Rejected(status.as_u16()),
+            H2Error::StallTimeout { .. } | H2Error::GoAway { .. } => Self::Unusable(error.to_string()),
             H2Error::Protocol { ref source, .. }
                 if !live
                     || source.is_io()

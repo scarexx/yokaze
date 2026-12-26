@@ -194,8 +194,20 @@ impl Default for H2StallWatchdogConfig {
 pub enum H2Error {
     #[error(transparent)]
     Configuration(#[from] XhttpConfigError),
-    #[error("HTTP/2 {context}: {source}")]
+    #[error("{}", format_protocol_error(.context, .source))]
     Protocol {
+        context: &'static str,
+        #[source]
+        source: h2::Error,
+    },
+    #[error("HTTP/2 stall watchdog timeout ({context}): {source}")]
+    StallTimeout {
+        context: &'static str,
+        #[source]
+        source: h2::Error,
+    },
+    #[error("HTTP/2 GOAWAY ({context}): {source}")]
+    GoAway {
         context: &'static str,
         #[source]
         source: h2::Error,
@@ -235,6 +247,10 @@ impl H2Error {
                 }
                 _ => false,
             },
+            Self::StallTimeout { context, .. } | Self::GoAway { context, .. } => matches!(
+                *context,
+                "connection is not ready" | "request HEADERS could not be sent"
+            ),
             _ => false,
         }
     }
@@ -251,6 +267,12 @@ impl H2Error {
         matches!(
             self,
             Self::Protocol {
+                context: "response HEADERS failed",
+                ..
+            } | Self::StallTimeout {
+                context: "response HEADERS failed",
+                ..
+            } | Self::GoAway {
                 context: "response HEADERS failed",
                 ..
             }
@@ -367,15 +389,19 @@ impl H2Client {
         end_on_headers: bool,
     ) -> Result<(H2Upload, H2PendingResponse), H2Error> {
         let response_is_bodyless = request.method() == Method::HEAD;
-        let mut send_request = self
-            .send_request
-            .clone()
-            .ready()
-            .await
-            .map_err(|source| protocol_error("connection is not ready", source))?;
-        let (response, send) = send_request
-            .send_request(request, end_on_headers)
-            .map_err(|source| protocol_error("request HEADERS could not be sent", source))?;
+        let mut send_request = self.send_request.clone().ready().await.map_err(|source| {
+            protocol_error_with_activity("connection is not ready", source, &self.activity)
+        })?;
+        let (response, send) =
+            send_request
+                .send_request(request, end_on_headers)
+                .map_err(|source| {
+                    protocol_error_with_activity(
+                        "request HEADERS could not be sent",
+                        source,
+                        &self.activity,
+                    )
+                })?;
 
         let shared = Arc::new(SharedSend::new(send, end_on_headers));
         let stream_guard = self.activity.enter_active_stream();
@@ -515,7 +541,13 @@ pub(crate) async fn connect_h2_with_options(
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
 
     let driver = Arc::new(H2ConnectionDriver {
-        task: tokio::spawn(drive_connection(connection, keepalive, stall_watchdog, bdp)),
+        task: tokio::spawn(drive_connection(
+            connection,
+            Arc::clone(&activity),
+            keepalive,
+            stall_watchdog,
+            bdp,
+        )),
     });
     Ok(H2Client {
         send_request,
@@ -527,11 +559,13 @@ pub(crate) async fn connect_h2_with_options(
 
 async fn drive_connection(
     mut connection: client::Connection<WatchedIo, Bytes>,
+    activity: Arc<H2ActivityState>,
     keepalive: Option<H2Keepalive>,
     stall_watchdog: Option<H2StallWatchdog>,
     bdp: Option<BdpPings>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
+    let conn_activity = Arc::clone(&activity);
     let connection = poll_fn(move |cx| {
         if let Some(sampler) = &sampler {
             if let Some(window) = sampler.take_window(cx.waker()) {
@@ -542,7 +576,13 @@ async fn drive_connection(
                 }
             }
         }
-        Pin::new(&mut connection).poll(cx)
+        let polled = Pin::new(&mut connection).poll(cx);
+        if let Poll::Ready(Err(ref err)) = polled {
+            if err.is_go_away() {
+                conn_activity.mark_goaway();
+            }
+        }
+        polled
     });
     let keepalive = async move {
         match keepalive {
@@ -581,6 +621,7 @@ struct H2ActivityState {
     pending_responses: AtomicUsize,
     waiting_readers: AtomicUsize,
     unhealthy: AtomicBool,
+    saw_goaway: AtomicBool,
     notify: Notify,
 }
 
@@ -595,6 +636,7 @@ impl H2ActivityState {
             pending_responses: AtomicUsize::new(0),
             waiting_readers: AtomicUsize::new(0),
             unhealthy: AtomicBool::new(false),
+            saw_goaway: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
@@ -674,6 +716,14 @@ impl H2ActivityState {
 
     fn is_unhealthy(&self) -> bool {
         self.unhealthy.load(Ordering::Acquire)
+    }
+
+    fn mark_goaway(&self) {
+        self.saw_goaway.store(true, Ordering::Release);
+    }
+
+    fn saw_goaway(&self) -> bool {
+        self.saw_goaway.load(Ordering::Acquire)
     }
 }
 
@@ -995,9 +1045,10 @@ impl H2Upload {
                     if let Err(source) = state.stream.send_data(Bytes::new(), true) {
                         state.phase = SendPhase::Reset;
                         self.stream_guard = None;
-                        return Err(protocol_error(
+                        return Err(protocol_error_with_activity(
                             "request END_STREAM could not be sent",
                             source,
+                            &self.activity,
                         ));
                     }
                     state.phase = SendPhase::Ended;
@@ -1030,9 +1081,10 @@ impl H2Upload {
                     Some(Err(source)) => {
                         state.stream.reserve_capacity(0);
                         state.phase = SendPhase::Reset;
-                        return Poll::Ready(Err(protocol_error(
+                        return Poll::Ready(Err(protocol_error_with_activity(
                             "request body flow control failed",
                             source,
+                            &self.activity,
                         )));
                     }
                     None => {
@@ -1053,9 +1105,10 @@ impl H2Upload {
                 if let Err(source) = state.stream.send_data(chunk, end_of_stream) {
                     state.stream.reserve_capacity(0);
                     state.phase = SendPhase::Reset;
-                    return Poll::Ready(Err(protocol_error(
+                    return Poll::Ready(Err(protocol_error_with_activity(
                         "request DATA could not be sent",
                         source,
+                        &self.activity,
                     )));
                 }
                 self.activity.mark_app_tx();
@@ -1112,10 +1165,7 @@ impl AsyncWrite for H2Upload {
             }
             SendPhase::Reset => {
                 this.stream_guard = None;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "HTTP/2 request stream is reset",
-                )));
+                return Poll::Ready(Err(reset_io_error(&this.activity)));
             }
         }
 
@@ -1127,7 +1177,11 @@ impl AsyncWrite for H2Upload {
                 state.stream.reserve_capacity(0);
                 state.phase = SendPhase::Reset;
                 this.stream_guard = None;
-                return Poll::Ready(Err(h2_io_error("request body flow control failed", source)));
+                return Poll::Ready(Err(h2_io_error(
+                    "request body flow control failed",
+                    source,
+                    &this.activity,
+                )));
             }
             None => {
                 state.stream.reserve_capacity(0);
@@ -1157,7 +1211,11 @@ impl AsyncWrite for H2Upload {
             state.stream.reserve_capacity(0);
             state.phase = SendPhase::Reset;
             this.stream_guard = None;
-            return Poll::Ready(Err(h2_io_error("request DATA could not be sent", source)));
+            return Poll::Ready(Err(h2_io_error(
+                "request DATA could not be sent",
+                source,
+                &this.activity,
+            )));
         }
         this.activity.mark_app_tx();
         Poll::Ready(Ok(granted))
@@ -1169,10 +1227,7 @@ impl AsyncWrite for H2Upload {
             Err(_) => return Poll::Ready(Err(state_io_error())),
         };
         if state.phase == SendPhase::Reset {
-            Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "HTTP/2 request stream is reset",
-            )))
+            Poll::Ready(Err(reset_io_error(&self.activity)))
         } else {
             // DATA is owned by h2 once `poll_write` returns. The connection
             // driver, rather than this adapter, owns socket flushing. Keep a
@@ -1197,10 +1252,7 @@ impl AsyncWrite for H2Upload {
             }
             SendPhase::Reset => {
                 this.stream_guard = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "HTTP/2 request stream is reset",
-                )))
+                Poll::Ready(Err(reset_io_error(&this.activity)))
             }
             SendPhase::Open => {
                 state.stream.reserve_capacity(0);
@@ -1210,6 +1262,7 @@ impl AsyncWrite for H2Upload {
                     return Poll::Ready(Err(h2_io_error(
                         "request END_STREAM could not be sent",
                         source,
+                        &this.activity,
                     )));
                 }
                 state.phase = SendPhase::Ended;
@@ -1251,7 +1304,11 @@ impl H2PendingResponse {
                 self.shared.cancel();
                 self.cancel_on_drop = false;
                 self.stream_guard = None;
-                return Err(protocol_error("response HEADERS failed", source));
+                return Err(protocol_error_with_activity(
+                    "response HEADERS failed",
+                    source,
+                    &self.activity,
+                ));
             }
         };
         self.activity.mark_app_rx();
@@ -1366,9 +1423,11 @@ async fn drain_response(
         let Some(first) = recv.data().await else {
             break match recv.trailers().await {
                 Ok(trailers) => ReceivedEnd::Trailers(trailers),
-                Err(source) => {
-                    ReceivedEnd::Failed(format!("HTTP/2 response trailers failed: {source}"))
-                }
+                Err(source) => ReceivedEnd::Failed(format_h2_failure(
+                    "response trailers failed",
+                    &source,
+                    &activity,
+                )),
             };
         };
         let mut next = Some(first);
@@ -1388,7 +1447,11 @@ async fn drain_response(
                     guard.chunks.push_back(chunk);
                 }
                 Err(source) => {
-                    failure = Some(format!("HTTP/2 response DATA failed: {source}"));
+                    failure = Some(format_h2_failure(
+                        "response DATA failed",
+                        &source,
+                        &activity,
+                    ));
                     break;
                 }
             }
@@ -1583,9 +1646,11 @@ impl AsyncRead for H2ResponseBody {
                 None => Ok(()),
             };
             if let Err(source) = release {
-                return Poll::Ready(Err(
-                    this.fail(format!("HTTP/2 response flow control failed: {source}"))
-                ));
+                return Poll::Ready(Err(this.fail(format_h2_failure(
+                    "response flow control failed",
+                    &source,
+                    &this.activity,
+                ))));
             }
             if let Some(bdp) = &this.bdp {
                 bdp.record_data(copied);
@@ -1595,15 +1660,58 @@ impl AsyncRead for H2ResponseBody {
     }
 }
 
+fn format_protocol_error(context: &str, source: &h2::Error) -> String {
+    if source.is_go_away() {
+        format!("HTTP/2 GOAWAY ({context}): {source}")
+    } else {
+        format!("HTTP/2 {context}: {source}")
+    }
+}
+
+fn format_h2_failure(context: &str, source: &h2::Error, activity: &H2ActivityState) -> String {
+    if activity.is_unhealthy() {
+        format!("HTTP/2 stall watchdog timeout ({context}): {source}")
+    } else if source.is_go_away() || activity.saw_goaway() {
+        format!("HTTP/2 GOAWAY ({context}): {source}")
+    } else {
+        format_protocol_error(context, source)
+    }
+}
+
 fn protocol_error(context: &'static str, source: h2::Error) -> H2Error {
     H2Error::Protocol { context, source }
 }
 
-fn h2_io_error(context: &'static str, source: h2::Error) -> io::Error {
+fn protocol_error_with_activity(
+    context: &'static str,
+    source: h2::Error,
+    activity: &H2ActivityState,
+) -> H2Error {
+    if activity.is_unhealthy() {
+        H2Error::StallTimeout { context, source }
+    } else if source.is_go_away() || activity.saw_goaway() {
+        H2Error::GoAway { context, source }
+    } else {
+        H2Error::Protocol { context, source }
+    }
+}
+
+fn h2_io_error(context: &'static str, source: h2::Error, activity: &H2ActivityState) -> io::Error {
     io::Error::new(
         io::ErrorKind::ConnectionReset,
-        protocol_error(context, source),
+        protocol_error_with_activity(context, source, activity),
     )
+}
+
+fn reset_io_error(activity: &H2ActivityState) -> io::Error {
+    let message = if activity.is_unhealthy() {
+        "HTTP/2 stall watchdog timeout (request stream is reset)"
+    } else if activity.saw_goaway() {
+        "HTTP/2 GOAWAY (request stream is reset)"
+    } else {
+        "HTTP/2 request stream is reset"
+    };
+    io::Error::new(io::ErrorKind::ConnectionReset, message)
 }
 
 fn state_io_error() -> io::Error {
@@ -2088,9 +2196,12 @@ mod tests {
             .expect("stall watchdog must tear down stalled stream far faster than 30s keepalive");
         let elapsed = started.elapsed();
 
+        let read_err = read_res.expect_err("read on blackholed stream must fail");
         assert!(
-            read_res.is_err() || matches!(read_res, Ok(0)),
-            "read on blackholed stream must fail or terminate"
+            read_err
+                .to_string()
+                .contains("HTTP/2 stall watchdog timeout"),
+            "expected stall watchdog diagnostic, got: {read_err}"
         );
         assert!(
             elapsed < Duration::from_millis(800),
@@ -2212,7 +2323,23 @@ mod tests {
             .expect("watchdog must abort stalled pending HEADERS rapidly");
         let elapsed = started.elapsed();
 
-        assert!(opened.is_err());
+        let open_err = opened.expect_err("watchdog must fail pending HEADERS");
+        assert!(
+            matches!(
+                open_err,
+                H2Error::StallTimeout {
+                    context: "response HEADERS failed",
+                    ..
+                }
+            ),
+            "expected StallTimeout error, got: {open_err:?}"
+        );
+        assert!(
+            open_err
+                .to_string()
+                .contains("HTTP/2 stall watchdog timeout"),
+            "unexpected display: {open_err}"
+        );
         assert!(elapsed < Duration::from_millis(800), "took {elapsed:?}");
         assert!(client.is_unhealthy());
         assert!(!client.is_live());
@@ -2274,5 +2401,70 @@ mod tests {
         assert_eq!(cfg.probe_idle, STALL_PROBE_IDLE);
         assert_eq!(cfg.ping_timeout, STALL_PING_TIMEOUT);
         assert!(cfg.ping_timeout < PING_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn remote_goaway_surfaces_explicit_goaway_diagnostic_without_marking_stall() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (goaway_tx, goaway_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(Bytes::from_static(b"hello"), false).unwrap();
+            tokio::select! {
+                _ = conn.accept() => {}
+                _ = goaway_rx => {}
+            }
+            conn.abrupt_shutdown(Reason::ENHANCE_YOUR_CALM);
+            let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
+            drop(send);
+        });
+
+        let client = connect_h2_with_options(
+            Box::new(DuplexTransport(client_io)),
+            None,
+            H2ReceiveWindow::Fixed(STREAM_WINDOW_SIZE),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.test/goaway")
+            .body(())
+            .unwrap();
+        let (_upload, pending) = client.start_streaming(request).await.unwrap();
+        let mut response = pending.open().await.unwrap();
+
+        let mut first = [0u8; 5];
+        response.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"hello");
+
+        let _ = goaway_tx.send(());
+        let mut buf = Vec::new();
+        let err = tokio::time::timeout(Duration::from_secs(2), response.read_to_end(&mut buf))
+            .await
+            .expect("client must observe remote GOAWAY promptly")
+            .expect_err("abrupt remote GOAWAY mid-stream must fail response read");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HTTP/2 GOAWAY"),
+            "expected explicit HTTP/2 GOAWAY marker, got: {msg}"
+        );
+        assert!(
+            !msg.contains("stall watchdog"),
+            "remote GOAWAY must not be mislabeled as local stall watchdog: {msg}"
+        );
+        assert!(!client.is_unhealthy());
+
+        server_task.await.unwrap();
     }
 }
