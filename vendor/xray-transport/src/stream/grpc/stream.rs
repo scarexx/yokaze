@@ -718,10 +718,12 @@ fn protocol_io_error(reason: String) -> io::Error {
 }
 
 fn h2_io_error(context: &str, error: &h2::Error) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        TransportError::Grpc(format!("{context}: {error}")),
-    )
+    let message = if error.is_go_away() {
+        format!("HTTP/2 GOAWAY ({context}): {error}")
+    } else {
+        format!("{context}: {error}")
+    };
+    io::Error::new(io::ErrorKind::InvalidData, TransportError::Grpc(message))
 }
 
 impl AsyncRead for GrpcStream {
