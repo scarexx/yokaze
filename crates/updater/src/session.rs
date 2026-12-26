@@ -51,14 +51,16 @@ impl<V: TokenVault> UpdateSession<V> {
         let mut s = self.snapshot.clone();
         let connected = self.token.is_some();
         let installing = s.state == UpdateState::Installing;
+        let installed = s.state == UpdateState::Installed;
+        let ready_to_install = self.staged.is_some()
+            && matches!(s.state, UpdateState::Ready | UpdateState::DeferredVpn);
         s.actions = UpdateActions {
             check: !installing,
             connect: !connected && self.flow.is_none() && !installing,
             disconnect: connected && !installing,
-            download: self.candidate.is_some() && !installing,
+            download: self.candidate.is_some() && !ready_to_install && !installing && !installed,
             cancel: (self.flow.is_some() || self.staged.is_some()) && !installing,
-            install: self.staged.is_some()
-                && matches!(s.state, UpdateState::Ready | UpdateState::DeferredVpn),
+            install: ready_to_install,
             configure: !installing,
         };
         s

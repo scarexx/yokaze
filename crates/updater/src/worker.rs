@@ -103,6 +103,7 @@ struct State {
     view: UpdateSnapshot,
     pending: Option<UpdateRequest>,
     cancellable: Option<bool>,
+    background_running: bool,
 }
 struct Shared {
     data: Mutex<State>,
@@ -133,6 +134,7 @@ impl QueuedUpdatePort {
                 view: initial,
                 pending: None,
                 cancellable: None,
+                background_running: false,
             }),
             wake: Condvar::new(),
         });
@@ -170,7 +172,15 @@ impl UpdatePort for QueuedUpdatePort {
     fn dispatch(&mut self, request: UpdateRequest) -> UpdateSnapshot {
         let mut state = lock(&self.shared);
         let is_cancel = matches!(request.command, UpdateCommand::Cancel);
-        let interrupt = is_cancel || matches!(request.command, UpdateCommand::Disconnect);
+        let preempt_background = state.background_running
+            && state.cancellable == Some(true)
+            && state.pending.is_none()
+            && matches!(
+                request.command,
+                UpdateCommand::Check | UpdateCommand::Connect
+            );
+        let interrupt =
+            is_cancel || matches!(request.command, UpdateCommand::Disconnect) || preempt_background;
         let protected = state.cancellable == Some(false)
             || state
                 .pending
@@ -190,6 +200,32 @@ impl UpdatePort for QueuedUpdatePort {
             .latest
             .store(request.operation_id, Ordering::Release);
         state.view.operation_id = request.operation_id;
+        match &request.command {
+            UpdateCommand::Check => {
+                state.view.state = UpdateState::Checking;
+                state.view.actions = UpdateActions {
+                    cancel: true,
+                    ..Default::default()
+                };
+            }
+            UpdateCommand::Download => {
+                state.view.state = UpdateState::Downloading;
+                state.view.downloaded = 0;
+                state.view.total = None;
+                state.view.actions = UpdateActions {
+                    cancel: true,
+                    ..Default::default()
+                };
+            }
+            UpdateCommand::Install => {
+                state.view.state = UpdateState::Installing;
+                state.view.actions = UpdateActions::default();
+            }
+            UpdateCommand::Cancel => {
+                state.view.actions = UpdateActions::default();
+            }
+            _ => {}
+        }
         state.pending = Some(request);
         self.shared.wake.notify_one();
         state.view.clone()
@@ -218,6 +254,7 @@ fn drive(
                 }
                 if let Some(req) = s.pending.take() {
                     s.cancellable = Some(!matches!(req.command, UpdateCommand::Install));
+                    s.background_running = false;
                     auth_wake = None;
                     download = None;
                     break Some((req.operation_id, Work::Foreground(req.command)));
@@ -230,6 +267,7 @@ fn drive(
                     } else if now >= due {
                         auth_wake = None;
                         s.cancellable = Some(true);
+                        s.background_running = false;
                         break Some((id, Work::AuthorizationPoll));
                     }
                 }
@@ -239,14 +277,29 @@ fn drive(
                     && policy.allow_downloads
                 {
                     s.cancellable = Some(true);
+                    s.background_running = true;
+                    s.view.state = UpdateState::Downloading;
+                    s.view.downloaded = 0;
+                    s.view.total = None;
+                    s.view.actions = UpdateActions {
+                        cancel: true,
+                        ..Default::default()
+                    };
                     break Some((generation, Work::BackgroundDownload));
                 }
                 let checks = policy.allow_checks
                     && s.view.settings.auto_check
                     && s.view.actions.check
-                    && s.view.state != UpdateState::Authorizing;
+                    && !matches!(
+                        s.view.state,
+                        UpdateState::Authorizing
+                            | UpdateState::Ready
+                            | UpdateState::DeferredVpn
+                            | UpdateState::Installed
+                    );
                 if checks && now >= next_check {
                     s.cancellable = Some(true);
+                    s.background_running = true;
                     break Some((generation, Work::BackgroundCheck));
                 }
                 let delay = auth_wake
@@ -271,7 +324,9 @@ fn drive(
             id,
         };
         if control.cancelled() {
-            lock(&shared).cancellable = None;
+            let mut s = lock(&shared);
+            s.cancellable = None;
+            s.background_running = false;
             continue;
         }
         let check = matches!(
@@ -290,6 +345,7 @@ fn drive(
         });
         let mut s = lock(&shared);
         s.cancellable = None;
+        s.background_running = false;
         if control.cancelled() {
             continue;
         }
